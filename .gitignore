@@ -1,0 +1,10 @@
+/target
+# Local dev PKI and secrets — never commit
+/pki/
+*.key.pem
+identity.pem
+/samara-server.toml
+/dev-data/
+*.tmp
+.DS_Store
+.claude/settings.local.json

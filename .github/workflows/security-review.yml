@@ -1,0 +1,24 @@
+name: security-review
+
+# Enforces that every PR completes the Security review section of the PR
+# template (docs/security/review-process.md). Human code-owner approval is
+# enforced separately via CODEOWNERS + branch protection.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  checklist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Verify security review section
+        env:
+          # Untrusted input: passed via env, never interpolated into the script.
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: scripts/check-security-review.sh

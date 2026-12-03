@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Agent-facing gRPC service.
+//!
+//! Authentication is deny-by-default: every handler except `enroll` begins
+//! with [`AgentApi::authenticate`], which derives the agent identity solely
+//! from the TLS-verified client certificate and checks it is not revoked.
+
+use std::sync::Arc;
+
+use samara_proto::v1::agent_service_server::AgentService;
+use samara_proto::v1::{
+    ComplianceSummary, EnrollRequest, EnrollResponse, Event, GetPolicyRequest,
+    GetTrustBundleRequest, HeartbeatRequest, HeartbeatResponse, Organization, Policy,
+    RenewCertificateRequest, RenewCertificateResponse, ReportEventsResponse, TrustBundle, event,
+};
+use tokio_stream::StreamExt;
+use tonic::{Request, Response, Status, Streaming};
+use tracing::{info, warn};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+use crate::compliance;
+use crate::pki::Pki;
+use crate::posture;
+use crate::store::{Agent, CertCheck, Store, StoredEvent};
+
+const HEARTBEAT_SECS: u32 = 60;
+const TRUST_BUNDLE_VERSION: u64 = 1;
+const MAX_EVENTS_PER_STREAM: u64 = 50_000;
+const REVOCATION_RECHECK_EVERY: u64 = 1_000;
+const MAX_EVENT_ID: usize = 64;
+const MAX_SUMMARY: usize = 4_096;
+
+pub struct AgentApi {
+    pub store: Arc<Store>,
+    pub pki: Arc<Pki>,
+}
+
+/// An authenticated agent plus facts about the certificate it presented.
+struct Authed {
+    agent: Agent,
+    serial: String,
+    /// DER SubjectPublicKeyInfo of the presented certificate.
+    spki: Vec<u8>,
+}
+
+impl AgentApi {
+    fn authenticate<T>(&self, req: &Request<T>) -> Result<Authed, Status> {
+        let certs = req
+            .peer_certs()
+            .ok_or_else(|| Status::unauthenticated("client certificate required"))?;
+        let leaf = certs
+            .first()
+            .ok_or_else(|| Status::unauthenticated("client certificate required"))?;
+        let (_, cert) = X509Certificate::from_der(leaf.as_ref())
+            .map_err(|_| Status::unauthenticated("unparseable client certificate"))?;
+        let agent_id = cert
+            .subject()
+            .iter_common_name()
+            .next()
+            .and_then(|cn| cn.as_str().ok())
+            .and_then(samara_common::agent_id_from_cn)
+            .ok_or_else(|| Status::unauthenticated("not an agent certificate"))?;
+        let serial = hex::encode(cert.raw_serial());
+        // Revocation and clone detection happen here, on every call, rather
+        // than via CRLs: only the newest certificate (or the previous one
+        // during a renewal hand-over) is accepted.
+        let agent = self
+            .store
+            .check_agent_cert(agent_id, &serial)
+            .map_err(|e| {
+                if e == CertCheck::CloneDetected {
+                    warn!(agent_id = ?agent_id, serial = ?serial,
+                        "audit: superseded certificate used, identity cloned; agent revoked");
+                }
+                Status::permission_denied("agent unknown or revoked")
+            })?;
+        Ok(Authed {
+            agent,
+            serial,
+            spki: cert.public_key().raw.to_vec(),
+        })
+    }
+
+    fn org(&self, org_id: &str) -> Option<Organization> {
+        self.store.org(org_id).map(|o| Organization {
+            id: o.id,
+            name: o.name,
+        })
+    }
+
+    fn compliance_summary(&self, agent: &Agent) -> ComplianceSummary {
+        let eval = compliance::evaluate(
+            self.store.posture(&agent.org_id, &agent.id).as_ref(),
+            agent.platform,
+            &self.store.compliance(&agent.org_id),
+            samara_common::now_ms(),
+        );
+        ComplianceSummary {
+            state: eval.proto_state() as i32,
+            failing_check_ids: eval.failing.clone(),
+            ignored_check_ids: eval.ignored.clone(),
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl AgentService for AgentApi {
+    async fn enroll(
+        &self,
+        req: Request<EnrollRequest>,
+    ) -> Result<Response<EnrollResponse>, Status> {
+        // TODO: per-source-IP rate limiting of enrollment attempts.
+        let req = req.into_inner();
+        // Validate the CSR before spending a token use on it.
+        let csr = self
+            .pki
+            .parse_csr(&req.csr_pem)
+            .map_err(|_| Status::invalid_argument("invalid CSR"))?;
+        let host = req.host.unwrap_or_default();
+        let (agent, org) = self
+            .store
+            .enroll(&req.enrollment_token, &host, samara_common::now_ms())
+            .map_err(|_| Status::permission_denied("invalid enrollment token"))?;
+        let (cert, serial) = self.pki.issue_agent_cert(csr, &agent.id).map_err(|e| {
+            warn!("issuing agent cert: {e:#}");
+            Status::internal("could not issue certificate")
+        })?;
+        self.store.set_cert_serial(&agent.id, serial, None);
+        // `?` (Debug) escapes control characters: these strings are
+        // attacker-influenced and must not forge log lines.
+        info!(agent_id = ?agent.id, org = ?org.name, hostname = ?host.hostname, "audit: agent enrolled");
+        Ok(Response::new(EnrollResponse {
+            agent_id: agent.id,
+            client_cert_pem: cert,
+            chain_pem: self.pki.intermediate_pem.clone(),
+            organization: Some(Organization {
+                id: org.id,
+                name: org.name,
+            }),
+        }))
+    }
+
+    async fn heartbeat(
+        &self,
+        req: Request<HeartbeatRequest>,
+    ) -> Result<Response<HeartbeatResponse>, Status> {
+        let agent = self.authenticate(&req)?.agent;
+        let req = req.into_inner();
+        self.store
+            .touch_agent(&agent.id, req.host.as_ref(), samara_common::now_ms());
+        Ok(Response::new(HeartbeatResponse {
+            latest_policy_version: self.store.policy(&agent.org_id).version,
+            next_heartbeat_secs: HEARTBEAT_SECS,
+            organization: self.org(&agent.org_id),
+            trust_bundle_version: TRUST_BUNDLE_VERSION,
+            compliance: Some(self.compliance_summary(&agent)),
+        }))
+    }
+
+    async fn get_policy(&self, req: Request<GetPolicyRequest>) -> Result<Response<Policy>, Status> {
+        let agent = self.authenticate(&req)?.agent;
+        Ok(Response::new(self.store.policy(&agent.org_id)))
+    }
+
+    async fn report_events(
+        &self,
+        req: Request<Streaming<Event>>,
+    ) -> Result<Response<ReportEventsResponse>, Status> {
+        let agent = self.authenticate(&req)?.agent;
+        let mut stream = req.into_inner();
+        let mut batch = Vec::new();
+        let mut accepted = 0u64;
+        // Only the newest valid posture report in a stream is applied: the
+        // agent sends one per interval, and applying (and re-evaluating)
+        // each of up to MAX_EVENTS_PER_STREAM reports would let one agent
+        // monopolise the store.
+        let mut latest_posture: Option<(posture::Posture, StoredEvent)> = None;
+        while let Some(ev) = stream.next().await {
+            let mut ev = ev?;
+            let kind = ev.kind.take();
+            accepted += 1;
+            if accepted > MAX_EVENTS_PER_STREAM {
+                return Err(Status::resource_exhausted("too many events in one stream"));
+            }
+            // Revocation must also cut off a stream that is already open.
+            if accepted.is_multiple_of(REVOCATION_RECHECK_EVERY)
+                && self.store.active_agent(&agent.id).is_none()
+            {
+                return Err(Status::permission_denied("agent unknown or revoked"));
+            }
+            let received_ms = samara_common::now_ms();
+            let stored = |summary: &str| StoredEvent {
+                id: samara_common::display_safe(&ev.id, MAX_EVENT_ID),
+                agent_id: agent.id.clone(),
+                org_id: agent.org_id.clone(),
+                timestamp_ms: ev.timestamp_ms,
+                received_ms,
+                severity: ev.severity,
+                // Bound per-event memory: summaries are kept for up to
+                // MAX_EVENTS_PER_ORG events per tenant.
+                summary: samara_common::display_safe(summary, MAX_SUMMARY),
+            };
+            let summary = match kind {
+                Some(event::Kind::PostureReport(report)) => {
+                    // An invalid report is dropped on its own; it must not
+                    // take the rest of the stream's events down with it.
+                    match posture::validate(report, ev.timestamp_ms, received_ms) {
+                        Err(why) => {
+                            warn!(agent_id = ?agent.id, why, "rejected posture report");
+                            format!("invalid posture report: {why}")
+                        }
+                        Ok(p) => {
+                            let s = p.summary();
+                            let summary = format!(
+                                "posture: {} fail, {} warn, {} pass, {} unknown",
+                                s.fail, s.warn, s.pass, s.unknown
+                            );
+                            latest_posture = Some((p, stored(&summary)));
+                            continue;
+                        }
+                    }
+                }
+                Some(k) => format!("{k:?}"),
+                None => String::new(),
+            };
+            batch.push(stored(&summary));
+        }
+        let mut compliance = None;
+        if let Some((p, event)) = latest_posture {
+            let received_ms = p.received_ms;
+            match self.store.set_posture(&agent.id, p) {
+                None => return Err(Status::permission_denied("agent unknown or revoked")),
+                // Unchanged reports refresh freshness and compliance but
+                // don't fill the event log.
+                Some(changed) => {
+                    compliance::reevaluate(&self.store, &agent, received_ms);
+                    compliance = Some(self.compliance_summary(&agent));
+                    if changed {
+                        batch.push(event);
+                    }
+                }
+            }
+        }
+        // TODO: detections / alert routing on ingest.
+        self.store.add_events(batch);
+        Ok(Response::new(ReportEventsResponse {
+            accepted,
+            compliance,
+        }))
+    }
+
+    async fn renew_certificate(
+        &self,
+        req: Request<RenewCertificateRequest>,
+    ) -> Result<Response<RenewCertificateResponse>, Status> {
+        // Requires the agent's current (or hand-over previous) certificate.
+        // The new certificate keeps the agent id, is bound to a *new* key,
+        // and supersedes every older certificate (see `check_agent_cert`).
+        let authed = self.authenticate(&req)?;
+        let csr_pem = req.into_inner().csr_pem;
+        let csr = self
+            .pki
+            .parse_csr(&csr_pem)
+            .map_err(|_| Status::invalid_argument("invalid CSR"))?;
+        if csr_spki(&csr_pem).as_deref() == Some(authed.spki.as_slice()) {
+            return Err(Status::invalid_argument("renewal must use a new key"));
+        }
+        let agent_id = authed.agent.id;
+        let (cert, serial) = self.pki.issue_agent_cert(csr, &agent_id).map_err(|e| {
+            warn!("renewing agent cert: {e:#}");
+            Status::internal("could not issue certificate")
+        })?;
+        self.store
+            .set_cert_serial(&agent_id, serial, Some(authed.serial));
+        info!(agent_id = ?agent_id, "agent certificate renewed");
+        Ok(Response::new(RenewCertificateResponse {
+            client_cert_pem: cert,
+            chain_pem: self.pki.intermediate_pem.clone(),
+        }))
+    }
+
+    async fn get_trust_bundle(
+        &self,
+        req: Request<GetTrustBundleRequest>,
+    ) -> Result<Response<TrustBundle>, Status> {
+        self.authenticate(&req)?;
+        // Root rotation requires bundles signed by the offline root key; until
+        // that signing tool exists, refuse rather than serve unsigned bundles.
+        Err(Status::unimplemented(
+            "trust bundle rotation is not implemented yet",
+        ))
+    }
+}
+
+/// DER SubjectPublicKeyInfo from a (signature-verified) CSR PEM.
+fn csr_spki(csr_pem: &str) -> Option<Vec<u8>> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(csr_pem.as_bytes()).ok()?;
+    let (_, csr) =
+        x509_parser::certification_request::X509CertificationRequest::from_der(&pem.contents)
+            .ok()?;
+    Some(csr.certification_request_info.subject_pki.raw.to_vec())
+}

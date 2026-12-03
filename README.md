@@ -1,0 +1,94 @@
+# Samara
+
+**Open-source, cross-platform endpoint EDR and DLP for Windows and macOS,
+with a self-hostable backend to coordinate, configure, and receive alerts from
+your fleet.**
+
+> A *samara* is a maple seed: carried far from the tree, each one still
+> carries the tree's DNA. Samara agents spread across your endpoints, and every
+> one of them is anchored to the backend that configured it.
+
+> **Status: early scaffolding (pre-alpha).** The secure agent ⇄ server
+> channel, enrollment, certificate rotation, admin API, and DLP content engine
+> exist and are tested. Native Windows/macOS sensors are next. Not for
+> production use yet.
+
+## Design principles
+
+- **Security first.** Agents are not MITM-able: they pin an offline root CA
+  from first contact and never trust the OS certificate store. Every trust
+  boundary is [documented](docs/security/boundaries.md) and covered by
+  adversarial tests. Every change goes through a
+  [mandatory security review](docs/security/review-process.md).
+- **Zero local configuration.** Endpoints show only a read-only status
+  (organization, sync state, last sync). Everything is configured centrally
+  and securely on the backend.
+- **One-URL deployment.** Push the agent with an enrollment URL through your
+  MDM or deployment tool. That is all the setup there is.
+- **Rotation without re-touching endpoints.** Agent certs renew themselves,
+  and intermediates and server certs rotate freely. See [PKI](docs/security/pki.md).
+- **Multi-tenant.** Organizations are isolated end to end.
+
+## Components
+
+| Crate | What it is |
+|---|---|
+| `samara-agent` | Endpoint agent (Rust). Device posture checks, collectors, DLP enforcement, sync |
+| `samara-server` | Backend: agent gRPC endpoint (mTLS), admin REST API, compliance policy and posture alerts |
+| `samara-dlp` | Platform-independent content inspection engine |
+| `samara-proto` | Wire protocol (`proto/samara/v1/agent.proto`) |
+| `samara-common` | Shared types |
+| `samara-e2e` | End-to-end and adversarial security tests |
+
+See [docs/architecture.md](docs/architecture.md) and [docs/agent.md](docs/agent.md).
+
+## Quick start (development)
+
+```sh
+# 1. Dev PKI (root, intermediate, server cert) for the name agents will use
+cargo run -p samara-server -- init-pki --hostname localhost --dir pki
+
+# 2. Admin token: put the printed sha256 into samara-server.toml
+cargo run -p samara-server -- admin-token
+cp samara-server.example.toml samara-server.toml   # edit admin_token_sha256
+
+# 3. Run the server
+cargo run -p samara-server -- serve
+
+# 4. Create an organization and an enrollment URL
+TOKEN=...   # the admin token from step 2
+ORG=$(curl -s -H "Authorization: Bearer $TOKEN" -d '{"name":"Acme"}' \
+  -H 'content-type: application/json' localhost:8080/api/v1/orgs | jq -r .id)
+URL=$(curl -s -H "Authorization: Bearer $TOKEN" -d '{"ttl_hours":1}' \
+  -H 'content-type: application/json' \
+  localhost:8080/api/v1/orgs/$ORG/enrollment-tokens | jq -r .enrollment_url)
+
+# 5. Enroll and run an agent (dev data dir instead of the system location)
+echo "$URL" | cargo run -p samara-agent -- --data-dir dev-data enroll -
+cargo run -p samara-agent -- --data-dir dev-data run &
+cargo run -p samara-agent -- --data-dir dev-data status
+```
+
+## Testing
+
+```sh
+cargo test --workspace                       # unit + e2e + adversarial tests
+cargo clippy --all-targets -- -D warnings
+cargo deny check
+```
+
+## Contributing
+
+Please read [CONTRIBUTING.md](CONTRIBUTING.md). Security issues go to
+[SECURITY.md](SECURITY.md), never to public issues.
+
+## License
+
+Samara is licensed under the **GNU Affero General Public License v3.0 or
+later** ([LICENSE](LICENSE)), with an additional attribution requirement
+under AGPL §7(b) ([NOTICE](NOTICE)).
+
+In short: you can use, modify, and self-host Samara freely. If you distribute
+it, or run a modified version as a network service, you must publish your
+source under the same license **and** keep the attribution
+"Based on Samara (https://github.com/palmatum/samara)".

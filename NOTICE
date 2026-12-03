@@ -1,0 +1,27 @@
+Samara — open-source endpoint EDR and DLP
+Copyright (C) 2026 The Samara contributors
+https://github.com/palmatum/samara
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. See the LICENSE file for the full text.
+
+ADDITIONAL TERMS (GNU AGPL v3, Section 7(b))
+
+Pursuant to Section 7(b) of the GNU Affero General Public License version 3,
+the following additional term applies to this work and to all works based on
+it:
+
+  You must preserve this NOTICE file, and the attribution
+
+      "Based on Samara (https://github.com/palmatum/samara)"
+
+  in (a) the source code distribution, and (b) the Appropriate Legal Notices
+  displayed by any interactive user interface of a covered work (for example
+  an "About" screen, the agent's `status`/`--version` output, or the admin
+  console), and (c) the documentation of any product or service that
+  conveys the work or makes it available over a network.
+
+This term does not restrict the use of your own trademarks or product names;
+it only requires that the attribution above remains present and legible.

@@ -1,0 +1,430 @@
+# Trust boundaries
+
+Every place where data or control crosses from a less-trusted to a
+more-trusted context is listed here. Each entry states:
+
+- **Controls**: what enforces the boundary today.
+- **Code**: where that enforcement lives (reviewers: changes here are
+  boundary changes).
+- **Tests**: adversarial tests that try to cross it illegitimately.
+- **Gaps**: known weaknesses, with their planned fix. Gaps are bugs we
+  have chosen to write down instead of hiding.
+
+A PR that touches a boundary must update its entry here in the same PR.
+
+---
+
+## B1: Agent authenticates the server (anti-MITM)
+
+**Threat:** a network attacker (including one holding a publicly-trusted
+certificate for our hostname, a corporate TLS-inspection proxy, or malware that
+installed a local root CA) impersonates the server, so they can push policy,
+harvest telemetry, or steal enrollment tokens.
+
+**Controls**
+- The agent **never consults the OS trust store** and has no native-roots
+  code path compiled in.
+- **First contact is pinned.** The enrollment URL carries
+  `ca=sha256:<hex>`, the SHA-256 of the root CA certificate. During
+  enrollment the server's chain must contain a CA certificate with exactly
+  that hash, and the chain must fully validate (signature, validity, hostname)
+  with that certificate as the *sole* trust anchor. The leaf cannot be the
+  pinned certificate. There is no fallback when the pin is missing or wrong.
+- **After enrollment, the pinned root is the only anchor** (`roots.pem`).
+- TLS 1.3 only on the agent; TLS 1.2 signatures are refused outright.
+  (The server listener still *accepts* TLS 1.2 from other clients; agents
+  never offer it. Tracked under gaps.)
+- The server name is verified against the enrollment URL host.
+- The enrollment token is sent only after the pinned handshake succeeds,
+  so a MITM never sees it.
+
+**Code:** `crates/samara-agent/src/transport.rs` (`PinnedCaVerifier`,
+`connect_pinned`, `connect_anchored`), `crates/samara-agent/src/enroll.rs`
+(`parse_url`).
+
+**Tests:** `samara-e2e/tests/agent_channel.rs`:
+`impostor_server_is_rejected_at_enrollment`,
+`enrollment_without_matching_pin_fails`,
+`impostor_server_is_rejected_after_enrollment`; unit tests in `enroll.rs`
+and `transport.rs`. Mutation-checked: disabling the pin comparison makes the
+first two fail.
+
+**Gaps**
+- Root CA rotation (`GetTrustBundle`) is specified but returns
+  `UNIMPLEMENTED`. It must verify bundle signatures by a currently-trusted
+  root before it ships (see [pki.md](pki.md)).
+- No OCSP or CRL checking of the server cert; we rely on short server-cert
+  lifetimes.
+- Server-side TLS 1.2 is not disabled (tonic does not expose it). Fix
+  with a custom rustls acceptor.
+
+## B2: Server authenticates and authorizes agents
+
+**Threat:** a rogue client calls agent RPCs, impersonates another agent,
+or keeps using a revoked or stolen identity.
+
+**Controls**
+- mTLS: client certificates must chain to the Samara root and carry the
+  `clientAuth` EKU (verified by rustls/webpki in the TLS layer).
+- **Deny by default:** every RPC except `Enroll` starts with
+  `AgentApi::authenticate`. The agent id is taken **only** from the verified
+  certificate's CN (`samara-agent:<id>`), never from request fields.
+- **Revocation and clone detection on every call.** The store tracks the
+  serial of the newest certificate per agent. Only that serial is accepted,
+  plus the previous one during the renewal hand-over, until the new cert is
+  first used. Presenting any older (superseded) certificate means two parties
+  hold the identity. The agent is **revoked** and the event is audit-logged.
+  So a stolen `identity.pem` cannot be renewed into a permanent parallel
+  identity: as soon as the thief or the real agent uses a superseded cert,
+  the identity dies for both.
+- Long-lived event streams re-check revocation every
+  `REVOCATION_RECHECK_EVERY` (1,000) events, so revocation also cuts off an
+  open stream.
+- Agent certificates live 30 days. Renewal requires an accepted certificate,
+  a CSR with valid proof-of-possession, and a **different key** from the
+  presented certificate (enforced). Serial numbers are random, so they stay
+  unique even if a key is reused.
+- Events are attributed to the authenticated agent and its organization,
+  not to anything the agent claims.
+- Per-stream event cap (`MAX_EVENTS_PER_STREAM`), plus tonic's default 4 MiB
+  message limit.
+
+**Code:** `crates/samara-server/src/grpc.rs`, `crates/samara-server/src/lib.rs`
+(`serve_agents` TLS config), `crates/samara-common/src/lib.rs`
+(`agent_id_from_cn`).
+
+**Tests:** `rpcs_without_client_certificate_are_unauthenticated`,
+`client_cert_from_foreign_ca_is_rejected`,
+`revoked_agent_is_denied_everywhere`,
+`renewal_rotates_key_and_keeps_identity`,
+`stolen_identity_is_detected_and_revoked`,
+`old_certificate_is_dead_after_rotation_completes`,
+`renewal_with_the_same_key_is_rejected`,
+`revocation_cuts_off_an_open_event_stream`,
+`store::tests::superseded_certificate_revokes_agent`. All four new e2e tests
+were mutation-checked (each fails when its control is disabled).
+`enroll_sync_and_report_happy_path` (attribution).
+
+**Gaps**
+- The TLS layer accepts connections without a client cert, because `Enroll`
+  needs them. Enforcement is in the application layer. Splitting `Enroll` onto
+  its own listener would make mTLS mandatory at the TLS layer. Consider this
+  before 1.0.
+- No per-agent rate limiting.
+- Clone detection only fires once a superseded cert is *used*. A thief who
+  copies the key and never renews can act as the agent until the real
+  agent's next renewal, or until revocation. Hardware-bound keys (B5 gaps)
+  are the real fix.
+- In-memory store: a server restart forgets every agent, so the whole fleet
+  must re-enroll. **The persistent store is a prerequisite for any real
+  deployment.**
+- An agent offline for longer than its cert lifetime must re-enroll. This is
+  deliberate: expired credentials are never accepted.
+
+## B3: Enrollment
+
+**Threat:** an attacker enrolls rogue agents (to inject false telemetry or
+learn policy), brute-forces tokens, or obtains a certificate with a
+privileged identity.
+
+**Controls**
+- Tokens are 256-bit random values, stored **only as SHA-256 hashes**, and
+  shown to the admin once.
+- Tokens are scoped to a single organization, expire (default 24 h, max 30
+  days), can be use-limited, and can be revoked.
+- Consumption is atomic: validate, increment uses, and register the agent
+  happen under one lock (one transaction in the future DB store).
+- Every failure mode returns one indistinguishable error, so there is no
+  token oracle.
+- The CSR is parsed and its signature verified *before* a token use is
+  spent.
+- **The server decides everything in the certificate** except the public key:
+  CN, EKU (`clientAuth` only), no SANs, not a CA, lifetime. Requested
+  extensions are ignored.
+- The private key is generated on the endpoint and never transmitted.
+- The enrollment URL can be passed via stdin (`enroll -`) or
+  `SAMARA_ENROLL_URL`, keeping the token out of the process list (other
+  local users can read argv).
+- Attacker-influenced strings (hostname, org names) are logged with
+  `Debug` escaping, so they cannot inject forged `audit:` log lines.
+- Organization names are validated by the admin API: 1–100 characters, no
+  control characters. As defense in depth, the agent passes every
+  server-supplied string through `display_safe` before printing, so even a
+  compromised server cannot inject terminal escape sequences on endpoints.
+
+**Code:** `crates/samara-server/src/store.rs` (`enroll`, `create_token`),
+`crates/samara-server/src/grpc.rs` (`enroll`),
+`crates/samara-server/src/pki.rs` (`issue_agent_cert`).
+
+**Tests:** `enrollment_tokens_are_bounded`;
+`pki::tests::issues_agent_cert_with_server_chosen_identity`;
+`store::tests::token_lifecycle`; `admin_flow_issues_working_enrollment_url`.
+
+**Gaps**
+- No rate limiting on `Enroll` per source address.
+- Unlimited-use tokens, needed for MDM mass deployment, are bearer secrets
+  until they expire. Recommend short TTLs. Future: optional device
+  attestation (TPM / Apple Managed Device Attestation) at enrollment.
+
+## B4: Admin API
+
+**Threat:** an unauthenticated or under-privileged party changes policy,
+revokes agents, mints enrollment tokens, or reads telemetry.
+
+**Controls**
+- **Deny by default:** every `/api/*` route sits behind `require_admin`;
+  `/healthz` is the only public route. A test enumerates every route.
+- Admin tokens are configured only as SHA-256 hashes. Comparison is
+  constant-time across all configured hashes. Only the exact `Bearer` scheme
+  is accepted.
+- The listener **refuses to bind to a non-loopback address**, because it has
+  no TLS yet. Remote access must go through an authenticating TLS reverse
+  proxy.
+- The server refuses to start with no admin token configured.
+- Mutations are logged with an `audit:` prefix.
+- Policy input is validated. Unknown actions and severities are rejected,
+  and the server assigns policy versions.
+- Posture, compliance and alert routes (`/agents/{id}/posture`,
+  `/agents/{id}/compliance`, `/compliance`, `/alerts`,
+  `/alerts/{id}/acknowledge`) are org-scoped: an id under the wrong org
+  path returns 404, the same as an unknown id. All of them are covered by
+  the route-enumeration test.
+- Compliance policy input is strict: unknown fields (`deny_unknown_fields`),
+  unknown platforms, invalid or duplicate rules, and out-of-range thresholds
+  are rejected with 422. Rules naming a check no agent reports are accepted
+  but returned as `warnings`, so a typo'd check id is visible.
+  Policy changes and alert acknowledgements are audit-logged.
+
+**Code:** `crates/samara-server/src/admin.rs`.
+
+**Tests:** `samara-e2e/tests/admin_api.rs` (including
+`org_names_with_control_characters_are_rejected`), and
+`samara-e2e/tests/posture.rs` (`posture_is_org_scoped_and_unauthenticated_reports_fail`),
+`samara-e2e/tests/compliance.rs` (`compliance_policy_input_is_validated`,
+`compliance_and_alerts_are_org_scoped`).
+
+**Gaps (high priority, required before production use)**
+- No TLS on the admin listener itself.
+- Static bearer tokens. Planned: OIDC SSO with MFA required, and short-lived
+  sessions.
+- No RBAC: any admin token can act on **every** organization. Planned:
+  per-org roles (viewer / operator / policy-admin / owner).
+- The audit log is only structured tracing. Planned: an append-only,
+  tamper-evident audit table, exportable.
+- No CSRF or browser protections yet, because there is no web UI yet. They
+  must land together with any UI.
+- Sensitive operations (CA operations, org deletion) should require
+  re-authentication or two-person approval.
+
+## B5: PKI and key custody
+
+**Threat:** theft or misuse of CA or agent private keys; an inability to
+rotate keys without re-touching every endpoint.
+
+**Controls**
+- Three tiers: offline **root** (pinned by agents) → online **intermediate**
+  → short-lived leaves (server TLS 90 days, agents 30 days). The server
+  process never needs the root key.
+- Path-length constraints: root `pathlen:1`, intermediate `pathlen:0`.
+- Agent: keys are written with `0600` permissions *at creation*, with no
+  window where they are readable by others. Writes are atomic: temp file,
+  fsync, rename. Server `init-pki`: keys are created `0600` with
+  `create_new` (never overwrites). That write is not atomic, which is
+  acceptable for one-time init.
+- Agent certificate serials are random (127-bit), never derived from the key.
+- The agent key and cert share one file (`identity.pem`), so rotation is one
+  atomic rename. A crash cannot leave a mismatched key/cert pair.
+- Agents rotate their key at every renewal.
+- Rotation runbooks: [pki.md](pki.md).
+
+**Code:** `crates/samara-server/src/pki.rs`, `crates/samara-agent/src/state.rs`,
+`crates/samara-agent/src/identity.rs`.
+
+**Tests:** `pki::tests::*`, `identity::tests::*`,
+`state::tests::file_modes_are_exact_regardless_of_umask`,
+`renewal_rotates_key_and_keeps_identity`.
+
+**Gaps**
+- `init-pki` writes the root key to disk, which is for development only. It
+  warns at init and on every server start. Production tooling for an offline
+  or HSM root is needed.
+- No tooling yet to rotate the intermediate or server leaf (manual).
+- Windows: key files do not yet get restrictive ACLs. Planned: SYSTEM-only
+  ACLs, then CNG/TPM-backed non-exportable keys. macOS: Keychain or Secure
+  Enclave.
+
+## B6: Endpoint local boundary
+
+**Threat:** a local unprivileged user or malware reads the agent identity,
+alters its state, or silences it.
+
+**Controls**
+- The agent has **no local configuration surface**. Everything is managed on
+  the backend. The `status` readout is read-only.
+- Unix: the agent refuses a data directory that is a symlink or is owned by
+  a different account, which defeats pre-creation by a local user. Modes are set
+  explicitly, independent of umask: directory `0755` (so users can run
+  `status`), `identity.pem` `0600`, everything else `0644`. In particular,
+  `roots.pem` (the trust anchor) is never group- or world-writable.
+- **Posture checks run OS tools as a privileged process** (`posture/exec.rs`):
+  absolute paths only (relative paths are refused), no shell, fixed argument
+  vectors, stdin closed, a timeout with kill-on-drop, and at most 1 MiB per
+  stream held in memory (the rest is drained and discarded). The environment
+  is cleared on every OS and replaced with a fixed minimum: on Unix `PATH`
+  and the `C` locale; on Windows `SystemRoot`, `windir`, `SystemDrive`,
+  `ComSpec`, System32-only `PATH`, system-only `PSModulePath`, and `TEMP`.
+  On Windows a constant PowerShell script runs via `-EncodedCommand
+  -NoProfile -NonInteractive` and returns JSON, so nothing external is ever
+  interpolated into a command. On macOS parsers match whole lines of stdout
+  only. Tool output that isn't recognized maps to UNKNOWN, never PASS.
+  Verified on macOS 27 and Windows 11 hosts (see posture.md).
+
+**Gaps**
+- **Windows: release blocker.** `%ProgramData%` default ACLs let ordinary
+  users read inherited files and *create subfolders*. A local user could
+  pre-create `%ProgramData%\Samara`, plant `roots.pem` (defeating B1) or read
+  `identity.pem`. Required before any Windows release: create the directory
+  with a SYSTEM/Administrators-only DACL, and refuse a pre-existing directory
+  with any other owner or ACL. Add Windows CI tests for it. (Found by
+  independent review; not yet verified on a Windows host.)
+- Status and enrollment files are not integrity-protected. Today they are
+  display-only, so they must never become inputs to security decisions.
+- **Posture is self-reported and falsifiable** by anyone with local admin
+  rights (stop or patch the agent, shim the OS tools, edit
+  `posture.toml`). The server treats it as evidence only. It must not
+  become the sole input to an access decision (e.g. conditional access)
+  until there is hardware-backed attestation (TPM / Secure Enclave). The
+  server-side compliance verdict inherits this: "compliant" means the
+  device *says* it is configured correctly. The verdict sent back to the
+  agent is display-only; the agent never acts on it. Docs:
+  [posture.md](../posture.md).
+- Third-party firewall/antivirus status comes from SecurityCenter2, which
+  products register themselves. Any local admin can register a fake
+  product, and entries can outlive an uninstall. So it never turns
+  `firewall` into PASS; it is a separate `firewall_third_party` check that
+  only counts if the org requires it.
+- Platform-specific rules follow the platform the agent declared at
+  enrollment, which is self-reported. A required check that a device
+  doesn't report is `unknown`, not compliant.
+- Windows: PowerShell is located through `%SystemRoot%` (validated as an
+  absolute path). Only administrators can change a service's environment,
+  and administrators are already outside this boundary.
+- No tamper resistance yet. Planned: Windows protected process (PPL via
+  ELAM) and service hardening; macOS System Extension + Endpoint Security
+  self-protection; a heartbeat-gap alert on the server so a silenced agent
+  becomes visible.
+- Windows ACLs (see above and B5).
+
+## B7: Tenant isolation
+
+**Threat:** organization A reads or affects organization B.
+
+**Controls**
+- Agents belong to exactly one organization, fixed by the enrollment token
+  server-side. The agent cannot choose or change it.
+- Agent RPCs scope policy and events to the authenticated agent's stored
+  organization.
+- Admin routes are org-scoped, and revoke operations check that the target
+  belongs to the org in the path.
+- Event storage is capped **per organization**, so one tenant's volume cannot
+  evict another tenant's evidence. So are alerts (10,000 per org).
+- Posture lookups, compliance policies, evaluations and alerts are keyed by
+  organization. Acknowledging an alert only searches the path's org, so an
+  alert id from another org returns 404.
+
+**Code:** `store.rs`, `grpc.rs`, `admin.rs`.
+
+**Tests:** `agents_only_see_their_own_organization`,
+`posture_is_org_scoped_and_unauthenticated_reports_fail`,
+`compliance_and_alerts_are_org_scoped`,
+`store::tests::one_org_cannot_evict_another_orgs_events`,
+`store::tests::revoked_agents_are_inactive_and_org_scoped`.
+
+**Gaps**
+- Admin tokens are global (see B4 RBAC). Tenant isolation for
+  administrators does not exist yet.
+- A noisy agent can still evict older events *within its own org*. Per-agent
+  rate limits are needed.
+- When an org is full of open alerts (10,000), further alerts are refused
+  and only logged. An "alerts suppressed" marker visible in the API is
+  planned.
+
+## B8: Sensitive data handling
+
+**Threat:** Samara itself becomes a data-exfiltration channel or a
+surveillance store.
+
+**Controls**
+- The DLP engine reports **redacted** samples only (`redact`): values of up
+  to 8 alphanumerics are fully masked, and longer ones show only the last 4.
+  Raw matches never leave `samara-dlp`.
+- The DLP engine has no I/O and is platform-independent, which makes it easy
+  to test and fuzz.
+- **Agent reports are untrusted input.** Posture reports
+  (`samara-server/src/posture.rs`) are rejected if they are empty, have
+  more than 64 checks, or contain invalid (`[a-z0-9_]{1,64}`) or duplicate
+  ids. An invalid report is dropped on its own (logged as an event); it
+  neither replaces the last good posture nor discards the other events in
+  the stream. Unknown enum values are stored as `unknown`, never `pass`.
+  Title, detail and value are stripped of control characters *and*
+  invisible formatting characters (bidi overrides, zero-width, line
+  separators, BOM, tag characters: `display_safe`) and capped
+  (100 / 300 / 64 chars). Posture is stored only under the authenticated
+  agent's id, and only while that agent is active: a revoked agent's
+  report on an already-open stream is refused. Only the newest valid
+  posture report in a stream is applied, so one stream can't trigger
+  thousands of evaluations.
+- **Alerts are bounded.** At most one open alert per (agent, check), at most
+  20 new alerts per agent per hour (excess counted, logged and dropped), and
+  10,000 per org. Resolved alerts are evicted oldest first; open alerts are
+  never evicted (new ones are refused instead), so many agents together
+  can't push real open alerts out. Open alerts are indexed by agent and
+  check, so reconciling a report doesn't scan the org's alerts under the
+  store lock. Revocation (by an admin or by clone detection) resolves the
+  agent's alerts, and is re-checked under the lock, so a report racing a
+  revoke can't leave alerts open.
+- Every stored event's id is capped at 64 characters and its summary at
+  4 KiB, which bounds per-event memory across the per-org event cap.
+  Posture events are stored as a count summary rather than the raw report.
+
+**Code:** `crates/samara-dlp/src/lib.rs`, `crates/samara-server/src/posture.rs`,
+`crates/samara-server/src/grpc.rs` (`report_events`).
+
+**Tests:** `samara-dlp` unit tests (including
+`redaction_never_leaks_short_values`), `posture::tests`, and
+`samara-e2e/tests/posture.rs` (`malformed_reports_are_dropped_alone_and_do_not_replace_good_posture`,
+`hostile_text_and_enums_are_neutralised`), `samara-e2e/tests/compliance.rs`
+(`a_flapping_agent_cannot_flood_alerts`,
+`only_the_newest_posture_report_in_a_stream_is_applied`),
+`store::tests` (`full_org_refuses_new_alerts_rather_than_evicting_open_ones`,
+`revocation_closes_alerts_even_when_racing_a_report`), and
+`samara_common::tests` (invisible-character stripping).
+
+**Gaps**
+- Telemetry (command lines, paths) is stored unencrypted in memory. A data
+  retention policy and per-org encryption at rest are needed with the DB.
+- No fuzzing harness yet (`cargo-fuzz` on `scan`).
+- Endpoint-supplied text (hostname, titles, details) is sanitised for
+  terminals and logs, not for HTML. Any future web console or export must
+  escape it for its own output format.
+- The posture of a revoked agent is kept for the record (it is no longer
+  updated, and its alerts are resolved). Retention rules come with the DB.
+
+## B9: Supply chain and release integrity
+
+**Controls**
+- `Cargo.lock` is committed. `cargo-deny` checks advisories, licenses, and
+  sources in CI.
+- Protobuf is compiled with a vendored `protoc`, with no system tools.
+- Workflows run with least-privilege `permissions`. Untrusted PR fields are
+  passed through environment variables, never interpolated into scripts.
+- Dependabot covers both Cargo and GitHub Actions.
+
+**Gaps**
+- GitHub Actions are pinned by tag, not commit SHA. Pin them before the first
+  release.
+- No signed releases or SBOM yet. Planned: Sigstore/cosign signatures and SLSA
+  provenance. Windows Authenticode and an EV-signed driver; Apple Developer
+  ID notarization.
+- Agent self-update does not exist yet. When it lands, it must verify
+  signatures against keys pinned in the agent, never via the OS trust store.

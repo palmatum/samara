@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The long-running agent service: sync with the server, rotate credentials,
+//! apply policy, and ship telemetry.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use samara_proto::v1::agent_service_client::AgentServiceClient;
+use samara_proto::v1::{
+    Event, GetPolicyRequest, HeartbeatRequest, Policy, RenewCertificateRequest,
+};
+use tokio::sync::{mpsc, watch};
+use tonic::transport::Channel;
+use tracing::{info, warn};
+
+use crate::collectors;
+use crate::identity;
+use crate::posture;
+use crate::state::{self, Status, Store};
+use crate::transport::{self, ServerTarget};
+
+const DEFAULT_HEARTBEAT_SECS: u32 = 60;
+const MAX_BATCH: usize = 1_000;
+const QUEUE_CAPACITY: usize = 10_000;
+
+pub async fn run(store: Store) -> Result<()> {
+    let enrollment = store
+        .enrollment()?
+        .context("agent is not enrolled; run `samara-agent enroll <url>` first")?;
+    let target = ServerTarget {
+        addr: enrollment.server_addr.clone(),
+        server_name: enrollment.server_name.clone(),
+    };
+    info!(agent_id = %enrollment.agent_id, org = %enrollment.organization_name, "starting");
+
+    let (tx, mut rx) = mpsc::channel::<Event>(QUEUE_CAPACITY);
+    // TODO: start/stop collectors according to `Policy.collectors`.
+    tokio::spawn(collectors::process::run(tx.clone(), Duration::from_secs(2)));
+    let (posture_interval, posture_interval_rx) = watch::channel(0u32);
+    let outbox = posture::Outbox::default();
+    tokio::spawn(posture::run(
+        outbox.clone(),
+        store.clone(),
+        posture_interval_rx,
+    ));
+
+    let mut status = store.status()?;
+    let mut policy = Policy::default();
+    let mut client: Option<AgentServiceClient<Channel>> = None;
+
+    loop {
+        status.last_attempt_ms = Some(samara_common::now_ms());
+        let result = async {
+            if client.is_none() {
+                // Re-read every time: roots and identity may have been rotated.
+                let roots = store.read_file(state::CA_FILE)?;
+                let identity = store.read_file(state::IDENTITY_FILE)?;
+                client = Some(transport::connect_anchored(&target, &roots, &identity).await?);
+            }
+            let c = client.as_mut().expect("connected above");
+            let rotated = sync_once(&store, c, &mut policy, &mut rx, &outbox, &mut status).await?;
+            posture_interval.send_if_modified(|v| {
+                let changed = *v != policy.posture_interval_secs;
+                *v = policy.posture_interval_secs;
+                changed
+            });
+            if rotated {
+                client = None; // reconnect with the new identity
+            }
+            anyhow::Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                status.last_sync_ms = status.last_attempt_ms;
+                status.last_error = None;
+            }
+            Err(e) => {
+                warn!("sync failed: {e:#}");
+                status.last_error = Some(format!("{e:#}"));
+                client = None;
+            }
+        }
+        if let Err(e) = store.save_status(&status) {
+            warn!("could not write status: {e:#}");
+        }
+        let secs = match status.heartbeat_secs {
+            0 => DEFAULT_HEARTBEAT_SECS,
+            s => s,
+        };
+        // Sync early when a fresh posture report is waiting. After a failed
+        // sync keep the normal back-off so a broken server isn't hammered.
+        if status.last_error.is_none() {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(secs.into())) => {}
+                _ = outbox.ready() => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_secs(secs.into())).await;
+        }
+    }
+}
+
+/// One round-trip with the server. Returns true if the identity was rotated.
+async fn sync_once(
+    store: &Store,
+    client: &mut AgentServiceClient<Channel>,
+    policy: &mut Policy,
+    rx: &mut mpsc::Receiver<Event>,
+    outbox: &posture::Outbox,
+    status: &mut Status,
+) -> Result<bool> {
+    let hb = client
+        .heartbeat(HeartbeatRequest {
+            host: Some(crate::host_info()),
+            policy_version: policy.version,
+        })
+        .await?
+        .into_inner();
+    status.heartbeat_secs = hb.next_heartbeat_secs;
+    if let Some(org) = hb.organization {
+        status.organization_name = Some(org.name);
+    }
+    status.compliance = hb.compliance.map(state::Compliance::from);
+    // TODO: when hb.trust_bundle_version changes, GetTrustBundle, verify its
+    // signature against a currently-trusted root, then replace CA_FILE.
+
+    if hb.latest_policy_version != policy.version {
+        *policy = client
+            .get_policy(GetPolicyRequest {
+                current_version: policy.version,
+            })
+            .await?
+            .into_inner();
+        status.policy_version = policy.version;
+        info!(
+            version = policy.version,
+            rules = policy.dlp_rules.len(),
+            "applied policy"
+        );
+    }
+
+    // Posture goes on its own stream so a problem with other telemetry can't
+    // drop it, and stays in the outbox until the server has accepted it.
+    if let Some(report) = outbox.peek() {
+        let id = report.id.clone();
+        let resp = client
+            .report_events(tokio_stream::iter([report]))
+            .await
+            .context("uploading posture report")?
+            .into_inner();
+        outbox.ack(&id);
+        // The verdict after this report (the heartbeat's predates it).
+        if let Some(c) = resp.compliance {
+            status.compliance = Some(state::Compliance::from(c));
+        }
+    }
+
+    // TODO: durable on-disk queue so events survive restarts and outages.
+    let mut batch = Vec::new();
+    while batch.len() < MAX_BATCH {
+        match rx.try_recv() {
+            Ok(ev) => batch.push(ev),
+            Err(_) => break,
+        }
+    }
+    if !batch.is_empty() {
+        let n = batch.len();
+        client.report_events(tokio_stream::iter(batch)).await?;
+        info!(events = n, "uploaded events");
+    }
+
+    renew_if_due(store, client, status).await
+}
+
+async fn renew_if_due(
+    store: &Store,
+    client: &mut AgentServiceClient<Channel>,
+    status: &mut Status,
+) -> Result<bool> {
+    let current = store.read_file(state::IDENTITY_FILE)?;
+    let (not_before, not_after) = identity::validity_ms(&current)?;
+    status.cert_not_after_ms = Some(not_after);
+    if !identity::needs_renewal(not_before, not_after, samara_common::now_ms()) {
+        return Ok(false);
+    }
+
+    info!("agent certificate is due for renewal; rotating key");
+    let (key, csr) = identity::new_key_and_csr()?;
+    let resp = client
+        .renew_certificate(RenewCertificateRequest { csr_pem: csr })
+        .await
+        .context("certificate renewal rejected")?
+        .into_inner();
+    let (_, new_not_after) = identity::validity_ms(&resp.client_cert_pem)?;
+    store.write_secret(
+        state::IDENTITY_FILE,
+        &format!("{}{}{}", resp.client_cert_pem, resp.chain_pem, key),
+    )?;
+    status.cert_not_after_ms = Some(new_not_after);
+    Ok(true)
+}

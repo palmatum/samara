@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Samara contributors
+//
+// Wire protocol between Samara endpoint agents and the Samara server.
+//
+// Transport security model:
+//   * Agents never use the OS trust store. The enrollment URL pins the
+//     SHA-256 of an offline root CA; afterwards that root (or a signed trust
+//     bundle) is the agent's only trust anchor. See docs/security-model.md.
+//   * `Enroll` is the only RPC callable without a client certificate. It is
+//     authenticated by a short-lived, single-use enrollment token and returns
+//     a short-lived client certificate from the agent-issuing intermediate.
+//   * Agent certificates are rotated with `RenewCertificate` well before
+//     expiry, without re-enrollment.
+//   * Agents carry no local configuration: everything (policy, collectors,
+//     heartbeat cadence) is managed on the backend and delivered here.
+//   * All other RPCs require mutual TLS; the agent identity is derived from
+//     the verified client certificate, never from request fields.
+syntax = "proto3";
+
+package samara.v1;
+
+service AgentService {
+  // Exchange an enrollment token + CSR for an agent identity certificate.
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+
+  // Liveness + lightweight status. The response tells the agent whether a
+  // newer policy is available.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Fetch the current policy bundle for this agent.
+  rpc GetPolicy(GetPolicyRequest) returns (Policy);
+
+  // Stream telemetry and alerts to the server.
+  rpc ReportEvents(stream Event) returns (ReportEventsResponse);
+
+  // Rotate the agent's client certificate using its current (valid) one.
+  // The agent generates a fresh key pair for every renewal.
+  rpc RenewCertificate(RenewCertificateRequest) returns (RenewCertificateResponse);
+
+  // Fetch the current set of trusted root CAs (for root CA rotation).
+  rpc GetTrustBundle(GetTrustBundleRequest) returns (TrustBundle);
+}
+
+enum Platform {
+  PLATFORM_UNSPECIFIED = 0;
+  PLATFORM_WINDOWS = 1;
+  PLATFORM_MACOS = 2;
+  PLATFORM_LINUX = 3;
+}
+
+message HostInfo {
+  string hostname = 1;
+  Platform platform = 2;
+  string os_version = 3;
+  string arch = 4;
+  string agent_version = 5;
+}
+
+message EnrollRequest {
+  string enrollment_token = 1;
+  // PEM-encoded PKCS#10 CSR. The private key never leaves the endpoint.
+  string csr_pem = 2;
+  HostInfo host = 3;
+}
+
+message Organization {
+  string id = 1;
+  string name = 2;
+}
+
+message EnrollResponse {
+  string agent_id = 1;
+  string client_cert_pem = 2;
+  // Issuing intermediate(s), leaf-first order, excluding the root.
+  string chain_pem = 3;
+  // The organization the enrollment token was scoped to. An agent belongs to
+  // exactly one organization; it is decided server-side, never by the agent.
+  Organization organization = 4;
+}
+
+message HeartbeatRequest {
+  HostInfo host = 1;
+  uint64 policy_version = 2;
+}
+
+message HeartbeatResponse {
+  uint64 latest_policy_version = 1;
+  // Suggested seconds until the next heartbeat.
+  uint32 next_heartbeat_secs = 2;
+  // Current organization details (names can be changed on the backend).
+  Organization organization = 3;
+  // Version of the trust bundle; fetch with GetTrustBundle when it changes.
+  uint64 trust_bundle_version = 4;
+  // The backend's verdict on this device's latest posture report, for the
+  // local status readout. Informational only on the agent.
+  ComplianceSummary compliance = 5;
+}
+
+enum ComplianceState {
+  COMPLIANCE_STATE_UNSPECIFIED = 0;
+  // No posture report received yet.
+  COMPLIANCE_STATE_NOT_EVALUATED = 1;
+  COMPLIANCE_STATE_COMPLIANT = 2;
+  COMPLIANCE_STATE_NONCOMPLIANT = 3;
+  // No failures, but a required check could not be determined.
+  COMPLIANCE_STATE_UNKNOWN = 4;
+  // The last report is older than the org's staleness limit.
+  COMPLIANCE_STATE_STALE = 5;
+}
+
+message ComplianceSummary {
+  ComplianceState state = 1;
+  // Required checks that failed under the org's compliance policy.
+  repeated string failing_check_ids = 2;
+  // Checks the organization has chosen to ignore on this device.
+  repeated string ignored_check_ids = 3;
+}
+
+message RenewCertificateRequest {
+  string csr_pem = 1;
+}
+
+message RenewCertificateResponse {
+  string client_cert_pem = 1;
+  // Issuing intermediate(s), leaf-first order, excluding the root.
+  string chain_pem = 2;
+}
+
+message GetTrustBundleRequest {
+  uint64 current_version = 1;
+}
+
+// Root CA set the agent should trust. Delivered over an already-anchored
+// mTLS channel *and* signed, so that a compromised server alone cannot
+// replace the agents' trust anchors.
+message TrustBundle {
+  uint64 version = 1;
+  repeated string root_certs_pem = 2;
+  // Detached signature over (version || root_certs_pem...) by a root key the
+  // agent currently trusts. Agents MUST reject bundles that fail this check.
+  message Signature {
+    // SHA-256 of the signing root certificate (DER).
+    bytes signer_sha256 = 1;
+    bytes signature = 2;
+  }
+  repeated Signature signatures = 3;
+}
+
+message GetPolicyRequest {
+  uint64 current_version = 1;
+}
+
+enum Action {
+  ACTION_UNSPECIFIED = 0;
+  // Record only.
+  ACTION_AUDIT = 1;
+  // Record and raise an alert.
+  ACTION_ALERT = 2;
+  // Prevent the operation (where the platform supports it) and alert.
+  ACTION_BLOCK = 3;
+}
+
+enum Severity {
+  SEVERITY_UNSPECIFIED = 0;
+  SEVERITY_INFO = 1;
+  SEVERITY_LOW = 2;
+  SEVERITY_MEDIUM = 3;
+  SEVERITY_HIGH = 4;
+  SEVERITY_CRITICAL = 5;
+}
+
+message DlpRule {
+  string id = 1;
+  string name = 2;
+  // Built-in detector ids (e.g. "credit_card", "aws_access_key").
+  repeated string detectors = 3;
+  // Minimum number of matches before the rule fires.
+  uint32 min_matches = 4;
+  Action action = 5;
+  Severity severity = 6;
+  // Channels the rule applies to, e.g. "usb", "cloud_upload", "clipboard".
+  repeated string channels = 7;
+}
+
+message Policy {
+  uint64 version = 1;
+  repeated DlpRule dlp_rules = 2;
+  // Telemetry collectors to enable, e.g. "process", "file", "network".
+  repeated string collectors = 3;
+  // How often to evaluate device posture. 0 = agent default (15 minutes).
+  uint32 posture_interval_secs = 4;
+}
+
+message ProcessInfo {
+  uint32 pid = 1;
+  uint32 ppid = 2;
+  string executable = 3;
+  repeated string argv = 4;
+  string user = 5;
+  // Hex SHA-256 of the executable image, if computed.
+  string sha256 = 6;
+  // Code-signing identity (Authenticode subject / Apple team id).
+  string signer = 7;
+}
+
+message ProcessStart {
+  ProcessInfo process = 1;
+}
+
+message FileActivity {
+  enum Operation {
+    OPERATION_UNSPECIFIED = 0;
+    OPERATION_CREATE = 1;
+    OPERATION_WRITE = 2;
+    OPERATION_RENAME = 3;
+    OPERATION_DELETE = 4;
+  }
+  Operation operation = 1;
+  string path = 2;
+  string target_path = 3;
+  ProcessInfo process = 4;
+}
+
+message DlpMatch {
+  string rule_id = 1;
+  string detector = 2;
+  uint32 count = 3;
+  // Redacted sample, never the raw sensitive value.
+  string redacted_sample = 4;
+}
+
+message DlpViolation {
+  string channel = 1;
+  string resource = 2;
+  repeated DlpMatch matches = 3;
+  Action action_taken = 4;
+  ProcessInfo process = 5;
+}
+
+// Device posture: security configuration of the endpoint, as observed by
+// the agent. Self-reported: a local administrator can falsify it (see
+// docs/security/boundaries.md, B6). Treat as evidence, not proof.
+enum CheckState {
+  CHECK_STATE_UNSPECIFIED = 0;
+  CHECK_STATE_PASS = 1;
+  CHECK_STATE_FAIL = 2;
+  // Configured, but weaker than recommended (e.g. encryption in progress).
+  CHECK_STATE_WARN = 3;
+  // The agent could not determine the state (tool missing, error, timeout).
+  CHECK_STATE_UNKNOWN = 4;
+  CHECK_STATE_NOT_APPLICABLE = 5;
+}
+
+message PostureCheck {
+  // Stable identifier, e.g. "firewall", "disk_encryption". [a-z0-9_]{1,64}
+  string id = 1;
+  string title = 2;
+  CheckState state = 3;
+  // Short human-readable evidence, e.g. "FileVault is On."
+  string detail = 4;
+  // Impact if this check fails.
+  Severity severity = 5;
+  // Optional machine-readable measurement the backend can evaluate against
+  // org thresholds: os_version -> "10.0.26100.2314" / "15.1.1",
+  // screen_lock -> idle seconds until a password is required, os_updates ->
+  // days since the last update (Windows) or pending update count (macOS).
+  string value = 6;
+}
+
+message PostureReport {
+  repeated PostureCheck checks = 1;
+}
+
+message Event {
+  // Client-generated UUID, used for idempotent ingestion.
+  string id = 1;
+  // Unix epoch milliseconds.
+  int64 timestamp_ms = 2;
+  Severity severity = 3;
+  oneof kind {
+    ProcessStart process_start = 10;
+    FileActivity file_activity = 11;
+    DlpViolation dlp_violation = 12;
+    PostureReport posture_report = 13;
+  }
+}
+
+message ReportEventsResponse {
+  uint64 accepted = 1;
+  // Set when the stream carried a valid posture report: the device's
+  // compliance verdict after it, so the status readout doesn't lag a
+  // heartbeat. Display only, like HeartbeatResponse.compliance.
+  ComplianceSummary compliance = 2;
+}

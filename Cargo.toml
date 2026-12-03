@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/palmatum/samara"
+authors = ["Samara contributors"]
+rust-version = "1.88"
+
+[workspace.dependencies]
+samara-proto = { path = "crates/samara-proto", version = "0.1.0" }
+samara-common = { path = "crates/samara-common", version = "0.1.0" }
+samara-dlp = { path = "crates/samara-dlp", version = "0.1.0" }
+samara-agent = { path = "crates/samara-agent", version = "0.1.0" }
+samara-server = { path = "crates/samara-server", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

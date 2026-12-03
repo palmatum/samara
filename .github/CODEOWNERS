@@ -1,0 +1,16 @@
+# Every change requires security review (docs/security/review-process.md).
+# Replace with a team (e.g. @palmatum/security) once the org has one.
+*                                   @palmatum
+
+# Boundary-critical paths: branch protection should require 2 approvals here.
+/crates/samara-agent/src/transport.rs  @palmatum
+/crates/samara-agent/src/enroll.rs     @palmatum
+/crates/samara-agent/src/identity.rs   @palmatum
+/crates/samara-server/src/pki.rs       @palmatum
+/crates/samara-server/src/grpc.rs      @palmatum
+/crates/samara-server/src/admin.rs     @palmatum
+/crates/samara-e2e/                    @palmatum
+/proto/                                @palmatum
+/.github/                              @palmatum
+/deny.toml                             @palmatum
+/docs/security/                        @palmatum

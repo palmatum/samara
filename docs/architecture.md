@@ -1,0 +1,63 @@
+# Architecture
+
+```text
+                       ┌──────────────────────── samara-server ────────────────────────┐
+ samara-agent          │                                                               │
+ ┌───────────────┐     │  agent listener :8443          admin listener 127.0.0.1:8080  │
+ │ collectors    │     │  gRPC, TLS 1.3, mTLS            REST/JSON, bearer auth         │
+ │ DLP engine    │◄───►│  ┌──────────────┐              ┌─────────────────┐            │
+ │ sync loop     │     │  │ grpc.rs      │              │ admin.rs        │◄── admins  │
+ │ identity.pem  │     │  │ authenticate │              │ require_admin   │            │
+ │ roots.pem     │     │  └──────┬───────┘              └────────┬────────┘            │
+ └───────────────┘     │         └──────────► store.rs ◄─────────┘                     │
+                       │                      (orgs, tokens, agents, policy, events,   │
+                       │                       posture, compliance, alerts)            │
+                       │                      pki.rs (intermediate CA)                 │
+                       └───────────────────────────────────────────────────────────────┘
+```
+
+## Agent lifecycle
+
+1. **Enroll** (once): `samara-agent enroll '<url>'`. Pinned TLS, token + CSR
+   in, certificate + organization out. See [security/pki.md](security/pki.md).
+2. **Run** (service): every heartbeat (server-controlled, default 60 s):
+   - `Heartbeat` → server reports latest policy version, org name, cadence,
+     trust bundle version, and the device's compliance verdict (display only)
+   - `GetPolicy` when the version changed
+   - `ReportEvents` streams queued telemetry
+   - `RenewCertificate` when ⅔ of cert lifetime has elapsed, with a fresh key
+   - writes `status.toml` for the read-only status readout
+   - separately, the posture scheduler checks device health on the policy
+     interval and puts a `PostureReport` in a latest-wins outbox, which wakes
+     the sync loop. The report is uploaded on its own stream and kept until
+     the server accepts it. The server judges it against the org's
+     compliance policy (`compliance.rs`) and opens or resolves alerts
+     ([posture.md](posture.md))
+3. **Status**: `samara-agent status` shows organization, sync state, last
+   sync, policy version, cert expiry, compliance, and device health.
+
+## Protocol
+
+`proto/samara/v1/agent.proto`. Compatibility rules:
+- Never reuse or renumber fields. Add new fields as optional.
+- Breaking changes go in a new package (`samara.v2`), served side by side.
+- Protocol changes need two security approvals (see review process).
+
+## Storage
+
+The scaffold uses an in-memory store (`store.rs`). Its method surface is the
+contract for the planned PostgreSQL store, where every multi-step check
+(e.g. token consumption) must be a single transaction.
+
+## Roadmap
+
+1. **Native sensors**: Windows ETW + minifilter + WFP; macOS Endpoint Security
+   + Network Extension (see `crates/samara-agent/src/collectors/mod.rs`).
+2. **Admin hardening**: TLS, OIDC + MFA, per-org RBAC, append-only audit log
+   (boundary B4 gaps).
+3. **PostgreSQL store**, retention policies, encryption at rest.
+4. **Detection engine** on the server; alert routing (webhook, SIEM, email).
+5. **Web admin console**.
+6. **Signed trust bundles** for root rotation; signed releases; agent
+   self-update with pinned signing keys.
+7. Tray / menu-bar status indicator reading `status.toml`.
