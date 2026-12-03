@@ -96,6 +96,9 @@ pub fn required_role(method: &Method, route: &str) -> Option<Role> {
         "/orgs/{org}/compliance" if method == Method::PUT => PolicyAdmin,
         "/orgs/{org}/alerts" if read => Viewer,
         "/orgs/{org}/alerts/{id}/acknowledge" if method == Method::POST => Operator,
+        "/orgs/{org}/alerts/{id}/resolve" if method == Method::POST => Operator,
+        "/orgs/{org}/detections" if read => Viewer,
+        "/orgs/{org}/detections" if method == Method::PUT => PolicyAdmin,
         "/orgs/{org}/policy" if read => Viewer,
         "/orgs/{org}/policy" if method == Method::PUT => PolicyAdmin,
         "/orgs/{org}/events" if read => Viewer,
@@ -615,11 +618,16 @@ mod tests {
             required_role(&M::PUT, "/orgs/{org}/compliance"),
             Some(Role::PolicyAdmin)
         );
+        assert_eq!(
+            required_role(&M::PUT, "/orgs/{org}/detections"),
+            Some(Role::PolicyAdmin)
+        );
         for r in [
             "/orgs/{org}/enrollment-tokens",
             "/orgs/{org}/enrollment-tokens/{id}/revoke",
             "/orgs/{org}/agents/{id}/revoke",
             "/orgs/{org}/alerts/{id}/acknowledge",
+            "/orgs/{org}/alerts/{id}/resolve",
         ] {
             assert_eq!(required_role(&M::POST, r), Some(Role::Operator), "{r}");
         }

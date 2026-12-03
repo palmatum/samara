@@ -64,7 +64,10 @@ process.
    re-authentication for sensitive operations (boundary B4 gaps).
 3. **Storage**: SQLite persistence done. Next: a PostgreSQL backend for
    multiple server processes, retention policies, encryption at rest.
-4. **Detection engine** on the server; alert routing (webhook, SIEM, email).
+4. **Detection engine**: per-org rules on process and file events with
+   built-in rules for common ransomware and intrusion commands, DLP alerts,
+   and notifications to webhooks, Slack and Splunk done (boundary B11).
+   Next: sequence and threshold rules, email, sensor coverage.
 5. **Web admin console**: dashboard and role-aware admin actions done
    (enrollment URLs, compliance rules, acknowledge, revoke, organizations,
    audit log). Next: agent policy editing, global audit view.

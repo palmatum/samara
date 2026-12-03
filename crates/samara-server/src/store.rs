@@ -32,6 +32,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::compliance::CompliancePolicy;
+use crate::detect::DetectionPolicy;
 use crate::posture::{Check, Posture};
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,9 +138,12 @@ pub const MAX_EVENTS_PER_ORG: usize = 100_000;
 /// `last_seen_ms` is rewritten at most this often (see [`Store::touch_agent`]).
 pub const TOUCH_COALESCE_MS: i64 = 15_000;
 
-/// A required posture check failing on one device. At most one open alert
-/// exists per (agent, check); it resolves itself when the check recovers,
-/// is ignored by policy, or the agent is revoked.
+/// An alert on one device. At most one is open per (agent, check_id).
+/// Posture alerts (`posture_check_failed`) resolve themselves when the
+/// check recovers or is ignored by policy; detection and DLP alerts
+/// (`detection`, `dlp_violation`, keyed `rule:<id>` / `dlp:<id>`) count
+/// repeated hits and are resolved by an operator. Revoking the device
+/// resolves all of them.
 #[derive(Debug, Clone, Serialize)]
 pub struct Alert {
     pub id: String,
@@ -154,6 +158,42 @@ pub struct Alert {
     pub opened_ms: i64,
     pub resolved_ms: Option<i64>,
     pub acknowledged_ms: Option<i64>,
+    /// How many times it fired while open (1 for posture alerts).
+    pub hits: i64,
+    /// When it last fired.
+    pub last_ms: i64,
+}
+
+/// Alert kinds. Stored labels outside this set read back as `unknown`.
+pub const KIND_POSTURE: &str = "posture_check_failed";
+pub const KIND_DETECTION: &str = "detection";
+pub const KIND_DLP: &str = "dlp_violation";
+
+/// Most entries kept in the alert notification journal.
+pub const MAX_JOURNAL: i64 = 50_000;
+
+/// An alert opening or resolving, for the notifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JournalEntry {
+    pub seq: i64,
+    pub at_ms: i64,
+    pub org_id: String,
+    pub severity: String,
+    /// `opened` or `resolved`.
+    pub event: String,
+    /// The alert as it was then.
+    pub alert: serde_json::Value,
+}
+
+/// Outcome of an operator resolving an alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolve {
+    NotFound,
+    /// Posture alerts follow the device's reports; they can't be resolved
+    /// by hand.
+    SelfResolving,
+    Resolved,
+    AlreadyResolved,
 }
 
 /// One failing check handed to [`Store::sync_alerts`].
@@ -173,7 +213,7 @@ pub enum AlertFilter {
 
 /// "SAMR": marks the file as a Samara database.
 const APPLICATION_ID: i64 = 0x5341_4d52;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE orgs (
@@ -302,6 +342,33 @@ CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
     BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
 ";
 
+/// Version 3: detection rules, hit counts on alerts, and the journal of
+/// alert changes that the notifier ships (written in the same transaction
+/// as the change, so a notification is never lost or invented).
+const SCHEMA_V3: &str = "
+ALTER TABLE alerts ADD COLUMN hits INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE alerts ADD COLUMN last_ms INTEGER NOT NULL DEFAULT 0;
+UPDATE alerts SET last_ms = opened_ms;
+CREATE TABLE detection_policies (
+    org_id   TEXT PRIMARY KEY REFERENCES orgs(id),
+    version  INTEGER NOT NULL,
+    body     TEXT NOT NULL
+) STRICT;
+CREATE TABLE alert_journal (
+    seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms     INTEGER NOT NULL,
+    org_id    TEXT NOT NULL,
+    severity  TEXT NOT NULL,
+    event     TEXT NOT NULL,
+    body      TEXT NOT NULL
+) STRICT;
+-- How far each notification destination has delivered.
+CREATE TABLE notify_cursors (
+    destination  TEXT PRIMARY KEY,
+    seq          INTEGER NOT NULL
+) STRICT;
+";
+
 /// Longest stored audit detail (JSON text); longer details are replaced by
 /// a marker.
 pub const AUDIT_DETAIL_MAX: usize = 4096;
@@ -428,7 +495,7 @@ fn severity_label(s: &str) -> &'static str {
 }
 
 fn kind_label(s: &str) -> &'static str {
-    ["posture_check_failed"]
+    [KIND_POSTURE, KIND_DETECTION, KIND_DLP]
         .into_iter()
         .find(|l| *l == s)
         .unwrap_or("unknown")
@@ -458,7 +525,7 @@ fn agent_row(r: &Row<'_>) -> rusqlite::Result<Agent> {
 }
 
 const ALERT_COLS: &str = "id, org_id, agent_id, hostname, kind, check_id, title, severity, \
-    detail, opened_ms, resolved_ms, acknowledged_ms";
+    detail, opened_ms, resolved_ms, acknowledged_ms, hits, last_ms";
 
 fn alert_row(r: &Row<'_>) -> rusqlite::Result<Alert> {
     Ok(Alert {
@@ -474,7 +541,120 @@ fn alert_row(r: &Row<'_>) -> rusqlite::Result<Alert> {
         opened_ms: r.get(9)?,
         resolved_ms: r.get(10)?,
         acknowledged_ms: r.get(11)?,
+        hits: r.get(12)?,
+        last_ms: r.get(13)?,
     })
+}
+
+/// Record an alert change for the notifier, in the caller's transaction.
+fn journal(tx: &Transaction<'_>, event: &str, a: &Alert, now_ms: i64) -> Result<()> {
+    let body = serde_json::to_string(a).map_err(|e| StoreError(format!("journal: {e}")))?;
+    let seq: i64 = tx
+        .prepare_cached(
+            "INSERT INTO alert_journal (at_ms, org_id, severity, event, body)
+             VALUES (?1, ?2, ?3, ?4, ?5) RETURNING seq",
+        )?
+        .query_row(params![now_ms, a.org_id, a.severity, event, body], |r| {
+            r.get(0)
+        })?;
+    // Bounded: the oldest entries go first (a destination that far behind
+    // has lost them; the notifier logs the gap).
+    if seq > MAX_JOURNAL && seq % 64 == 0 {
+        tx.prepare_cached("DELETE FROM alert_journal WHERE seq <= ?1")?
+            .execute([seq - MAX_JOURNAL])?;
+    }
+    Ok(())
+}
+
+fn alert_by_id(c: &Connection, id: &str) -> Result<Option<Alert>> {
+    Ok(
+        c.prepare_cached(&format!("SELECT {ALERT_COLS} FROM alerts WHERE id = ?1"))?
+            .query_row([id], alert_row)
+            .optional()?,
+    )
+}
+
+/// What to open: see [`open_alert`].
+struct NewAlert<'a> {
+    kind: &'static str,
+    check_id: &'a str,
+    title: &'a str,
+    severity: &'static str,
+    detail: &'a str,
+}
+
+/// Open an alert unless the agent's hourly budget or the org's cap says
+/// no. Returns whether it was opened. The caller has checked there is no
+/// open alert for the same (agent, check_id).
+fn open_alert(
+    tx: &Transaction<'_>,
+    budget: &mut VecDeque<i64>,
+    total: &mut Option<usize>,
+    agent: &Agent,
+    new: &NewAlert<'_>,
+    now_ms: i64,
+) -> Result<bool> {
+    while budget.front().is_some_and(|t| now_ms - t >= 3_600_000) {
+        budget.pop_front();
+    }
+    if budget.len() >= MAX_NEW_ALERTS_PER_AGENT_PER_HOUR {
+        return Ok(false);
+    }
+    let count = match *total {
+        Some(n) => n,
+        None => {
+            let n: i64 = tx
+                .prepare_cached("SELECT count(*) FROM alerts WHERE org_id = ?1")?
+                .query_row([&agent.org_id], |r| r.get(0))?;
+            usize::try_from(n).unwrap_or(usize::MAX)
+        }
+    };
+    if count >= MAX_ALERTS_PER_ORG {
+        // Evict the oldest resolved alert; if every alert is open, refuse
+        // rather than evict a live one.
+        let evicted = tx
+            .prepare_cached(
+                "DELETE FROM alerts WHERE seq = (
+                     SELECT seq FROM alerts WHERE org_id = ?1 AND resolved_ms IS NOT NULL
+                     ORDER BY resolved_ms, seq LIMIT 1)",
+            )?
+            .execute([&agent.org_id])?;
+        if evicted == 0 {
+            *total = Some(count);
+            return Ok(false);
+        }
+        *total = Some(count - evicted);
+    } else {
+        *total = Some(count);
+    }
+    budget.push_back(now_ms);
+    let a = Alert {
+        id: uuid::Uuid::new_v4().to_string(),
+        org_id: agent.org_id.clone(),
+        agent_id: agent.id.clone(),
+        hostname: samara_common::display_safe(&agent.hostname, 255),
+        kind: new.kind,
+        check_id: new.check_id.to_string(),
+        title: new.title.to_string(),
+        severity: new.severity,
+        detail: new.detail.to_string(),
+        opened_ms: now_ms,
+        resolved_ms: None,
+        acknowledged_ms: None,
+        hits: 1,
+        last_ms: now_ms,
+    };
+    tx.prepare_cached(&format!(
+        "INSERT INTO alerts ({ALERT_COLS})
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, 1, ?10)"
+    ))?
+    .execute(params![
+        a.id, a.org_id, a.agent_id, a.hostname, a.kind, a.check_id, a.title, a.severity, a.detail,
+        now_ms
+    ])?;
+    *total = total.map(|n| n + 1);
+    journal(tx, "opened", &a, now_ms)?;
+    Ok(true)
 }
 
 fn get_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
@@ -523,23 +703,27 @@ fn load_posture(c: &Connection, agent_id: &str) -> Result<Option<Posture>> {
 
 /// Resolve open alerts of an agent whose check is not kept. Returns how
 /// many were resolved.
+/// Resolve the agent's open alerts for which `keep(kind, check_id)` is
+/// false, journaling each.
 fn resolve_alerts(
     tx: &Transaction<'_>,
     agent_id: &str,
-    keep: impl Fn(&str) -> bool,
+    keep: impl Fn(&str, &str) -> bool,
     now_ms: i64,
 ) -> Result<usize> {
-    let open: Vec<(String, String)> = tx
-        .prepare_cached(
-            "SELECT id, check_id FROM alerts WHERE agent_id = ?1 AND resolved_ms IS NULL",
-        )?
-        .query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let open: Vec<Alert> = tx
+        .prepare_cached(&format!(
+            "SELECT {ALERT_COLS} FROM alerts WHERE agent_id = ?1 AND resolved_ms IS NULL"
+        ))?
+        .query_map([agent_id], alert_row)?
         .collect::<rusqlite::Result<_>>()?;
     let mut done = 0;
-    let mut stmt = tx.prepare_cached("UPDATE alerts SET resolved_ms = ?2 WHERE id = ?1")?;
-    for (id, check) in open {
-        if !keep(&check) {
-            stmt.execute(params![id, now_ms])?;
+    for mut a in open {
+        if !keep(a.kind, &a.check_id) {
+            tx.prepare_cached("UPDATE alerts SET resolved_ms = ?2 WHERE id = ?1")?
+                .execute(params![a.id, now_ms])?;
+            a.resolved_ms = Some(now_ms);
+            journal(tx, "resolved", &a, now_ms)?;
             done += 1;
         }
     }
@@ -627,6 +811,9 @@ impl Store {
             }
             if fresh || version < 2 {
                 tx.execute_batch(SCHEMA_V2)?;
+            }
+            if fresh || version < 3 {
+                tx.execute_batch(SCHEMA_V3)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -916,7 +1103,7 @@ impl Store {
             tracing::warn!(agent_id = ?id, "audit: superseded certificate presented");
             tx.execute("UPDATE agents SET revoked = 1 WHERE id = ?1", [id])?;
             // A revoked device no longer has open alerts (like admin revoke).
-            resolve_alerts(tx, id, |_| false, samara_common::now_ms())?;
+            resolve_alerts(tx, id, |_, _| false, samara_common::now_ms())?;
             Ok(Err(CertCheck::CloneDetected))
         });
         r.unwrap_or_else(|e| {
@@ -972,7 +1159,7 @@ impl Store {
                 params![id, org_id],
             )?;
             if n > 0 {
-                resolve_alerts(tx, id, |_| false, samara_common::now_ms())?;
+                resolve_alerts(tx, id, |_, _| false, samara_common::now_ms())?;
             }
             Ok(n > 0)
         })
@@ -1195,13 +1382,15 @@ impl Store {
         now_ms: i64,
     ) -> Result<(usize, usize, usize)> {
         self.write(|tx, budgets| {
-            let active = get_agent(tx, &agent.id)?
-                .is_some_and(|a| !a.revoked && a.org_id == agent.org_id);
+            let active =
+                get_agent(tx, &agent.id)?.is_some_and(|a| !a.revoked && a.org_id == agent.org_id);
             let failing = if active { failing } else { &[] };
+            // Only posture alerts follow the report: detection and DLP
+            // alerts stay open until an operator resolves them.
             let resolved = resolve_alerts(
                 tx,
                 &agent.id,
-                |check| failing.iter().any(|f| f.check_id == check),
+                |kind, check| kind != KIND_POSTURE || failing.iter().any(|f| f.check_id == check),
                 now_ms,
             )?;
             let open: HashSet<String> = tx
@@ -1211,67 +1400,208 @@ impl Store {
                 .query_map([&agent.id], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             let budget = budgets.entry(agent.id.clone()).or_default();
-            while budget.front().is_some_and(|t| now_ms - t >= 3_600_000) {
-                budget.pop_front();
-            }
             let (mut opened, mut suppressed) = (0, 0);
-            let mut total: Option<usize> = None;
+            let mut total = None;
             for f in failing {
                 if open.contains(&f.check_id) {
                     continue;
                 }
-                if budget.len() >= MAX_NEW_ALERTS_PER_AGENT_PER_HOUR {
-                    suppressed += 1;
-                    continue;
-                }
-                let count = match total {
-                    Some(n) => n,
-                    None => {
-                        let n: i64 = tx
-                            .prepare_cached("SELECT count(*) FROM alerts WHERE org_id = ?1")?
-                            .query_row([&agent.org_id], |r| r.get(0))?;
-                        usize::try_from(n).unwrap_or(usize::MAX)
-                    }
+                let new = NewAlert {
+                    kind: KIND_POSTURE,
+                    check_id: &f.check_id,
+                    title: &f.title,
+                    severity: f.severity,
+                    detail: &f.detail,
                 };
-                if count >= MAX_ALERTS_PER_ORG {
-                    // Evict the oldest resolved alert; if every alert is
-                    // open, refuse rather than evict a live one.
-                    let evicted = tx
-                        .prepare_cached(
-                            "DELETE FROM alerts WHERE seq = (
-                                 SELECT seq FROM alerts WHERE org_id = ?1 AND resolved_ms IS NOT NULL
-                                 ORDER BY resolved_ms, seq LIMIT 1)",
-                        )?
-                        .execute([&agent.org_id])?;
-                    if evicted == 0 {
-                        total = Some(count);
-                        suppressed += 1;
-                        continue;
-                    }
-                    total = Some(count - evicted);
+                if open_alert(tx, budget, &mut total, agent, &new, now_ms)? {
+                    opened += 1;
                 } else {
-                    total = Some(count);
+                    suppressed += 1;
                 }
-                budget.push_back(now_ms);
-                tx.prepare_cached(&format!(
-                    "INSERT INTO alerts ({ALERT_COLS})
-                     VALUES (?1, ?2, ?3, ?4, 'posture_check_failed', ?5, ?6, ?7, ?8, ?9, NULL, NULL)"
-                ))?
-                .execute(params![
-                    uuid::Uuid::new_v4().to_string(),
-                    agent.org_id,
-                    agent.id,
-                    samara_common::display_safe(&agent.hostname, 255),
-                    f.check_id,
-                    f.title,
-                    f.severity,
-                    f.detail,
-                    now_ms
-                ])?;
-                total = total.map(|n| n + 1);
-                opened += 1;
             }
             Ok((opened, resolved, suppressed))
+        })
+    }
+
+    /// Record detection and DLP hits: a hit whose key already has an open
+    /// alert on this device counts towards it; others open alerts (under
+    /// the same budget and cap as posture alerts). Nothing is recorded for
+    /// a revoked or moved agent. Returns (opened, counted, suppressed).
+    pub fn record_hits(
+        &self,
+        agent: &Agent,
+        hits: &[crate::detect::Hit],
+        now_ms: i64,
+    ) -> Result<(usize, usize, usize)> {
+        if hits.is_empty() {
+            return Ok((0, 0, 0));
+        }
+        self.write(|tx, budgets| {
+            let active =
+                get_agent(tx, &agent.id)?.is_some_and(|a| !a.revoked && a.org_id == agent.org_id);
+            if !active {
+                return Ok((0, 0, 0));
+            }
+            let budget = budgets.entry(agent.id.clone()).or_default();
+            let (mut opened, mut counted, mut suppressed) = (0, 0, 0);
+            let mut total = None;
+            for h in hits {
+                let n = tx
+                    .prepare_cached(
+                        "UPDATE alerts SET hits = hits + 1, last_ms = ?3
+                         WHERE agent_id = ?1 AND check_id = ?2 AND resolved_ms IS NULL",
+                    )?
+                    .execute(params![agent.id, h.key, now_ms])?;
+                if n > 0 {
+                    counted += 1;
+                    continue;
+                }
+                let new = NewAlert {
+                    kind: h.kind,
+                    check_id: &h.key,
+                    title: &h.title,
+                    severity: h.severity,
+                    detail: &h.detail,
+                };
+                if open_alert(tx, budget, &mut total, agent, &new, now_ms)? {
+                    opened += 1;
+                } else {
+                    suppressed += 1;
+                }
+            }
+            Ok((opened, counted, suppressed))
+        })
+    }
+
+    /// An operator resolving a detection or DLP alert.
+    pub fn resolve_alert(&self, org_id: &str, id: &str, now_ms: i64) -> Result<Resolve> {
+        self.write(|tx, _| {
+            let Some(mut a) = alert_by_id(tx, id)?.filter(|a| a.org_id == org_id) else {
+                return Ok(Resolve::NotFound);
+            };
+            if a.resolved_ms.is_some() {
+                return Ok(Resolve::AlreadyResolved);
+            }
+            if a.kind == KIND_POSTURE {
+                return Ok(Resolve::SelfResolving);
+            }
+            tx.prepare_cached("UPDATE alerts SET resolved_ms = ?2 WHERE id = ?1")?
+                .execute(params![a.id, now_ms])?;
+            a.resolved_ms = Some(now_ms);
+            journal(tx, "resolved", &a, now_ms)?;
+            Ok(Resolve::Resolved)
+        })
+    }
+
+    pub fn detection(&self, org_id: &str) -> Result<DetectionPolicy> {
+        self.read(|c| {
+            let row: Option<(i64, String)> = c
+                .prepare_cached("SELECT version, body FROM detection_policies WHERE org_id = ?1")?
+                .query_row([org_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((version, body)) = row else {
+                return Ok(DetectionPolicy::default());
+            };
+            let mut p: DetectionPolicy = serde_json::from_str(&body)
+                .map_err(|e| StoreError(format!("detection policy for org {org_id}: {e}")))?;
+            p.version = u64::try_from(version).unwrap_or(0);
+            Ok(p)
+        })
+    }
+
+    /// Replace an org's detection policy (already validated); returns the
+    /// new version.
+    pub fn set_detection(&self, org_id: &str, mut policy: DetectionPolicy) -> Result<Option<u64>> {
+        self.write(|tx, _| {
+            if !org_exists(tx, org_id)? {
+                return Ok(None);
+            }
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT version FROM detection_policies WHERE org_id = ?1",
+                    [org_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let next = current.map_or(1, |v| v.saturating_add(1));
+            policy.version = u64::try_from(next).unwrap_or(1);
+            let mut body = serde_json::to_value(&policy)
+                .map_err(|e| StoreError(format!("serializing detection policy: {e}")))?;
+            if let Some(o) = body.as_object_mut() {
+                o.remove("version");
+            }
+            tx.execute(
+                "INSERT INTO detection_policies (org_id, version, body) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(org_id) DO UPDATE SET version = excluded.version, body = excluded.body",
+                params![org_id, next, body.to_string()],
+            )?;
+            Ok(Some(policy.version))
+        })
+    }
+
+    /// The newest journal sequence number (0 if empty).
+    pub fn journal_head(&self) -> Result<i64> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT coalesce(max(seq), (SELECT seq FROM sqlite_sequence WHERE name = 'alert_journal'), 0)
+                 FROM alert_journal",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// Journal entries after `seq`, oldest first.
+    pub fn journal_after(&self, seq: i64, limit: usize) -> Result<Vec<JournalEntry>> {
+        self.read(|c| {
+            c.prepare_cached(
+                "SELECT seq, at_ms, org_id, severity, event, body FROM alert_journal
+                 WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+            )?
+            .query_map(params![seq, to_i64(limit)], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .map(|row| {
+                let (seq, at_ms, org_id, severity, event, body) = row?;
+                Ok(JournalEntry {
+                    seq,
+                    at_ms,
+                    org_id,
+                    severity,
+                    event,
+                    alert: serde_json::from_str(&body)
+                        .map_err(|e| StoreError(format!("journal entry {seq}: {e}")))?,
+                })
+            })
+            .collect()
+        })
+    }
+
+    pub fn notify_cursor(&self, destination: &str) -> Result<Option<i64>> {
+        self.read(|c| {
+            Ok(
+                c.prepare_cached("SELECT seq FROM notify_cursors WHERE destination = ?1")?
+                    .query_row([destination], |r| r.get(0))
+                    .optional()?,
+            )
+        })
+    }
+
+    pub fn set_notify_cursor(&self, destination: &str, seq: i64) -> Result<()> {
+        self.write(|tx, _| {
+            tx.prepare_cached(
+                "INSERT INTO notify_cursors (destination, seq) VALUES (?1, ?2)
+                 ON CONFLICT(destination) DO UPDATE SET seq = excluded.seq",
+            )?
+            .execute(params![destination, seq])?;
+            Ok(())
         })
     }
 
@@ -1854,6 +2184,209 @@ mod tests {
         assert_eq!(open_alerts(&s, &org.id), 0);
     }
 
+    fn hit(key: &str) -> crate::detect::Hit {
+        crate::detect::Hit {
+            kind: KIND_DETECTION,
+            key: format!("rule:{key}"),
+            title: key.to_string(),
+            severity: "high",
+            detail: format!("{key} detail"),
+        }
+    }
+
+    fn journal_events(s: &Store) -> Vec<(String, String)> {
+        s.journal_after(0, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.event, e.alert["check_id"].as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn repeated_hits_add_to_the_open_alert() {
+        let s = Store::default();
+        let org = s.create_org("A".into()).unwrap();
+        let agent = enroll_one(&s, &org);
+        let other = enroll_one(&s, &org);
+        assert_eq!(
+            s.record_hits(&agent, &[hit("x"), hit("x"), hit("y")], 5)
+                .unwrap(),
+            (2, 1, 0)
+        );
+        assert_eq!(s.record_hits(&agent, &[hit("x")], 9).unwrap(), (0, 1, 0));
+        // Another device's hit is its own alert.
+        assert_eq!(s.record_hits(&other, &[hit("x")], 9).unwrap(), (1, 0, 0));
+        let open = s.alerts(&org.id, AlertFilter::Open, usize::MAX).unwrap();
+        let x = open
+            .iter()
+            .find(|a| a.agent_id == agent.id && a.check_id == "rule:x")
+            .unwrap();
+        assert_eq!((x.hits, x.opened_ms, x.last_ms), (3, 5, 9));
+        assert_eq!(x.kind, KIND_DETECTION);
+        // Only openings are journaled, not repeat hits.
+        assert_eq!(journal_events(&s).len(), 3);
+        // Once resolved, the next hit opens a fresh alert.
+        assert_eq!(
+            s.resolve_alert(&org.id, &x.id, 10).unwrap(),
+            Resolve::Resolved
+        );
+        assert_eq!(s.record_hits(&agent, &[hit("x")], 11).unwrap(), (1, 0, 0));
+        assert_eq!(open_alerts(&s, &org.id), 3);
+    }
+
+    #[test]
+    fn posture_sync_leaves_detections_open() {
+        let s = Store::default();
+        let org = s.create_org("A".into()).unwrap();
+        let agent = enroll_one(&s, &org);
+        s.record_hits(&agent, &[hit("x")], 0).unwrap();
+        s.sync_alerts(&agent, &failing(&["fw"]), 1).unwrap();
+        assert_eq!(open_alerts(&s, &org.id), 2);
+        // The device now passes everything: only the posture alert closes.
+        assert_eq!(s.sync_alerts(&agent, &[], 2).unwrap().1, 1);
+        let open = s.alerts(&org.id, AlertFilter::Open, usize::MAX).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].check_id, "rule:x");
+    }
+
+    #[test]
+    fn hits_respect_revocation_and_budgets() {
+        let s = Store::default();
+        let org = s.create_org("A".into()).unwrap();
+        let agent = enroll_one(&s, &org);
+        let stale = agent.clone();
+        // A hit from an agent revoked mid-stream opens nothing.
+        assert!(s.revoke_agent(&org.id, &agent.id).unwrap());
+        assert_eq!(s.record_hits(&stale, &[hit("x")], 0).unwrap(), (0, 0, 0));
+        // An agent whose snapshot claims another org opens nothing.
+        let b = enroll_one(&s, &org);
+        let other = s.create_org("B".into()).unwrap();
+        let forged = Agent {
+            org_id: other.id.clone(),
+            ..b.clone()
+        };
+        assert_eq!(s.record_hits(&forged, &[hit("x")], 0).unwrap(), (0, 0, 0));
+        assert_eq!(open_alerts(&s, &other.id), 0);
+        // The hourly budget is shared with posture alerts.
+        let many: Vec<_> = (0..MAX_NEW_ALERTS_PER_AGENT_PER_HOUR + 5)
+            .map(|i| hit(&format!("r{i}")))
+            .collect();
+        let (opened, _, suppressed) = s.record_hits(&b, &many, 0).unwrap();
+        assert_eq!(opened, MAX_NEW_ALERTS_PER_AGENT_PER_HOUR);
+        assert_eq!(suppressed, 5);
+        assert_eq!(s.sync_alerts(&b, &failing(&["fw"]), 1).unwrap().2, 1);
+    }
+
+    #[test]
+    fn resolving_alerts_by_hand() {
+        let s = Store::default();
+        let org = s.create_org("A".into()).unwrap();
+        let other = s.create_org("B".into()).unwrap();
+        let agent = enroll_one(&s, &org);
+        s.record_hits(&agent, &[hit("x")], 0).unwrap();
+        s.sync_alerts(&agent, &failing(&["fw"]), 0).unwrap();
+        let open = s.alerts(&org.id, AlertFilter::Open, usize::MAX).unwrap();
+        let det = open.iter().find(|a| a.kind == KIND_DETECTION).unwrap();
+        let pos = open.iter().find(|a| a.kind == KIND_POSTURE).unwrap();
+        // Not from another org, not a posture alert, not a made-up id.
+        assert_eq!(
+            s.resolve_alert(&other.id, &det.id, 1).unwrap(),
+            Resolve::NotFound
+        );
+        assert_eq!(
+            s.resolve_alert(&org.id, "nope", 1).unwrap(),
+            Resolve::NotFound
+        );
+        assert_eq!(
+            s.resolve_alert(&org.id, &pos.id, 1).unwrap(),
+            Resolve::SelfResolving
+        );
+        assert_eq!(
+            s.resolve_alert(&org.id, &det.id, 1).unwrap(),
+            Resolve::Resolved
+        );
+        assert_eq!(
+            s.resolve_alert(&org.id, &det.id, 2).unwrap(),
+            Resolve::AlreadyResolved
+        );
+        let all = s.alerts(&org.id, AlertFilter::All, usize::MAX).unwrap();
+        let det = all.iter().find(|a| a.id == det.id).unwrap();
+        assert_eq!(
+            det.resolved_ms,
+            Some(1),
+            "resolving again keeps the first time"
+        );
+        assert_eq!(open_alerts(&s, &org.id), 1);
+    }
+
+    #[test]
+    fn every_alert_change_is_journaled() {
+        let s = Store::default();
+        let org = s.create_org("A".into()).unwrap();
+        let agent = enroll_one(&s, &org);
+        assert_eq!(s.journal_head().unwrap(), 0);
+        s.sync_alerts(&agent, &failing(&["fw"]), 0).unwrap();
+        s.record_hits(&agent, &[hit("x")], 0).unwrap();
+        s.sync_alerts(&agent, &[], 1).unwrap();
+        let id = s.alerts(&org.id, AlertFilter::Open, 1).unwrap()[0]
+            .id
+            .clone();
+        s.resolve_alert(&org.id, &id, 2).unwrap();
+        s.record_hits(&agent, &[hit("y")], 3).unwrap();
+        assert!(s.revoke_agent(&org.id, &agent.id).unwrap());
+        let want = [
+            ("opened", "fw"),
+            ("opened", "rule:x"),
+            ("resolved", "fw"),
+            ("resolved", "rule:x"),
+            ("opened", "rule:y"),
+            ("resolved", "rule:y"),
+        ];
+        let got = journal_events(&s);
+        assert_eq!(
+            got,
+            want.iter()
+                .map(|(e, c)| (e.to_string(), c.to_string()))
+                .collect::<Vec<_>>()
+        );
+        let entries = s.journal_after(0, usize::MAX).unwrap();
+        assert!(entries.windows(2).all(|w| w[0].seq < w[1].seq));
+        assert!(entries.iter().all(|e| e.org_id == org.id));
+        assert_eq!(entries[1].severity, "high");
+        assert_eq!(s.journal_head().unwrap(), entries[5].seq);
+        // Paging.
+        let page = s.journal_after(entries[1].seq, 2).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].seq, entries[2].seq);
+        // Cursors.
+        assert_eq!(s.notify_cursor("soc").unwrap(), None);
+        s.set_notify_cursor("soc", 4).unwrap();
+        s.set_notify_cursor("soc", 5).unwrap();
+        assert_eq!(s.notify_cursor("soc").unwrap(), Some(5));
+        assert_eq!(s.notify_cursor("other").unwrap(), None);
+    }
+
+    #[test]
+    fn detection_policies_are_per_org_and_versioned() {
+        let s = Store::default();
+        let a = s.create_org("A".into()).unwrap();
+        let b = s.create_org("B".into()).unwrap();
+        assert_eq!(s.detection(&a.id).unwrap(), DetectionPolicy::default());
+        let p: DetectionPolicy = serde_json::from_value(serde_json::json!({
+            "disabled_builtin": ["encoded_powershell"],
+            "rules": [{"id": "r1", "title": "T", "severity": "low",
+                       "process": {"executable": ["*evil.exe"]}}]
+        }))
+        .unwrap();
+        assert_eq!(s.set_detection(&a.id, p.clone()).unwrap(), Some(1));
+        assert_eq!(s.set_detection(&a.id, p.clone()).unwrap(), Some(2));
+        assert_eq!(s.set_detection("nope", p.clone()).unwrap(), None);
+        let got = s.detection(&a.id).unwrap();
+        assert_eq!(got.version, 2);
+        assert_eq!(got.rules, p.rules);
+        assert_eq!(s.detection(&b.id).unwrap(), DetectionPolicy::default());
+    }
+
     #[cfg(unix)]
     fn private_dir() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
@@ -2114,6 +2647,46 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn version_2_alerts_gain_hit_counts() {
+        let dir = private_dir();
+        let db = dir.path().join("samara.db");
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&db)
+                    .unwrap();
+            }
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(SCHEMA_V1).unwrap();
+            c.execute_batch(SCHEMA_V2).unwrap();
+            c.pragma_update(None, "application_id", APPLICATION_ID)
+                .unwrap();
+            c.pragma_update(None, "user_version", 2).unwrap();
+            c.execute_batch(
+                "INSERT INTO orgs (id, name, created_ms) VALUES ('o1', 'Old', 1);
+                 INSERT INTO agents (id, org_id, hostname, platform, os_version,
+                     agent_version, enrolled_at_ms, last_seen_ms)
+                 VALUES ('ag', 'o1', 'h', 1, '', '', 1, 1);
+                 INSERT INTO alerts (id, org_id, agent_id, hostname, kind, check_id,
+                     title, severity, detail, opened_ms)
+                 VALUES ('a1', 'o1', 'ag', 'h', 'posture_check_failed', 'fw', 'FW',
+                     'high', '', 77);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&db).unwrap();
+        let a = &s.alerts("o1", AlertFilter::All, 10).unwrap()[0];
+        assert_eq!((a.hits, a.last_ms), (1, 77));
+        assert_eq!(s.journal_head().unwrap(), 0);
+        assert_eq!(s.detection("o1").unwrap(), DetectionPolicy::default());
     }
 
     #[test]

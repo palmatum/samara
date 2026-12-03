@@ -13,8 +13,8 @@
 
 use samara_e2e::{ADMIN_TOKEN, Agent, Server};
 use samara_proto::v1::{
-    CheckState, Event, HeartbeatRequest, HostInfo, Platform, PostureCheck, PostureReport, Severity,
-    event,
+    CheckState, Event, HeartbeatRequest, HostInfo, Platform, PostureCheck, PostureReport,
+    ProcessInfo, ProcessStart, Severity, event,
 };
 
 /// Each payload sets `window.__xss` if it ever runs.
@@ -64,12 +64,34 @@ async fn console_browser_fixture() {
             value: String::new(),
         })
         .collect();
-    c.report_events(tokio_stream::iter([Event {
-        id: "p".into(),
-        timestamp_ms: samara_common::now_ms(),
-        severity: Severity::Info as i32,
-        kind: Some(event::Kind::PostureReport(PostureReport { checks })),
-    }]))
+    // And a detection, whose detail carries the payloads in a command line.
+    let shadow = event::Kind::ProcessStart(ProcessStart {
+        process: Some(ProcessInfo {
+            executable: r"C:\Windows\System32\vssadmin.exe".into(),
+            argv: vec![
+                "vssadmin".into(),
+                "delete".into(),
+                "shadows".into(),
+                all.clone(),
+            ],
+            user: all.clone(),
+            ..Default::default()
+        }),
+    });
+    c.report_events(tokio_stream::iter([
+        Event {
+            id: "p".into(),
+            timestamp_ms: samara_common::now_ms(),
+            severity: Severity::Info as i32,
+            kind: Some(event::Kind::PostureReport(PostureReport { checks })),
+        },
+        Event {
+            id: "d".into(),
+            timestamp_ms: samara_common::now_ms(),
+            severity: Severity::Info as i32,
+            kind: Some(shadow),
+        },
+    ]))
     .await
     .unwrap();
     std::fs::write(

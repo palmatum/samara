@@ -45,6 +45,8 @@ pub struct Options {
     pub admins: Vec<AdminEntry>,
     /// Admin listener TLS.
     pub admin_tls: Option<Arc<rustls::ServerConfig>>,
+    /// Alert notification destinations (`[[notify]]`).
+    pub notify: Vec<samara_server::notify::DestinationConfig>,
 }
 
 /// The admin redirect URI registered with the mock provider. The in-process
@@ -143,6 +145,7 @@ impl Server {
             auth: Arc::new(auth),
             admin_tls: opts.admin_tls.clone(),
             agent_public_url: format!("https://{HOST}:{}", agent_addr.port()),
+            notify: Arc::new(samara_server::notify::destinations(&opts.notify).unwrap()),
         };
         let task = tokio::spawn(samara_server::serve_on(app.clone(), agent, admin));
         Server {

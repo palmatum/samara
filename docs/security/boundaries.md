@@ -244,8 +244,9 @@ scoped to one organization reaching another.
   CORS headers, so other origins can't read `/auth/session` (where the
   console gets the CSRF token).
 - **Roles,** each including the ones before: `viewer` (read),
-  `operator` (enrollment tokens, acknowledging alerts, revoking agents),
-  `policy_admin` (policy and compliance rules), `owner` (creating
+  `operator` (enrollment tokens, acknowledging and resolving alerts,
+  revoking agents), `policy_admin` (policy, compliance and detection
+  rules), `owner` (creating
   organizations). Owners are always global; other roles may be limited to
   organization ids with `orgs`. An organization outside the admin's scope
   answers 404 like an unknown one, and the organization list is filtered.
@@ -264,8 +265,9 @@ scoped to one organization reaching another.
   sent together. In session mode it uses `credentials: "same-origin"` and
   keeps the CSRF token in the closure, sent on every write. Writes go
   through one helper, to a fixed list of existing POST/PUT admin routes
-  (acknowledge an alert, revoke a device, create and revoke enrollment
-  tokens, save compliance rules, create an organization) plus the sign-out
+  (acknowledge or resolve an alert, revoke a device, create and revoke
+  enrollment tokens, save compliance or detection rules, create an
+  organization) plus the sign-out
   POST; never DELETE or PATCH. Buttons for actions the signed-in role
   lacks are hidden, but only as a convenience: the server checks the role,
   organization and CSRF token on every request. Revoking a device asks for
@@ -320,11 +322,23 @@ scoped to one organization reaching another.
   shown to the browser are generic.
 - Policy input is validated. Unknown actions and severities are rejected,
   and the server assigns policy versions.
-- Posture, compliance and alert routes (`/agents/{id}/posture`,
-  `/agents/{id}/compliance`, `/compliance`, `/alerts`,
-  `/alerts/{id}/acknowledge`) are org-scoped: an id under the wrong org
+- Posture, compliance, detection and alert routes (`/agents/{id}/posture`,
+  `/agents/{id}/compliance`, `/compliance`, `/detections`, `/alerts`,
+  `/alerts/{id}/acknowledge`, `/alerts/{id}/resolve`) are org-scoped: an id under the wrong org
   path returns 404, the same as an unknown id. All of them are covered by
   the route-enumeration test.
+- Detection rules (`PUT /detections`, `detect.rs`) are strict too:
+  unknown fields, invalid or duplicate ids, ids that shadow a built-in
+  rule, unknown built-in names to disable, rules with no or both matchers,
+  and more than 200 rules, 32 patterns per field or 256 characters per
+  pattern are refused with 422. Patterns are not regular expressions: a
+  value matches exactly, by prefix (`abc*`), suffix (`*abc`) or substring
+  (`*abc*`), case-insensitively, so matching is linear in the input and an
+  admin can't write a pattern that stalls ingestion. A `*` inside a
+  pattern is refused rather than guessed at.
+- Resolving by hand applies only to detection and DLP alerts: posture
+  alerts resolve when the device passes again, and resolving one is 409.
+  Resolving searches only the path's org (another org's id is 404).
 - Compliance policy input is strict: unknown fields (`deny_unknown_fields`),
   unknown platforms, invalid or duplicate rules, and out-of-range thresholds
   are rejected with 422. Rules naming a check no agent reports are accepted
@@ -396,7 +410,9 @@ every endpoint-controlled field. The browser test checks:
 - Trusted Types blocks `innerHTML`;
 - there is no password field;
 - nothing is in storage or cookies;
-- as owner, every admin action works through the UI (acknowledge, create
+- as owner, every admin action works through the UI (acknowledge, resolve
+  a detection alert (and no Resolve button on posture alerts), save
+  detection rules (an invalid pattern shows the 422), create
   and revoke an enrollment URL, reject invalid JSON locally, show the
   server's 422 text with a payload in it as text, save rules, revoke the
   device, create an organization with a payload name) and each appears in
@@ -619,14 +635,22 @@ alters its state, or silences it.
 - Event storage is capped **per organization**, so one tenant's volume cannot
   evict another tenant's evidence. So are alerts (10,000 per org).
 - Posture lookups, compliance policies, evaluations and alerts are keyed by
-  organization. Acknowledging an alert only searches the path's org, so an
-  alert id from another org returns 404.
+  organization. Acknowledging or resolving an alert only searches the
+  path's org, so an alert id from another org returns 404.
+- Detection rules are per organization: one org's rules (or disabled
+  built-ins) never apply to another's agents. The engine is built from the
+  authenticated agent's stored organization at the start of each stream.
+- Alert notifications carry the alert's org id, and a destination with
+  `orgs` gets only those organizations' alerts (B11).
 
 **Code:** `store.rs`, `grpc.rs`, `admin.rs`.
 
 **Tests:** `agents_only_see_their_own_organization`,
 `posture_is_org_scoped_and_unauthenticated_reports_fail`,
 `compliance_and_alerts_are_org_scoped`,
+`detections.rs` (`detection_rules_are_per_org_and_validated`,
+`resolving_is_org_scoped_and_not_for_posture_alerts`,
+`notifications_respect_org_and_severity_filters`),
 `store::tests::one_org_cannot_evict_another_orgs_events`,
 `store::tests::revoked_agents_are_inactive_and_org_scoped`.
 
@@ -673,12 +697,26 @@ surveillance store.
   store lock. Revocation (by an admin or by clone detection) resolves the
   agent's alerts, and is re-checked under the lock, so a report racing a
   revoke can't leave alerts open.
+- **Detections are bounded too.** Process and file events are matched
+  against the org's rules on ingest (`detect::Engine`); fields are cleaned
+  with `display_safe` and capped before matching, and alert details are
+  capped at 1,000 characters. At most 1,000 hits per stream are kept
+  (excess counted and logged). A rule that fires again on a device adds to
+  that device's open alert (`hits`, `last_ms`) instead of opening another,
+  and new detection alerts share the per-agent hourly budget and the org
+  cap with posture alerts.
+- **DLP reports keep no samples.** A DLP violation becomes an alert naming
+  the rule, detectors, counts, channel and resource; the agent's redacted
+  samples are not stored or forwarded. Its severity is fixed at `high`, so
+  an agent can't escalate its own reports to `critical`, and a malformed
+  rule id becomes `unknown`.
 - Every stored event's id is capped at 64 characters and its summary at
   4 KiB, which bounds per-event memory across the per-org event cap.
   Posture events are stored as a count summary rather than the raw report.
 
 **Code:** `crates/samara-dlp/src/lib.rs`, `crates/samara-server/src/posture.rs`,
-`crates/samara-server/src/grpc.rs` (`report_events`).
+`crates/samara-server/src/detect.rs`, `crates/samara-server/src/grpc.rs`
+(`report_events`), `store.rs` (`record_hits`).
 
 **Tests:** `samara-dlp` unit tests (including
 `redaction_never_leaks_short_values`), `posture::tests`, and
@@ -687,7 +725,11 @@ surveillance store.
 (`a_flapping_agent_cannot_flood_alerts`,
 `only_the_newest_posture_report_in_a_stream_is_applied`),
 `store::tests` (`full_org_refuses_new_alerts_rather_than_evicting_open_ones`,
-`revocation_closes_alerts_even_when_racing_a_report`), and
+`revocation_closes_alerts_even_when_racing_a_report`,
+`repeated_hits_add_to_the_open_alert`, `hits_respect_revocation_and_budgets`,
+`posture_sync_leaves_detections_open`), `detect::tests` (hostile fields
+bounded, DLP samples dropped, built-ins neither missing nor over-matching),
+`samara-e2e/tests/detections.rs` (`a_flood_of_hits_is_bounded`), and
 `samara_common::tests` (invisible-character stripping).
 
 **Gaps**
@@ -695,8 +737,12 @@ surveillance store.
   retention policy and per-org encryption at rest are needed with the DB.
 - No fuzzing harness yet (`cargo-fuzz` on `scan`).
 - Endpoint-supplied text (hostname, titles, details) is sanitised for
-  terminals and logs, not for HTML. Any future web console or export must
-  escape it for its own output format.
+  terminals and logs, not for HTML. Each output escapes it for its own
+  format: the console renders text nodes only (B4), notifications are
+  JSON-encoded and Slack-escaped (B11). Any new export must do the same.
+- Detections see only what agents report, and agents are self-reporting
+  (B6): a local administrator can suppress or forge process events.
+  Detections are evidence, not proof.
 - The posture of a revoked agent is kept for the record (it is no longer
   updated, and its alerts are resolved). Retention rules come with the DB.
 
@@ -737,7 +783,10 @@ un-revoke a device, or move a device to another organization.
   validates the token, consumes a use, issues the certificate and records
   the agent with its serial in one transaction, so a failed issue or write
   burns no token use and leaves no half-enrolled agent. Admin revocation
-  resolves the agent's open alerts in the same transaction. If the database
+  resolves the agent's open alerts in the same transaction. Every alert
+  that opens or resolves is written to the alert journal in the same
+  transaction as the change, so notifications (B11) can't miss a change
+  that happened or announce one that didn't. If the database
   fails, requests fail closed: agents get `UNAVAILABLE`, admins a bare 500,
   and enrollment issues no certificate. A superseded certificate is logged
   before the clone revocation is written, so a failed write doesn't lose
@@ -760,7 +809,9 @@ un-revoke a device, or move a device to another organization.
   refused at startup (SQLite would otherwise silently open it read-only).
 - **Only a Samara database, never a newer one.** The file must carry
   Samara's `application_id` and a schema version from 1 up to the current
-  one (2; version 1 databases get the audit table added on open), or be completely empty (no application id, no version, no tables). A schema version newer than the
+  one (3; older databases are upgraded on open: version 1 gets the audit
+  table, version 2 the alert hit counts, detection rules, alert journal and
+  notification cursors), or be completely empty (no application id, no version, no tables). A schema version newer than the
   server knows is refused rather than downgraded. `PRAGMA quick_check` runs
   at startup.
 - **Hardened SQLite settings.** The file is opened without URI parsing or
@@ -778,7 +829,8 @@ un-revoke a device, or move a device to another organization.
   count is kept in the same transaction, so trimming to the cap deletes
   only the excess rather than scanning the org's events on every report.
   Heartbeats rewrite `last_seen` at most every 15 s unless host details
-  changed, so they don't cost a durable write each.
+  changed, so they don't cost a durable write each. The alert journal is
+  trimmed to its newest 50,000 entries.
 
 **Code:** `crates/samara-server/src/store.rs` (`Store::open`, `check_db_path`,
 `Store::init`, `Store::enroll`), `crates/samara-server/src/grpc.rs` (`enroll`),
@@ -790,7 +842,9 @@ un-revoke a device, or move a device to another organization.
 `refuses_foreign_and_newer_databases`, `failed_certificate_issue_consumes_nothing`,
 `admin_revocation_resolves_open_alerts`, `one_org_cannot_evict_another_orgs_events`,
 `heartbeats_coalesce_last_seen_writes`, `tokens_are_stored_only_as_hashes`,
-`stored_labels_are_mapped_to_known_values`, `version_1_databases_are_upgraded`);
+`stored_labels_are_mapped_to_known_values`, `version_1_databases_are_upgraded`,
+`version_2_alerts_gain_hit_counts`, `every_alert_change_is_journaled`,
+`detection_policies_are_per_org_and_versioned`);
 `lib.rs` (`config_database_is_where_state_lives`);
 `samara-e2e/tests/persistence.rs`
 (`enrolled_agents_and_revocations_survive_restart`: a real agent keeps its
@@ -832,3 +886,92 @@ the restart is still detected after it, and the clone revocation persists).
   budget. Horizontal scaling waits for the PostgreSQL backend.
 - **Backups** are the operator's job (`sqlite3 samara.db ".backup ..."`
   while running). A backup is as sensitive as the database.
+
+## B11: Alert notifications (outbound)
+
+Alerts leave the server for destinations its operator configured
+(`[[notify]]` in `samara-server.toml`): a webhook, Slack, or a Splunk HTTP
+Event Collector. What crosses: endpoint-reported text (hostnames, check
+titles, process command lines, file paths) and alert metadata, from the
+server to a third-party system.
+
+**Threats:** the notification path is used to reach internal services
+(SSRF); webhook credentials leak; a destination is spoofed or a
+notification forged or replayed; endpoint text injects markup, mentions
+or links into a chat channel; one tenant's alerts reach another tenant's
+destination; a slow or dead destination loses or stalls alerts.
+
+**Controls**
+- **Destinations come only from the config file.** The admin API has no
+  way to add, change or list destinations, so an API caller (even an
+  owner) can't point the server at an internal address. URLs must be
+  `https://`, or `http://` to loopback only, with no credentials or
+  fragment in them. Redirects are never followed, responses are capped at
+  256 KiB and every request has a 10 s timeout (`http.rs`, shared with
+  SSO). An invalid destination stops the server at startup instead of
+  silently dropping alerts.
+- **Secrets stay in files.** The HMAC key (`secret_file`), the
+  `Authorization` value (`authorization_file`) and, for URLs that are
+  credentials like Slack's, the URL itself (`url_file`) are read from files that
+  must be mode 0600 on Unix, never from the config itself or the
+  database. The header value must be one line of printable ASCII, so it
+  can't add headers. Neither appears in logs or `Debug` output; only the
+  destination's origin is logged (URLs can carry tokens in their path).
+- **Destinations are verified; notifications are signed.** TLS is checked
+  against Mozilla's roots, or only against `ca_file` for a private CA.
+  With `secret_file`, each JSON notification carries
+  `x-samara-signature: t=<ms>,v1=<hex>`, an HMAC-SHA256 over
+  `"<t>.<body>"`, so a receiver can check origin and integrity and refuse
+  old timestamps (replays). Each carries a `delivery` id for de-duplication.
+- **Endpoint text can't become markup.** Bodies are built with a JSON
+  serializer, never by string pasting. In Slack messages, `&`, `<` and `>`
+  are escaped, so no mention (`<!channel>`), link or user reference can
+  come from an endpoint, and link unfurling is off.
+- **Tenant scoping.** Each notification names its organization; `orgs`
+  restricts a destination to those organizations' alerts. A destination
+  without `orgs` gets every organization's alerts: it belongs to the
+  server operator.
+- **No sensitive samples.** DLP alerts carry no samples (B8).
+- **Reliable, isolated delivery.** Alerts are journaled in the same
+  transaction as the alert change (B10). Each destination has its own
+  worker and a persisted cursor, so it receives every change in order, at
+  least once, across restarts; a dead destination delays only itself.
+  Failures are retried with backoff (2 s doubling to 5 min) for up to a
+  day, then dropped with an error log; a 4xx other than 408/429 skips that
+  notification at once (logged). A new destination starts from the
+  present, so adding one doesn't replay history to it.
+
+**Code:** `crates/samara-server/src/notify.rs`, `crates/samara-server/src/http.rs`,
+`store.rs` (`journal`, `journal_after`, `notify_cursor`), `lib.rs`
+(`Config::notify`, `serve_on`).
+
+**Tests:** `notify::tests` (`config_is_validated`: non-https and remote
+http, credentials in the URL, short secrets, secrets on non-JSON formats,
+header injection in the authorization file, a bad CA file, group-readable
+secret files, duplicates, too many destinations, and that `Debug` leaks
+neither secrets nor the URL path; `json_is_signed_over_timestamp_and_body`;
+`slack_text_cannot_inject_markup`; `filters`; `splunk_wraps_the_event`);
+`samara-e2e/tests/detections.rs` (`detection_opens_alert_and_notifies_signed`:
+the signature verifies and a tampered body doesn't, repeat hits don't
+re-notify, resolution is notified and audited;
+`notifications_respect_org_and_severity_filters`;
+`failed_deliveries_are_retried_and_rejected_ones_skipped`;
+`notifications_made_while_the_destination_was_down_arrive_after_restart`;
+`slack_messages_cannot_carry_markup_from_endpoints`: hostile command
+lines and DLP channels, and no DLP sample in the message or the alert).
+
+**Gaps**
+- **What is sent is self-reported endpoint data** (B6) and goes to a third
+  party: an operator choosing a SaaS destination is choosing to share
+  hostnames, user names and command lines with it.
+- **At least once, not exactly once.** A crash between delivery and saving
+  the cursor re-sends one notification; receivers should de-duplicate on
+  `delivery`.
+- **The journal is bounded** (50,000 entries). A destination that is down
+  long enough for that many alert changes to pass misses the oldest
+  (logged as a warning when it catches up). Slack and Splunk aren't
+  signed; they rely on the secret URL or token.
+- **DNS is resolved at send time.** A config URL whose host name later
+  resolves to an internal address will be fetched; destinations are the
+  operator's choice, so this is no worse than the operator's own DNS.
+- **No email** destination yet.

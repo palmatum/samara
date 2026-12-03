@@ -13,21 +13,18 @@
 //! subset OIDC needs, so it can be audited in one sitting.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
-use url::{Host, Url};
+use url::Url;
 
 /// `[oidc]` in samara-server.toml.
 #[derive(Debug, Clone, Deserialize)]
@@ -67,24 +64,13 @@ const SKEW_S: i64 = 60;
 /// An ID token is used straight after it is issued; an old one is refused.
 const MAX_TOKEN_AGE_S: i64 = 600;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_RESPONSE: usize = 256 * 1024;
 const MAX_ID_TOKEN: usize = 16 * 1024;
 /// Provider metadata and keys are re-fetched this often.
 const CACHE_TTL: Duration = Duration::from_secs(3600);
 /// An unknown key id triggers at most one key refresh this often.
 const KEY_REFRESH_MIN: Duration = Duration::from_secs(60);
 
-/// `https`, or `http` to a loopback host (local testing only).
-pub fn allowed_url(u: &Url) -> bool {
-    let loopback = match u.host() {
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        None => false,
-    };
-    let plain = u.username().is_empty() && u.password().is_none() && u.fragment().is_none();
-    plain && u.host().is_some() && (u.scheme() == "https" || (u.scheme() == "http" && loopback))
-}
+pub use crate::http::allowed_url;
 
 fn parse_url(s: &str, what: &str) -> Result<Url> {
     let u = Url::parse(s).with_context(|| format!("{what}: not a URL"))?;
@@ -596,112 +582,48 @@ impl Provider {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal HTTPS client: one request per connection, no redirects, no
-// proxies, bounded time and size. TLS is verified against Mozilla's roots.
+// Provider requests: GETs and form POSTs that must answer 200.
 
 struct HttpClient {
-    tls: tokio_rustls::TlsConnector,
+    inner: crate::http::HttpClient,
 }
 
 impl HttpClient {
     fn new() -> Self {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
         Self {
-            tls: tokio_rustls::TlsConnector::from(Arc::new(cfg)),
+            inner: crate::http::HttpClient::new(),
         }
     }
 
     async fn get(&self, url: &Url) -> Result<Bytes> {
-        self.request(hyper::Method::GET, url, None).await
+        self.ok(hyper::Method::GET, url, None).await
     }
 
     async fn post_form(&self, url: &Url, form: String) -> Result<Bytes> {
-        self.request(hyper::Method::POST, url, Some(form)).await
+        let body = ("application/x-www-form-urlencoded", Bytes::from(form));
+        self.ok(hyper::Method::POST, url, Some(body)).await
     }
 
-    async fn request(
+    async fn ok(
         &self,
         method: hyper::Method,
         url: &Url,
-        form: Option<String>,
+        body: Option<(&'static str, Bytes)>,
     ) -> Result<Bytes> {
-        ensure!(allowed_url(url), "refusing to fetch {url}");
-        tokio::time::timeout(HTTP_TIMEOUT, self.request_inner(method, url, form))
-            .await
-            .map_err(|_| anyhow!("{url}: timed out"))?
-            .with_context(|| format!("fetching {}", url.origin().ascii_serialization()))
+        let (status, bytes) = self
+            .inner
+            .send(
+                method,
+                url,
+                &[("accept", "application/json")],
+                body,
+                HTTP_TIMEOUT,
+            )
+            .await?;
+        // Redirects are not followed: a provider endpoint answers directly.
+        ensure!(status == hyper::StatusCode::OK, "HTTP {status}");
+        Ok(bytes)
     }
-
-    async fn request_inner(
-        &self,
-        method: hyper::Method,
-        url: &Url,
-        form: Option<String>,
-    ) -> Result<Bytes> {
-        let host = url.host_str().ok_or_else(|| anyhow!("no host"))?;
-        let port = url
-            .port_or_known_default()
-            .ok_or_else(|| anyhow!("no port"))?;
-        let addr_host = host.trim_start_matches('[').trim_end_matches(']');
-        let tcp = tokio::net::TcpStream::connect((addr_host, port)).await?;
-        let path = match url.query() {
-            Some(q) => format!("{}?{q}", url.path()),
-            None => url.path().to_string(),
-        };
-        let authority = match url.port() {
-            Some(p) => format!("{host}:{p}"),
-            None => host.to_string(),
-        };
-        let mut req = hyper::Request::builder()
-            .method(method)
-            .uri(path)
-            .header(hyper::header::HOST, authority)
-            .header(hyper::header::USER_AGENT, "samara-server")
-            .header(hyper::header::ACCEPT, "application/json");
-        if form.is_some() {
-            req = req.header(
-                hyper::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            );
-        }
-        let req = req.body(Full::new(Bytes::from(form.unwrap_or_default())))?;
-        if url.scheme() == "https" {
-            let name = rustls::pki_types::ServerName::try_from(addr_host.to_string())?;
-            let tls = self.tls.connect(name, tcp).await?;
-            send(tls, req).await
-        } else {
-            send(tcp, req).await
-        }
-    }
-}
-
-async fn send<S>(io: S, req: hyper::Request<Full<Bytes>>) -> Result<Bytes>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut tx, conn) =
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io)).await?;
-    let conn = tokio::spawn(conn);
-    let resp = tx.send_request(req).await?;
-    let status = resp.status();
-    let body = Limited::new(resp.into_body(), MAX_RESPONSE)
-        .collect()
-        .await
-        .map_err(|e| anyhow!("reading response: {e}"))?
-        .to_bytes();
-    conn.abort();
-    // Redirects are not followed: a provider endpoint answers directly.
-    ensure!(status == hyper::StatusCode::OK, "HTTP {status}");
-    Ok(body)
 }
 
 #[cfg(test)]

@@ -103,6 +103,16 @@ async fn every_mutation_is_recorded_without_secrets() {
             format!("/api/v1/orgs/{o}/alerts/nope/acknowledge"),
             None,
         ),
+        (
+            "PUT",
+            format!("/api/v1/orgs/{o}/detections"),
+            Some(json!({"rules": []})),
+        ),
+        (
+            "POST",
+            format!("/api/v1/orgs/{o}/alerts/nope/resolve"),
+            None,
+        ),
     ] {
         b.send(&server, method, &path, &h, body).await;
     }
@@ -157,6 +167,13 @@ async fn every_mutation_is_recorded_without_secrets() {
                 Some("nope"),
                 404
             ),
+            ("PUT /orgs/{org}/detections", Some(o), None, 200),
+            (
+                "POST /orgs/{org}/alerts/{id}/resolve",
+                Some(o),
+                Some("nope"),
+                404
+            ),
         ]
     );
     assert!(
@@ -182,7 +199,7 @@ async fn every_mutation_is_recorded_without_secrets() {
     assert!(!all.contains(ADMIN_TOKEN), "admin token in the audit log");
     assert!(matches!(
         server.app.store.verify_audit().unwrap(),
-        AuditCheck::Intact { entries: 7, .. }
+        AuditCheck::Intact { entries: 9, .. }
     ));
 }
 

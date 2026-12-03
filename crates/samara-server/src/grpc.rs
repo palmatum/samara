@@ -19,6 +19,7 @@ use tracing::{info, warn};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::compliance;
+use crate::detect;
 use crate::pki::Pki;
 use crate::posture;
 use crate::store::{Agent, CertCheck, Store, StoreError, StoredEvent, TokenError};
@@ -37,6 +38,9 @@ const MAX_EVENTS_PER_STREAM: u64 = 50_000;
 const REVOCATION_RECHECK_EVERY: u64 = 1_000;
 const MAX_EVENT_ID: usize = 64;
 const MAX_SUMMARY: usize = 4_096;
+/// Detection hits kept from one stream; the rest are counted and dropped
+/// (repeats of one rule on one device only add to its open alert anyway).
+const MAX_HITS_PER_STREAM: usize = 1_000;
 
 pub struct AgentApi {
     pub store: Arc<Store>,
@@ -191,6 +195,10 @@ impl AgentService for AgentApi {
         // each of up to MAX_EVENTS_PER_STREAM reports would let one agent
         // monopolise the store.
         let mut latest_posture: Option<(posture::Posture, StoredEvent)> = None;
+        // The org's rules as of the start of the stream.
+        let engine = detect::Engine::new(&self.store.detection(&agent.org_id)?);
+        let mut hits = Vec::new();
+        let mut dropped_hits = 0usize;
         while let Some(ev) = stream.next().await {
             let mut ev = ev?;
             let kind = ev.kind.take();
@@ -236,7 +244,16 @@ impl AgentService for AgentApi {
                         }
                     }
                 }
-                Some(k) => format!("{k:?}"),
+                Some(k) => {
+                    for h in engine.evaluate(&k) {
+                        if hits.len() < MAX_HITS_PER_STREAM {
+                            hits.push(h);
+                        } else {
+                            dropped_hits += 1;
+                        }
+                    }
+                    format!("{k:?}")
+                }
                 None => String::new(),
             };
             batch.push(stored(&summary));
@@ -257,7 +274,15 @@ impl AgentService for AgentApi {
                 }
             }
         }
-        // TODO: detections / alert routing on ingest.
+        if dropped_hits > 0 {
+            warn!(agent_id = ?agent.id, dropped_hits, "too many detection hits in one stream");
+        }
+        let (opened, counted, suppressed) =
+            self.store
+                .record_hits(&agent, &hits, samara_common::now_ms())?;
+        if opened + suppressed > 0 {
+            info!(agent_id = ?agent.id, opened, counted, suppressed, "detections");
+        }
         self.store.add_events(batch)?;
         Ok(Response::new(ReportEventsResponse {
             accepted,

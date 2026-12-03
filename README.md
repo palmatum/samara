@@ -37,7 +37,7 @@ your fleet.**
 |---|---|
 | `samara-agent` | Endpoint agent (Rust). Device posture checks, collectors, DLP enforcement, sync |
 | `samara-tray` | Read-only status indicator for the macOS menu bar and Windows notification area |
-| `samara-server` | Backend: agent gRPC endpoint (mTLS), admin REST API, web console, audit log, compliance policy and posture alerts |
+| `samara-server` | Backend: agent gRPC endpoint (mTLS), admin REST API, web console, audit log, compliance policy, posture alerts, detection rules, alert notifications (webhook, Slack, Splunk) |
 | `samara-dlp` | Platform-independent content inspection engine |
 | `samara-proto` | Wire protocol (`proto/samara/v1/agent.proto`) |
 | `samara-common` | Shared types |

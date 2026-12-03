@@ -195,23 +195,42 @@
     if (ep === epoch) restart();
   }
 
+  const KIND = {
+    posture_check_failed: "Posture",
+    detection: "Detection",
+    dlp_violation: "Data loss",
+  };
+
   function renderAlerts(alerts) {
     const o = org;
-    const rows = alerts.map((a) => el("tr", null,
-      el("td", null, ago(a.opened_ms)),
-      el("td", null, a.hostname),
-      el("td", null, a.title),
-      el("td", null, a.severity),
-      el("td", "detail", a.detail),
-      el("td", null, a.acknowledged_ms
-        ? el("span", "muted", "Acknowledged")
-        : can("operator")
-          ? button("Acknowledge", null, async () => {
-              await mutate("POST", "/orgs/" + enc(o) + "/alerts/" + enc(a.id) + "/acknowledge");
-              return "Alert acknowledged.";
-            })
-          : "")));
-    fill($("alerts").tBodies[0], rows, 6, "No open alerts.");
+    const rows = alerts.map((a) => {
+      const actions = el("td", "actions");
+      if (a.acknowledged_ms) {
+        actions.append(el("span", "muted", "Acknowledged"));
+      } else if (can("operator")) {
+        actions.append(button("Acknowledge", null, async () => {
+          await mutate("POST", "/orgs/" + enc(o) + "/alerts/" + enc(a.id) + "/acknowledge");
+          return "Alert acknowledged.";
+        }));
+      }
+      // Posture alerts close when the device passes again; the others are
+      // closed by hand once dealt with.
+      if (a.kind !== "posture_check_failed" && can("operator")) {
+        actions.append(button("Resolve", null, async () => {
+          await mutate("POST", "/orgs/" + enc(o) + "/alerts/" + enc(a.id) + "/resolve");
+          return "Alert resolved.";
+        }));
+      }
+      return el("tr", null,
+        el("td", null, ago(a.opened_ms)),
+        el("td", null, a.hostname),
+        el("td", null, KIND[a.kind] || a.kind),
+        el("td", null, a.title, a.hits > 1 ? el("span", "muted", " \u00d7" + a.hits) : ""),
+        el("td", null, a.severity),
+        el("td", "detail", a.detail),
+        actions);
+    });
+    fill($("alerts").tBodies[0], rows, 7, "No open alerts.");
   }
 
   function renderTokens(tokens) {
@@ -330,8 +349,14 @@
     $("enroll-url").value = "";
     $("compliance-json").value = "";
     $("compliance-msg").textContent = "";
+    $("detections-json").value = "";
+    $("detections-msg").textContent = "";
+    $("detections-builtin").textContent = "";
     status("", false);
-    if (can("policy_admin")) loadCompliance();
+    if (can("policy_admin")) {
+      loadCompliance();
+      loadDetections();
+    }
   }
 
   // Loaded on demand, not polled, so a refresh never clobbers an edit.
@@ -346,6 +371,30 @@
       const version = policy.version;
       delete policy.version; // assigned by the server
       $("compliance-json").value = JSON.stringify(policy, null, 2);
+      msg.className = "muted";
+      msg.textContent = "Version " + version + ".";
+    } catch (e) {
+      if (ep !== epoch || o !== org) return;
+      if (e instanceof AuthError) return signOut(rejected());
+      msg.className = "error";
+      msg.textContent = "Load failed: " + e.message;
+    }
+  }
+
+  async function loadDetections() {
+    const ep = epoch;
+    const o = org;
+    if (!o) return;
+    const msg = $("detections-msg");
+    try {
+      const got = await api("/orgs/" + enc(o) + "/detections");
+      if (ep !== epoch || o !== org) return;
+      const policy = got.policy;
+      const version = policy.version;
+      delete policy.version; // assigned by the server
+      $("detections-json").value = JSON.stringify(policy, null, 2);
+      $("detections-builtin").textContent = "Built-in rules: " +
+        got.builtin.map((r) => r.id + " (" + r.severity + ")").join(", ") + ".";
       msg.className = "muted";
       msg.textContent = "Version " + version + ".";
     } catch (e) {
@@ -372,6 +421,7 @@
       $("new-org").hidden = !can("owner");
       $("enroll-controls").hidden = !can("operator");
       $("compliance").hidden = !can("policy_admin");
+      $("detections").hidden = !can("policy_admin");
       orgChanged();
       $("login").hidden = true;
       $("dashboard").hidden = false;
@@ -396,16 +446,18 @@
     selected = null;
     // Forget everything the last session showed.
     for (const id of ["tiles", "org", "detail-title", "detail-meta", "updated", "whoami",
-      "action-status", "compliance-msg"]) {
+      "action-status", "compliance-msg", "detections-msg", "detections-builtin"]) {
       $(id).replaceChildren();
     }
     for (const id of ["agents", "alerts", "checks", "tokens", "audit"]) {
       $(id).tBodies[0].replaceChildren();
     }
-    for (const id of ["enroll-url", "compliance-json", "new-org-name", "enroll-uses"]) {
+    for (const id of ["enroll-url", "compliance-json", "detections-json", "new-org-name",
+      "enroll-uses"]) {
       $(id).value = "";
     }
-    for (const id of ["detail", "enroll-result", "enroll-controls", "compliance", "new-org"]) {
+    for (const id of ["detail", "enroll-result", "enroll-controls", "compliance", "detections",
+      "new-org"]) {
       $(id).hidden = true;
     }
     $("dashboard").hidden = true;
@@ -475,6 +527,29 @@
         msg.textContent = "Saved as version " + saved.version + "." +
           (warnings.length ? " Warnings: " + warnings.join("; ") : "");
         return "Compliance rules saved.";
+      });
+    });
+    $("detections-load").addEventListener("click", () => loadDetections());
+    $("detections-save").addEventListener("click", (ev) => {
+      const o = org;
+      const msg = $("detections-msg");
+      msg.textContent = "";
+      let rules;
+      try {
+        rules = JSON.parse($("detections-json").value);
+      } catch (e) {
+        msg.className = "error";
+        msg.textContent = "Not valid JSON: " + e.message;
+        return;
+      }
+      if (rules && typeof rules === "object") delete rules.version;
+      const ep = epoch;
+      run(ev.currentTarget, async () => {
+        const saved = await mutate("PUT", "/orgs/" + enc(o) + "/detections", rules);
+        if (ep !== epoch || o !== org) return null;
+        msg.className = "muted";
+        msg.textContent = "Saved as version " + saved.version + ".";
+        return "Detection rules saved.";
       });
     });
     $("new-org-create").addEventListener("click", (ev) => {
