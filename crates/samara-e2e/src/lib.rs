@@ -25,30 +25,70 @@ pub struct Server {
     pub agent_addr: SocketAddr,
     pub admin_addr: SocketAddr,
     pub pki_dir: PathBuf,
+    /// On-disk database, for servers started with [`Server::start_persistent`].
+    pub db: Option<PathBuf>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
     _tmp: TempDir,
 }
 
 impl Server {
+    /// A server with an in-memory store.
     pub async fn start() -> Self {
-        let tmp = TempDir::new().unwrap();
+        Self::launch(TempDir::new().unwrap(), false).await
+    }
+
+    /// A server whose store is a database file, so it can be restarted.
+    pub async fn start_persistent() -> Self {
+        Self::launch(TempDir::new().unwrap(), true).await
+    }
+
+    /// Stop the server and start it again on the same PKI and database,
+    /// on new ports.
+    pub async fn restart(self) -> Self {
+        assert!(self.db.is_some(), "restart needs start_persistent");
+        self.task.abort();
+        let _ = self.task.await;
+        let tmp = self._tmp;
+        drop(self.app);
+        Self::launch(tmp, true).await
+    }
+
+    async fn launch(tmp: TempDir, persistent: bool) -> Self {
         let pki_dir = tmp.path().join("pki");
-        pki::init_dev(&pki_dir, &[HOST.to_string()]).unwrap();
+        if !pki_dir.exists() {
+            pki::init_dev(&pki_dir, &[HOST.to_string()]).unwrap();
+        }
+        let db = persistent.then(|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            tmp.path().join("samara.db")
+        });
+        let store = match &db {
+            Some(path) => store::Store::open(path).unwrap(),
+            None => store::Store::default(),
+        };
         let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let agent_addr = agent.local_addr().unwrap();
         let admin_addr = admin.local_addr().unwrap();
         let app = App {
-            store: Arc::new(store::Store::default()),
+            store: Arc::new(store),
             pki: Arc::new(pki::Pki::load(&pki_dir).unwrap()),
             admin_token_hashes: Arc::new(vec![store::token_hash(ADMIN_TOKEN)]),
             agent_public_url: format!("https://{HOST}:{}", agent_addr.port()),
         };
-        tokio::spawn(samara_server::serve_on(app.clone(), agent, admin));
+        let task = tokio::spawn(samara_server::serve_on(app.clone(), agent, admin));
         Server {
             app,
             agent_addr,
             admin_addr,
             pki_dir,
+            db,
+            task,
             _tmp: tmp,
         }
     }
@@ -66,7 +106,7 @@ impl Server {
 
     /// Create an org and an enrollment URL for it.
     pub fn org_with_token(&self, name: &str, max_uses: Option<u32>) -> (store::Org, String) {
-        let org = self.app.store.create_org(name.into());
+        let org = self.app.store.create_org(name.into()).unwrap();
         let url = self.enrollment_url(&org.id, max_uses);
         (org, url)
     }
@@ -76,6 +116,7 @@ impl Server {
             .app
             .store
             .create_token(org_id, samara_common::now_ms() + 3_600_000, max_uses)
+            .unwrap()
             .unwrap();
         format!(
             "{}/enroll/{token}?ca={}",

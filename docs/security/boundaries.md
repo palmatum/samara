@@ -514,3 +514,117 @@ surveillance store.
   ID notarization.
 - Agent self-update does not exist yet. When it lands, it must verify
   signatures against keys pinned in the agent, never via the OS trust store.
+
+## B10: Server state at rest
+
+The server's database (`database` in `samara-server.toml`, default
+`samara.db`) holds the state that B2, B3 and B7 depend on: agent records and
+revocations, the current and previous certificate serial per agent,
+enrollment token hashes and use counts, policies, posture and alerts. Anyone
+who can write it can enroll a rogue agent (insert a token hash they know),
+un-revoke a device, or move a device to another organization.
+
+**Controls**
+- **Durable security decisions.** Every multi-step check (consuming a token
+  use, the certificate serial check and its clone revocation, alert
+  reconciliation) is one `IMMEDIATE` SQLite transaction with
+  `synchronous = FULL`. A revocation or a consumed token use is on disk
+  before the caller acts on it, and survives power loss. Enrollment
+  validates the token, consumes a use, issues the certificate and records
+  the agent with its serial in one transaction, so a failed issue or write
+  burns no token use and leaves no half-enrolled agent. Admin revocation
+  resolves the agent's open alerts in the same transaction. If the database
+  fails, requests fail closed: agents get `UNAVAILABLE`, admins a bare 500,
+  and enrollment issues no certificate. A superseded certificate is logged
+  before the clone revocation is written, so a failed write doesn't lose
+  the signal.
+- **File permissions (Unix).** At startup the server refuses the database
+  unless:
+  - it is a regular file (not a symlink) with no other hard links, owned by
+    the server's user, and not readable or writable by group or others;
+    its `-wal`, `-shm` and `-journal` files must pass the same check if
+    present;
+  - its directory is owned by the server's user or root, and not writable
+    by group or others (so nobody can swap the file);
+  - every ancestor directory, both as written and with symlinks resolved,
+    is owned by the server's user or root and not writable by group or
+    others unless sticky (like `/tmp`), so nobody can rename the database
+    directory away and substitute their own.
+
+  A missing database is created with mode 0600. It is opened with
+  `SQLITE_OPEN_NOFOLLOW`, and a database the server can only read is
+  refused at startup (SQLite would otherwise silently open it read-only).
+- **Only a Samara database, never a newer one.** The file must carry
+  Samara's `application_id` and a schema version from 1 up to the current
+  one, or be completely empty (no application id, no version, no tables). A schema version newer than the
+  server knows is refused rather than downgraded. `PRAGMA quick_check` runs
+  at startup.
+- **Hardened SQLite settings.** The file is opened without URI parsing or
+  implicit creation. `trusted_schema = OFF`, so schema contents can't call
+  functions with side effects. `secure_delete = ON` overwrites deleted
+  rows. `foreign_keys = ON`. Tables are `STRICT`.
+- **No secrets in it.** Enrollment tokens are stored only as SHA-256 hashes,
+  and admin tokens are not stored at all (their hashes live in the config).
+  Certificate serials are not secret.
+- **Stored labels are re-validated.** Severity, state and alert-kind
+  strings read back from the database are mapped to the fixed sets the API
+  documents, so a tampered row can't inject arbitrary strings there.
+- **Bounded growth and cost.** The per-org caps on events (100 000) and
+  alerts (10 000) apply on disk as they did in memory. A per-org event
+  count is kept in the same transaction, so trimming to the cap deletes
+  only the excess rather than scanning the org's events on every report.
+  Heartbeats rewrite `last_seen` at most every 15 s unless host details
+  changed, so they don't cost a durable write each.
+
+**Code:** `crates/samara-server/src/store.rs` (`Store::open`, `check_db_path`,
+`Store::init`, `Store::enroll`), `crates/samara-server/src/grpc.rs` (`enroll`),
+`crates/samara-server/src/lib.rs` (`Config::database`).
+
+**Tests:** `store.rs` (`state_survives_restart`,
+`refuses_database_others_could_modify` (modes, symlink, hard link, `-wal`,
+`-journal`, directory, ancestors including through a symlink, read-only),
+`refuses_foreign_and_newer_databases`, `failed_certificate_issue_consumes_nothing`,
+`admin_revocation_resolves_open_alerts`, `one_org_cannot_evict_another_orgs_events`,
+`heartbeats_coalesce_last_seen_writes`, `tokens_are_stored_only_as_hashes`,
+`stored_labels_are_mapped_to_known_values`);
+`lib.rs` (`config_database_is_where_state_lives`);
+`samara-e2e/tests/persistence.rs`
+(`enrolled_agents_and_revocations_survive_restart`: a real agent keeps its
+identity across a restart, a revoked one stays revoked, and token use counts
+persist; `clone_detection_survives_restart`: a certificate superseded before
+the restart is still detected after it, and the clone revocation persists).
+
+**Gaps**
+- **No encryption at rest.** The database contains hostnames, posture
+  details and alerts. Use full-disk encryption on the server. Planned with
+  the PostgreSQL backend.
+- **Windows: no owner or ACL check yet; only symlinks are refused.** This
+  is exploitable with defaults: ordinary users can create files in new
+  subfolders of `C:\ProgramData`, so one could pre-create `samara.db` or
+  `samara.db-wal` before the server's first start, own it, and later
+  insert a token hash or un-revoke an agent. Until the check lands (owner
+  must be the service account, SYSTEM or Administrators; owner-only DACL
+  on creation), run the server on Linux or macOS, or put the database in a
+  directory whose ACL you have restricted to the service account and
+  Administrators *before* first start.
+- **Database work runs on the async worker threads, behind one lock.**
+  Each request does short synchronous SQLite work; a durable commit
+  includes an fsync. A disk that stalls, or an external process holding
+  the write lock (up to the 1 s busy timeout), stalls all tenants for that
+  time. Heartbeats are coalesced and event trimming is incremental to keep
+  the common path cheap, but there is no per-agent request rate limit yet.
+  Planned: move store calls to a dedicated thread.
+- **Deleted data can linger.** `secure_delete` overwrites deleted rows in
+  the main file, but old pages can remain in the `-wal` file until the next
+  checkpoint, and in backups and filesystem snapshots.
+- **Relative paths.** The default `samara.db` resolves against the
+  server's working directory; use an absolute path in production.
+- **Root can write it.** The checks keep other unprivileged users out; they
+  don't protect against root or the server's own user. There's no integrity
+  protection (MAC or signature) over rows yet.
+- **One server process per database.** SQLite transactions keep concurrent
+  processes consistent, but the alert rate limiter is in memory per
+  process. Running two servers on one database doubles an agent's alert
+  budget. Horizontal scaling waits for the PostgreSQL backend.
+- **Backups** are the operator's job (`sqlite3 samara.db ".backup ..."`
+  while running). A backup is as sensitive as the database.

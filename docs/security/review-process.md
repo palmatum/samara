@@ -13,7 +13,7 @@ bump, a default flipped, an error message that becomes an oracle.
 ## The process
 
 1. **Author self-review.** Fill in the *Security review* section of the PR
-   template: which boundaries (B1–B9) the change touches, new inputs, crypto
+   template: which boundaries (B1–B10) the change touches, new inputs, crypto
    or auth changes, secrets handling, dependencies, and the tests added. The
    `security-review` CI check fails until the section is completed. That
    check only proves the author *filled in* the checklist. The actual review
@@ -28,7 +28,8 @@ bump, a default flipped, an error message that becomes an oracle.
    security reviewers. Branch protection requires their approval, and
    approvals are dismissed when new commits are pushed.
 4. **CI must be green:** fmt, clippy (`-D warnings`), the test suite on
-   Linux, Windows and macOS, `cargo-deny`, and the security-review check.
+   Linux, Windows and macOS, `cargo-deny`, the browser test of the web
+   console, and the security-review check.
 
 ### Reviewer checklist
 
@@ -69,7 +70,7 @@ Branch protection on `main`:
 - Require a pull request; require approval from Code Owners; dismiss stale
   approvals on new commits; require approval of the most recent push.
 - Required status checks: `fmt`, `clippy (*)` and `test (*)` on
-  ubuntu/windows/macos, `deny`, and `checklist`.
+  ubuntu/windows/macos, `deny`, `console`, and `checklist`.
 - Admins are not subject to these rules, so a sole maintainer can merge
   (that bypass is visible in the PR timeline). Turn on "include
   administrators" once there is a second code owner.

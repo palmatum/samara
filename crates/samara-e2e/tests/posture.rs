@@ -83,7 +83,7 @@ async fn reported_posture_is_visible_to_admins() {
     );
 
     // The event log carries a bounded summary, not the raw report.
-    let events = server.app.store.events(&org.id, 10);
+    let events = server.app.store.events(&org.id, 10).unwrap();
     assert_eq!(
         events[0].summary,
         "posture: 1 fail, 1 warn, 1 pass, 0 unknown"
@@ -167,7 +167,7 @@ async fn malformed_reports_are_dropped_alone_and_do_not_replace_good_posture() {
             .await
             .unwrap();
     }
-    let events = server.app.store.events(&org.id, 100);
+    let events = server.app.store.events(&org.id, 100).unwrap();
     let rejected = events
         .iter()
         .filter(|e| e.summary.starts_with("invalid posture report"))
@@ -210,7 +210,7 @@ async fn hostile_text_and_enums_are_neutralised() {
     );
     assert!(!text.chars().any(char::is_control), "{text:?}");
     assert!(ch["detail"].as_str().unwrap().chars().count() <= 300);
-    let stored = &server.app.store.events(&org.id, 1)[0];
+    let stored = &server.app.store.events(&org.id, 1).unwrap()[0];
     assert!(stored.id.chars().count() <= 64 && !stored.id.contains('\n'));
 }
 
@@ -250,7 +250,7 @@ async fn posture_is_org_scoped_and_unauthenticated_reports_fail() {
 
     // A revoked agent can no longer update its posture, not even on a
     // stream it opened before revocation.
-    assert!(server.app.store.revoke_agent(&org_a.id, &id));
+    assert!(server.app.store.revoke_agent(&org_a.id, &id).unwrap());
     assert!(
         server
             .app
@@ -266,6 +266,7 @@ async fn posture_is_org_scoped_and_unauthenticated_reports_fail() {
                 )
                 .unwrap()
             )
+            .unwrap()
             .is_none()
     );
     let mut fail = report();

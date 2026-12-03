@@ -1,33 +1,43 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Server state.
+//! Server state, persisted in SQLite (boundary B10).
 //!
-//! In-memory for the scaffold; the method surface is what a Postgres-backed
-//! implementation will provide (all multi-step checks are atomic here and
-//! must be single transactions there).
+//! Every multi-step check (consuming an enrollment token, certificate
+//! checks, alert reconciliation) runs as one `IMMEDIATE` transaction under
+//! the connection lock. It is atomic against concurrent requests and
+//! against crashes: a revocation or a consumed token use is on disk before
+//! the caller acts on it.
+//!
+//! The database holds security state: revocations, enrollment token hashes
+//! and certificate serials. Anyone who can write it can enroll or un-revoke
+//! agents, so [`Store::open`] refuses a file or directory that other users
+//! could modify.
+//!
+//! The connection is synchronous and shared behind a mutex. That is enough
+//! for one server process; a PostgreSQL backend with the same method
+//! surface is the path to more.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
+use anyhow::{Context, bail};
+use prost::Message;
 use rand::RngExt;
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 use samara_proto::v1::{HostInfo, Policy};
-
-use crate::compliance::CompliancePolicy;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+use crate::compliance::CompliancePolicy;
+use crate::posture::{Check, Posture};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Org {
     pub id: String,
     pub name: String,
-}
-
-#[derive(Debug, Clone)]
-struct EnrollmentToken {
-    org_id: String,
-    expires_at_ms: i64,
-    max_uses: Option<u32>,
-    uses: u32,
-    revoked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +78,8 @@ pub enum CertCheck {
     /// A superseded certificate was used: two parties hold this identity.
     /// The agent has been revoked.
     CloneDetected,
+    /// The store failed; the certificate could not be checked (fail closed).
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,66 +96,46 @@ pub struct StoredEvent {
 #[derive(Debug, PartialEq, Eq)]
 pub enum TokenError {
     Invalid,
+    /// The store failed; nothing was consumed or created.
+    Unavailable,
+    /// The certificate could not be issued; nothing was consumed or created.
+    Issue,
 }
 
-#[derive(Default)]
-struct Inner {
-    orgs: HashMap<String, Org>,
-    /// Keyed by SHA-256 of the token; plaintext tokens are never stored.
-    tokens: HashMap<[u8; 32], EnrollmentToken>,
-    agents: HashMap<String, Agent>,
-    policies: HashMap<String, Policy>,
-    /// Per-organization ring buffers, so one tenant cannot evict another's
-    /// events.
-    events: HashMap<String, VecDeque<StoredEvent>>,
-    /// Latest posture per agent id.
-    posture: HashMap<String, crate::posture::Posture>,
-    compliance: HashMap<String, CompliancePolicy>,
-    /// Per-organization alerts (bounded, like events).
-    alerts: HashMap<String, OrgAlerts>,
-    /// Recent alert-creation times per agent, for rate limiting.
-    alert_budget: HashMap<String, VecDeque<i64>>,
+/// A database failure. The message is for server logs only: it is never
+/// returned to API clients.
+#[derive(Debug)]
+pub struct StoreError(String);
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "store: {}", self.0)
+    }
 }
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self(e.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Open plus resolved alerts kept per org. Resolved ones are evicted
 /// oldest-first; open ones never are (a new one is refused instead).
 pub const MAX_ALERTS_PER_ORG: usize = 10_000;
 
-/// One org's alerts. Open alerts are indexed by agent and check, so
-/// reconciling a report costs O(checks), not a scan of the whole org.
-#[derive(Default)]
-struct OrgAlerts {
-    open: HashMap<String, HashMap<String, Alert>>,
-    open_count: usize,
-    /// Oldest first.
-    resolved: VecDeque<Alert>,
-}
-
-impl OrgAlerts {
-    fn resolve_agent(&mut self, agent_id: &str, keep: impl Fn(&str) -> bool, now_ms: i64) -> usize {
-        let Some(open) = self.open.get_mut(agent_id) else {
-            return 0;
-        };
-        let done: Vec<String> = open.keys().filter(|c| !keep(c)).cloned().collect();
-        for check in &done {
-            let mut a = open.remove(check).expect("key listed above");
-            a.resolved_ms = Some(now_ms);
-            self.resolved.push_back(a);
-        }
-        if open.is_empty() {
-            self.open.remove(agent_id);
-        }
-        self.open_count -= done.len();
-        // Resolving never grows the total, but keep the bound obvious.
-        while self.open_count + self.resolved.len() > MAX_ALERTS_PER_ORG
-            && self.resolved.pop_front().is_some()
-        {}
-        done.len()
-    }
-}
 /// A flapping or hostile agent can open at most this many alerts per hour,
 /// so it cannot flood its org's alert buffer.
 pub const MAX_NEW_ALERTS_PER_AGENT_PER_HOUR: usize = 20;
+
+/// Per-organization event cap, so one tenant cannot evict another's events.
+pub const MAX_EVENTS_PER_ORG: usize = 100_000;
+
+/// `last_seen_ms` is rewritten at most this often (see [`Store::touch_agent`]).
+pub const TOUCH_COALESCE_MS: i64 = 15_000;
 
 /// A required posture check failing on one device. At most one open alert
 /// exists per (agent, check); it resolves itself when the check recovers,
@@ -179,12 +171,131 @@ pub enum AlertFilter {
     All,
 }
 
-#[derive(Default)]
+/// "SAMR": marks the file as a Samara database.
+const APPLICATION_ID: i64 = 0x5341_4d52;
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_V1: &str = "
+CREATE TABLE orgs (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    created_ms  INTEGER NOT NULL
+) STRICT;
+
+-- Keyed by SHA-256 of the token; plaintext tokens are never stored.
+CREATE TABLE enrollment_tokens (
+    hash           BLOB PRIMARY KEY,
+    org_id         TEXT NOT NULL REFERENCES orgs(id),
+    expires_at_ms  INTEGER NOT NULL,
+    max_uses       INTEGER,
+    uses           INTEGER NOT NULL DEFAULT 0,
+    revoked        INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX enrollment_tokens_org ON enrollment_tokens(org_id);
+
+CREATE TABLE agents (
+    id              TEXT PRIMARY KEY,
+    org_id          TEXT NOT NULL REFERENCES orgs(id),
+    hostname        TEXT NOT NULL,
+    platform        INTEGER NOT NULL,
+    os_version      TEXT NOT NULL,
+    agent_version   TEXT NOT NULL,
+    enrolled_at_ms  INTEGER NOT NULL,
+    last_seen_ms    INTEGER NOT NULL,
+    revoked         INTEGER NOT NULL DEFAULT 0,
+    cert_serial     TEXT,
+    prev_serial     TEXT
+) STRICT;
+CREATE INDEX agents_org ON agents(org_id, enrolled_at_ms);
+
+-- Agent policy, protobuf-encoded.
+CREATE TABLE policies (
+    org_id   TEXT PRIMARY KEY REFERENCES orgs(id),
+    version  INTEGER NOT NULL,
+    body     BLOB NOT NULL
+) STRICT;
+
+-- Compliance policy, JSON.
+CREATE TABLE compliance_policies (
+    org_id   TEXT PRIMARY KEY REFERENCES orgs(id),
+    version  INTEGER NOT NULL,
+    body     TEXT NOT NULL
+) STRICT;
+
+-- Latest posture per agent.
+CREATE TABLE posture (
+    agent_id     TEXT PRIMARY KEY REFERENCES agents(id),
+    reported_ms  INTEGER NOT NULL,
+    received_ms  INTEGER NOT NULL
+) STRICT;
+CREATE TABLE posture_checks (
+    agent_id  TEXT NOT NULL REFERENCES posture(agent_id),
+    idx       INTEGER NOT NULL,
+    id        TEXT NOT NULL,
+    title     TEXT NOT NULL,
+    state     TEXT NOT NULL,
+    severity  TEXT NOT NULL,
+    detail    TEXT NOT NULL,
+    value     TEXT NOT NULL,
+    PRIMARY KEY (agent_id, idx)
+) STRICT;
+
+CREATE TABLE events (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id        TEXT NOT NULL,
+    agent_id      TEXT NOT NULL,
+    id            TEXT NOT NULL,
+    timestamp_ms  INTEGER NOT NULL,
+    received_ms   INTEGER NOT NULL,
+    severity      INTEGER NOT NULL,
+    summary       TEXT NOT NULL
+) STRICT;
+CREATE INDEX events_org ON events(org_id, seq);
+-- Rows per org in `events`, maintained in the same transaction, so trimming
+-- to the cap deletes only the excess instead of scanning the whole org.
+CREATE TABLE event_counts (
+    org_id  TEXT PRIMARY KEY,
+    n       INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE alerts (
+    seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+    id               TEXT NOT NULL UNIQUE,
+    org_id           TEXT NOT NULL REFERENCES orgs(id),
+    agent_id         TEXT NOT NULL REFERENCES agents(id),
+    hostname         TEXT NOT NULL,
+    kind             TEXT NOT NULL,
+    check_id         TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    severity         TEXT NOT NULL,
+    detail           TEXT NOT NULL,
+    opened_ms        INTEGER NOT NULL,
+    resolved_ms      INTEGER,
+    acknowledged_ms  INTEGER
+) STRICT;
+-- At most one open alert per (agent, check), enforced by the database.
+CREATE UNIQUE INDEX alerts_open ON alerts(agent_id, check_id) WHERE resolved_ms IS NULL;
+CREATE INDEX alerts_org ON alerts(org_id, resolved_ms, seq);
+";
+
+struct Inner {
+    conn: Connection,
+    /// Recent alert-creation times per agent, for rate limiting. In memory
+    /// only: a restart resets it, which at worst grants an agent one more
+    /// hour's budget.
+    alert_budget: HashMap<String, VecDeque<i64>>,
+}
+
 pub struct Store {
     inner: Mutex<Inner>,
 }
 
-const MAX_EVENTS_PER_ORG: usize = 100_000;
+impl Default for Store {
+    /// An in-memory store, for tests.
+    fn default() -> Self {
+        Self::open_in_memory().expect("in-memory SQLite")
+    }
+}
 
 /// 256-bit random secret, hex-encoded.
 pub fn random_secret() -> String {
@@ -196,139 +307,478 @@ pub fn token_hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
+/// Public, non-secret identifier for a token (prefix of its hash).
+fn token_id(hash: &[u8]) -> String {
+    hex::encode(&hash[..hash.len().min(8)])
+}
+
+/// Map a stored label back to the fixed set the code produces. The database
+/// is trusted, but this keeps a tampered or corrupt row from producing an
+/// arbitrary string where the API promises an enum.
+fn state_label(s: &str) -> &'static str {
+    ["pass", "fail", "warn", "not_applicable", "unknown"]
+        .into_iter()
+        .find(|l| *l == s)
+        .unwrap_or("unknown")
+}
+
+fn severity_label(s: &str) -> &'static str {
+    ["info", "low", "medium", "high", "critical", "unspecified"]
+        .into_iter()
+        .find(|l| *l == s)
+        .unwrap_or("unspecified")
+}
+
+fn kind_label(s: &str) -> &'static str {
+    ["posture_check_failed"]
+        .into_iter()
+        .find(|l| *l == s)
+        .unwrap_or("unknown")
+}
+
+fn to_i64(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+const AGENT_COLS: &str = "id, org_id, hostname, platform, os_version, agent_version, \
+    enrolled_at_ms, last_seen_ms, revoked, cert_serial, prev_serial";
+
+fn agent_row(r: &Row<'_>) -> rusqlite::Result<Agent> {
+    Ok(Agent {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        hostname: r.get(2)?,
+        platform: r.get(3)?,
+        os_version: r.get(4)?,
+        agent_version: r.get(5)?,
+        enrolled_at_ms: r.get(6)?,
+        last_seen_ms: r.get(7)?,
+        revoked: r.get(8)?,
+        cert_serial: r.get(9)?,
+        prev_serial: r.get(10)?,
+    })
+}
+
+const ALERT_COLS: &str = "id, org_id, agent_id, hostname, kind, check_id, title, severity, \
+    detail, opened_ms, resolved_ms, acknowledged_ms";
+
+fn alert_row(r: &Row<'_>) -> rusqlite::Result<Alert> {
+    Ok(Alert {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        agent_id: r.get(2)?,
+        hostname: r.get(3)?,
+        kind: kind_label(&r.get::<_, String>(4)?),
+        check_id: r.get(5)?,
+        title: r.get(6)?,
+        severity: severity_label(&r.get::<_, String>(7)?),
+        detail: r.get(8)?,
+        opened_ms: r.get(9)?,
+        resolved_ms: r.get(10)?,
+        acknowledged_ms: r.get(11)?,
+    })
+}
+
+fn get_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
+    Ok(
+        c.prepare_cached(&format!("SELECT {AGENT_COLS} FROM agents WHERE id = ?1"))?
+            .query_row([id], agent_row)
+            .optional()?,
+    )
+}
+
+fn org_exists(c: &Connection, id: &str) -> Result<bool> {
+    Ok(c.prepare_cached("SELECT 1 FROM orgs WHERE id = ?1")?
+        .exists([id])?)
+}
+
+fn load_posture(c: &Connection, agent_id: &str) -> Result<Option<Posture>> {
+    let head: Option<(i64, i64)> = c
+        .prepare_cached("SELECT reported_ms, received_ms FROM posture WHERE agent_id = ?1")?
+        .query_row([agent_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((reported_ms, received_ms)) = head else {
+        return Ok(None);
+    };
+    let mut stmt = c.prepare_cached(
+        "SELECT id, title, state, severity, detail, value FROM posture_checks
+         WHERE agent_id = ?1 ORDER BY idx",
+    )?;
+    let checks = stmt
+        .query_map([agent_id], |r| {
+            Ok(Check {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                state: state_label(&r.get::<_, String>(2)?),
+                severity: severity_label(&r.get::<_, String>(3)?),
+                detail: r.get(4)?,
+                value: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(Posture {
+        reported_ms,
+        received_ms,
+        checks,
+    }))
+}
+
+/// Resolve open alerts of an agent whose check is not kept. Returns how
+/// many were resolved.
+fn resolve_alerts(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    keep: impl Fn(&str) -> bool,
+    now_ms: i64,
+) -> Result<usize> {
+    let open: Vec<(String, String)> = tx
+        .prepare_cached(
+            "SELECT id, check_id FROM alerts WHERE agent_id = ?1 AND resolved_ms IS NULL",
+        )?
+        .query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = 0;
+    let mut stmt = tx.prepare_cached("UPDATE alerts SET resolved_ms = ?2 WHERE id = ?1")?;
+    for (id, check) in open {
+        if !keep(&check) {
+            stmt.execute(params![id, now_ms])?;
+            done += 1;
+        }
+    }
+    Ok(done)
+}
+
 impl Store {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+    /// Open (or create) the database at `path`. Refuses a path that other
+    /// users could modify (see [`check_db_path`]) and a file that is not a
+    /// Samara database or comes from a newer server version.
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        check_db_path(path)?;
+        // No SQLITE_OPEN_CREATE (check_db_path created the file with safe
+        // permissions), no SQLITE_OPEN_URI (the path is a plain path), and
+        // NOFOLLOW against a symlink swapped in after the check. NOFOLLOW
+        // refuses a symlink anywhere in the path (macOS's /var is one), so
+        // open the resolved path; check_db_path checked its ancestors too.
+        let real =
+            std::fs::canonicalize(path).with_context(|| format!("database {}", path.display()))?;
+        let conn = Connection::open_with_flags(
+            &real,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .with_context(|| format!("opening database {}", path.display()))?;
+        // SQLite silently falls back to read-only when it can't write; the
+        // server would start and then fail every request.
+        if conn.is_readonly(rusqlite::MAIN_DB)? {
+            bail!("database {} is not writable", path.display());
+        }
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            bail!(
+                "database {}: could not enable WAL (got {mode})",
+                path.display()
+            );
+        }
+        Self::init(conn).with_context(|| format!("database {}", path.display()))
+    }
+
+    pub fn open_in_memory() -> anyhow::Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> anyhow::Result<Self> {
+        // FULL: a commit (a revocation, a consumed token use) survives power
+        // loss, not just a process crash. secure_delete overwrites deleted
+        // rows. trusted_schema OFF: schema contents can't call functions
+        // with side effects.
+        conn.execute_batch(
+            "PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
+             PRAGMA trusted_schema = OFF;
+             PRAGMA cell_size_check = ON;",
+        )?;
+        // Only an external process (an operator's sqlite3 session) can hold
+        // the lock: keep the stall it causes short.
+        conn.busy_timeout(std::time::Duration::from_secs(1))?;
+        let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let objects: i64 =
+            conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+        // Accept exactly: a Samara database of a known version, or a
+        // completely empty file.
+        let fresh = app == 0 && version == 0 && objects == 0;
+        if !fresh && app != APPLICATION_ID {
+            bail!("not a Samara database (application_id {app:#x})");
+        }
+        if version > SCHEMA_VERSION {
+            bail!(
+                "schema version {version} is newer than this server supports ({SCHEMA_VERSION}); \
+                 refusing to downgrade"
+            );
+        }
+        if !fresh && version < 1 {
+            bail!("not a Samara database (schema version {version})");
+        }
+        if fresh {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA_V1)?;
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
+        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if check != "ok" {
+            bail!("integrity check failed: {check}");
+        }
+        Ok(Self {
+            inner: Mutex::new(Inner {
+                conn,
+                alert_budget: HashMap::new(),
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic mid-transaction rolls the transaction back when it drops,
+        // so the connection is consistent even if the lock was poisoned.
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub fn create_org(&self, name: String) -> Org {
+    /// Run `f` as one IMMEDIATE transaction, committed if `f` returns `Ok`.
+    fn write<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>, &mut HashMap<String, VecDeque<i64>>) -> Result<T>,
+    ) -> Result<T> {
+        let mut g = self.lock();
+        let Inner { conn, alert_budget } = &mut *g;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx, alert_budget)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        f(&self.lock().conn)
+    }
+
+    pub fn create_org(&self, name: String) -> Result<Org> {
         let org = Org {
             id: uuid::Uuid::new_v4().to_string(),
             name,
         };
-        let mut g = self.lock();
-        g.orgs.insert(org.id.clone(), org.clone());
-        g.policies.insert(
-            org.id.clone(),
-            Policy {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT INTO orgs (id, name, created_ms) VALUES (?1, ?2, ?3)",
+                params![org.id, org.name, samara_common::now_ms()],
+            )?;
+            let policy = Policy {
                 version: 1,
                 ..Default::default()
-            },
-        );
-        org
+            };
+            tx.execute(
+                "INSERT INTO policies (org_id, version, body) VALUES (?1, 1, ?2)",
+                params![org.id, policy.encode_to_vec()],
+            )?;
+            Ok(())
+        })?;
+        Ok(org)
     }
 
-    pub fn orgs(&self) -> Vec<Org> {
-        self.lock().orgs.values().cloned().collect()
+    pub fn orgs(&self) -> Result<Vec<Org>> {
+        self.read(|c| {
+            Ok(
+                c.prepare_cached("SELECT id, name FROM orgs ORDER BY created_ms, id")?
+                    .query_map([], |r| {
+                        Ok(Org {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?,
+            )
+        })
     }
 
-    pub fn org(&self, id: &str) -> Option<Org> {
-        self.lock().orgs.get(id).cloned()
+    pub fn org(&self, id: &str) -> Result<Option<Org>> {
+        self.read(|c| {
+            Ok(c.prepare_cached("SELECT id, name FROM orgs WHERE id = ?1")?
+                .query_row([id], |r| {
+                    Ok(Org {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                    })
+                })
+                .optional()?)
+        })
     }
 
-    /// Create an enrollment token; returns `(token_id, plaintext_token)`.
-    /// The plaintext is shown to the admin once and never stored.
+    /// Create an enrollment token; returns `(token_id, plaintext_token)`,
+    /// or `None` if the org doesn't exist. The plaintext is shown to the
+    /// admin once and never stored.
     pub fn create_token(
         &self,
         org_id: &str,
         expires_at_ms: i64,
         max_uses: Option<u32>,
-    ) -> Option<(String, String)> {
-        let mut g = self.lock();
-        if !g.orgs.contains_key(org_id) {
-            return None;
-        }
-        let token = random_secret();
-        let hash = token_hash(&token);
-        g.tokens.insert(
-            hash,
-            EnrollmentToken {
-                org_id: org_id.to_string(),
-                expires_at_ms,
-                max_uses,
-                uses: 0,
-                revoked: false,
-            },
-        );
-        Some((token_id(&hash), token))
-    }
-
-    pub fn tokens(&self, org_id: &str) -> Vec<TokenInfo> {
-        self.lock()
-            .tokens
-            .iter()
-            .filter(|(_, t)| t.org_id == org_id)
-            .map(|(h, t)| TokenInfo {
-                id: token_id(h),
-                org_id: t.org_id.clone(),
-                expires_at_ms: t.expires_at_ms,
-                max_uses: t.max_uses,
-                uses: t.uses,
-                revoked: t.revoked,
-            })
-            .collect()
-    }
-
-    pub fn revoke_token(&self, org_id: &str, id: &str) -> bool {
-        let mut g = self.lock();
-        match g
-            .tokens
-            .iter_mut()
-            .find(|(h, t)| t.org_id == org_id && token_id(h) == id)
-        {
-            Some((_, t)) => {
-                t.revoked = true;
-                true
+    ) -> Result<Option<(String, String)>> {
+        self.write(|tx, _| {
+            if !org_exists(tx, org_id)? {
+                return Ok(None);
             }
-            None => false,
-        }
+            let token = random_secret();
+            let hash = token_hash(&token);
+            tx.execute(
+                "INSERT INTO enrollment_tokens (hash, org_id, expires_at_ms, max_uses)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![&hash[..], org_id, expires_at_ms, max_uses],
+            )?;
+            Ok(Some((token_id(&hash), token)))
+        })
+    }
+
+    pub fn tokens(&self, org_id: &str) -> Result<Vec<TokenInfo>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT hash, org_id, expires_at_ms, max_uses, uses, revoked
+                 FROM enrollment_tokens WHERE org_id = ?1 ORDER BY expires_at_ms, hash",
+            )?
+            .query_map([org_id], |r| {
+                Ok(TokenInfo {
+                    id: token_id(&r.get::<_, Vec<u8>>(0)?),
+                    org_id: r.get(1)?,
+                    expires_at_ms: r.get(2)?,
+                    max_uses: r.get(3)?,
+                    uses: r.get(4)?,
+                    revoked: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn revoke_token(&self, org_id: &str, id: &str) -> Result<bool> {
+        self.write(|tx, _| {
+            let n = tx.execute(
+                "UPDATE enrollment_tokens SET revoked = 1
+                 WHERE org_id = ?1 AND lower(hex(substr(hash, 1, 8))) = ?2",
+                params![org_id, id],
+            )?;
+            Ok(n > 0)
+        })
     }
 
     /// Atomically validate and consume one use of an enrollment token,
-    /// registering the new agent. Returns the agent and its organization.
-    pub fn enroll(
+    /// issue the agent's certificate with `issue(agent_id)` (returning the
+    /// certificate and its serial) and register the agent with that serial.
+    /// Either all of it commits or none of it does: a failed issue or write
+    /// burns no token use and leaves no agent row behind.
+    pub fn enroll<C>(
         &self,
         token: &str,
         host: &HostInfo,
         now_ms: i64,
-    ) -> Result<(Agent, Org), TokenError> {
-        let mut g = self.lock();
-        let t = g
-            .tokens
-            .get_mut(&token_hash(token))
-            .ok_or(TokenError::Invalid)?;
-        // Deliberately one error for every failure mode: no token oracle.
-        let exhausted = t.max_uses.is_some_and(|m| t.uses >= m);
-        if t.revoked || exhausted || now_ms >= t.expires_at_ms {
-            return Err(TokenError::Invalid);
-        }
-        t.uses += 1;
-        let org_id = t.org_id.clone();
-        let org = g.orgs.get(&org_id).cloned().ok_or(TokenError::Invalid)?;
-        let agent = Agent {
-            id: uuid::Uuid::new_v4().to_string(),
-            org_id,
-            hostname: host.hostname.clone(),
-            platform: host.platform,
-            os_version: host.os_version.clone(),
-            agent_version: host.agent_version.clone(),
-            enrolled_at_ms: now_ms,
-            last_seen_ms: now_ms,
-            revoked: false,
-            cert_serial: None,
-            prev_serial: None,
-        };
-        g.agents.insert(agent.id.clone(), agent.clone());
-        Ok((agent, org))
+        issue: impl FnOnce(&str) -> anyhow::Result<(C, String)>,
+    ) -> std::result::Result<(Agent, Org, C), TokenError> {
+        let mut issue_failed = false;
+        let r = self.write(|tx, _| {
+            let hash = token_hash(token);
+            let row: Option<(String, i64, Option<u32>, u32, bool)> = tx
+                .prepare_cached(
+                    "SELECT org_id, expires_at_ms, max_uses, uses, revoked
+                     FROM enrollment_tokens WHERE hash = ?1",
+                )?
+                .query_row([&hash[..]], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()?;
+            // Deliberately one error for every failure mode: no token oracle.
+            let Some((org_id, expires_at_ms, max_uses, uses, revoked)) = row else {
+                return Ok(Err(TokenError::Invalid));
+            };
+            let exhausted = max_uses.is_some_and(|m| uses >= m);
+            if revoked || exhausted || now_ms >= expires_at_ms {
+                return Ok(Err(TokenError::Invalid));
+            }
+            tx.execute(
+                "UPDATE enrollment_tokens SET uses = uses + 1 WHERE hash = ?1",
+                [&hash[..]],
+            )?;
+            let Some(name) = tx
+                .query_row("SELECT name FROM orgs WHERE id = ?1", [&org_id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            else {
+                return Ok(Err(TokenError::Invalid));
+            };
+            let agent = Agent {
+                id: uuid::Uuid::new_v4().to_string(),
+                org_id: org_id.clone(),
+                hostname: host.hostname.clone(),
+                platform: host.platform,
+                os_version: host.os_version.clone(),
+                agent_version: host.agent_version.clone(),
+                enrolled_at_ms: now_ms,
+                last_seen_ms: now_ms,
+                revoked: false,
+                cert_serial: None,
+                prev_serial: None,
+            };
+            let (cert, serial) = match issue(&agent.id) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "issuing agent certificate");
+                    issue_failed = true;
+                    // Err, not Ok(Err): roll back the consumed use.
+                    return Err(StoreError("certificate issue failed".into()));
+                }
+            };
+            let agent = Agent {
+                cert_serial: Some(serial),
+                ..agent
+            };
+            tx.execute(
+                &format!("INSERT INTO agents ({AGENT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, NULL)"),
+                params![
+                    agent.id,
+                    agent.org_id,
+                    agent.hostname,
+                    agent.platform,
+                    agent.os_version,
+                    agent.agent_version,
+                    now_ms,
+                    now_ms,
+                    agent.cert_serial
+                ],
+            )?;
+            Ok(Ok((agent, Org { id: org_id, name }, cert)))
+        });
+        r.unwrap_or_else(|e| {
+            if issue_failed {
+                return Err(TokenError::Issue);
+            }
+            tracing::error!(error = %e, "enrollment failed: store unavailable");
+            Err(TokenError::Unavailable)
+        })
     }
 
     /// Record the serial of a newly issued certificate. `presented` is the
     /// serial the renewal was authenticated with (None at enrollment).
-    pub fn set_cert_serial(&self, id: &str, new_serial: String, presented: Option<String>) {
-        if let Some(a) = self.lock().agents.get_mut(id) {
-            a.prev_serial = presented;
-            a.cert_serial = Some(new_serial);
-        }
+    pub fn set_cert_serial(
+        &self,
+        id: &str,
+        new_serial: String,
+        presented: Option<String>,
+    ) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE agents SET cert_serial = ?2, prev_serial = ?3 WHERE id = ?1",
+                params![id, new_serial, presented],
+            )?;
+            Ok(())
+        })
     }
 
     /// Atomically check that `serial` is a live certificate for agent `id`.
@@ -338,162 +788,301 @@ impl Store {
     ///   renewal response may have been lost, or the agent not yet reconnected)
     /// * anything else: a superseded certificate, meaning the identity has been
     ///   cloned. The agent is revoked and must re-enroll.
-    pub fn check_agent_cert(&self, id: &str, serial: &str) -> Result<Agent, CertCheck> {
-        let mut g = self.lock();
-        let g = &mut *g;
-        let a = g.agents.get_mut(id).ok_or(CertCheck::Denied)?;
-        if a.revoked {
-            return Err(CertCheck::Denied);
-        }
-        if a.cert_serial.as_deref() == Some(serial) {
-            a.prev_serial = None;
-            return Ok(a.clone());
-        }
-        if a.prev_serial.as_deref() == Some(serial) {
-            return Ok(a.clone());
-        }
-        a.revoked = true;
-        // A revoked device no longer has open alerts (like admin revoke).
-        if let Some(q) = g.alerts.get_mut(&a.org_id) {
-            q.resolve_agent(id, |_| false, samara_common::now_ms());
-        }
-        Err(CertCheck::CloneDetected)
+    pub fn check_agent_cert(
+        &self,
+        id: &str,
+        serial: &str,
+    ) -> std::result::Result<Agent, CertCheck> {
+        let r = self.write(|tx, _| {
+            let Some(mut a) = get_agent(tx, id)? else {
+                return Ok(Err(CertCheck::Denied));
+            };
+            if a.revoked {
+                return Ok(Err(CertCheck::Denied));
+            }
+            if a.cert_serial.as_deref() == Some(serial) {
+                if a.prev_serial.take().is_some() {
+                    tx.execute("UPDATE agents SET prev_serial = NULL WHERE id = ?1", [id])?;
+                }
+                return Ok(Ok(a));
+            }
+            if a.prev_serial.as_deref() == Some(serial) {
+                return Ok(Ok(a));
+            }
+            // Logged before the write so the signal survives a failed write.
+            tracing::warn!(agent_id = ?id, "audit: superseded certificate presented");
+            tx.execute("UPDATE agents SET revoked = 1 WHERE id = ?1", [id])?;
+            // A revoked device no longer has open alerts (like admin revoke).
+            resolve_alerts(tx, id, |_| false, samara_common::now_ms())?;
+            Ok(Err(CertCheck::CloneDetected))
+        });
+        r.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "certificate check failed: store unavailable");
+            Err(CertCheck::Unavailable)
+        })
     }
 
     /// Look up an active (non-revoked) agent.
-    pub fn active_agent(&self, id: &str) -> Option<Agent> {
-        self.lock().agents.get(id).filter(|a| !a.revoked).cloned()
+    pub fn active_agent(&self, id: &str) -> Result<Option<Agent>> {
+        Ok(self.read(|c| get_agent(c, id))?.filter(|a| !a.revoked))
     }
 
-    pub fn touch_agent(&self, id: &str, host: Option<&HostInfo>, now_ms: i64) {
-        if let Some(a) = self.lock().agents.get_mut(id) {
-            a.last_seen_ms = now_ms;
-            if let Some(h) = host {
-                a.hostname = h.hostname.clone();
-                a.os_version = h.os_version.clone();
-                a.agent_version = h.agent_version.clone();
+    /// Record that an agent was seen. To keep durable writes (each an
+    /// fsync) off the hot path, `last_seen_ms` is only rewritten once it is
+    /// [`TOUCH_COALESCE_MS`] old, unless the host details changed. A no-op
+    /// transaction writes nothing to the WAL.
+    pub fn touch_agent(&self, id: &str, host: Option<&HostInfo>, now_ms: i64) -> Result<()> {
+        self.write(|tx, _| {
+            let stale = now_ms.saturating_sub(TOUCH_COALESCE_MS);
+            match host {
+                Some(h) => tx.execute(
+                    "UPDATE agents SET last_seen_ms = ?2, hostname = ?3, os_version = ?4,
+                     agent_version = ?5
+                     WHERE id = ?1 AND (last_seen_ms <= ?6 OR hostname IS NOT ?3
+                        OR os_version IS NOT ?4 OR agent_version IS NOT ?5)",
+                    params![id, now_ms, h.hostname, h.os_version, h.agent_version, stale],
+                )?,
+                None => tx.execute(
+                    "UPDATE agents SET last_seen_ms = ?2 WHERE id = ?1 AND last_seen_ms <= ?3",
+                    params![id, now_ms, stale],
+                )?,
+            };
+            Ok(())
+        })
+    }
+
+    pub fn agents(&self, org_id: &str) -> Result<Vec<Agent>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(&format!(
+                "SELECT {AGENT_COLS} FROM agents WHERE org_id = ?1 ORDER BY enrolled_at_ms, id"
+            ))?
+            .query_map([org_id], agent_row)?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Revoke an agent and resolve its open alerts, in one transaction.
+    pub fn revoke_agent(&self, org_id: &str, id: &str) -> Result<bool> {
+        self.write(|tx, _| {
+            let n = tx.execute(
+                "UPDATE agents SET revoked = 1 WHERE id = ?1 AND org_id = ?2",
+                params![id, org_id],
+            )?;
+            if n > 0 {
+                resolve_alerts(tx, id, |_| false, samara_common::now_ms())?;
             }
-        }
+            Ok(n > 0)
+        })
     }
 
-    pub fn agents(&self, org_id: &str) -> Vec<Agent> {
-        self.lock()
-            .agents
-            .values()
-            .filter(|a| a.org_id == org_id)
-            .cloned()
-            .collect()
-    }
-
-    pub fn revoke_agent(&self, org_id: &str, id: &str) -> bool {
-        match self.lock().agents.get_mut(id) {
-            Some(a) if a.org_id == org_id => {
-                a.revoked = true;
-                true
+    pub fn policy(&self, org_id: &str) -> Result<Policy> {
+        self.read(|c| {
+            let body: Option<Vec<u8>> = c
+                .prepare_cached("SELECT body FROM policies WHERE org_id = ?1")?
+                .query_row([org_id], |r| r.get(0))
+                .optional()?;
+            match body {
+                None => Ok(Policy::default()),
+                Some(b) => Policy::decode(b.as_slice())
+                    .map_err(|e| StoreError(format!("policy for org {org_id}: {e}"))),
             }
-            _ => false,
-        }
-    }
-
-    pub fn policy(&self, org_id: &str) -> Policy {
-        self.lock()
-            .policies
-            .get(org_id)
-            .cloned()
-            .unwrap_or_default()
+        })
     }
 
     /// Replace an org's policy; the server assigns the next version.
-    pub fn set_policy(&self, org_id: &str, mut policy: Policy) -> Option<u64> {
-        let mut g = self.lock();
-        if !g.orgs.contains_key(org_id) {
-            return None;
-        }
-        let next = g.policies.get(org_id).map_or(1, |p| p.version + 1);
-        policy.version = next;
-        g.policies.insert(org_id.to_string(), policy);
-        Some(next)
+    pub fn set_policy(&self, org_id: &str, mut policy: Policy) -> Result<Option<u64>> {
+        self.write(|tx, _| {
+            if !org_exists(tx, org_id)? {
+                return Ok(None);
+            }
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT version FROM policies WHERE org_id = ?1",
+                    [org_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let next = current.map_or(1, |v| v.saturating_add(1));
+            policy.version = u64::try_from(next).unwrap_or(1);
+            tx.execute(
+                "INSERT INTO policies (org_id, version, body) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(org_id) DO UPDATE SET version = excluded.version, body = excluded.body",
+                params![org_id, next, policy.encode_to_vec()],
+            )?;
+            Ok(Some(policy.version))
+        })
     }
 
-    pub fn add_events(&self, events: Vec<StoredEvent>) {
-        let mut g = self.lock();
-        for e in events {
-            let q = g.events.entry(e.org_id.clone()).or_default();
-            if q.len() >= MAX_EVENTS_PER_ORG {
-                q.pop_front();
-            }
-            q.push_back(e);
+    pub fn add_events(&self, events: Vec<StoredEvent>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
         }
+        self.write(|tx, _| {
+            let mut added: HashMap<&str, i64> = HashMap::new();
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO events (org_id, agent_id, id, timestamp_ms, received_ms, severity, summary)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for e in &events {
+                insert.execute(params![
+                    e.org_id,
+                    e.agent_id,
+                    e.id,
+                    e.timestamp_ms,
+                    e.received_ms,
+                    e.severity,
+                    e.summary
+                ])?;
+                *added.entry(e.org_id.as_str()).or_default() += 1;
+            }
+            // Keep each org's newest MAX_EVENTS_PER_ORG.
+            let cap = to_i64(MAX_EVENTS_PER_ORG);
+            let mut count = tx.prepare_cached(
+                "INSERT INTO event_counts (org_id, n) VALUES (?1, ?2)
+                 ON CONFLICT(org_id) DO UPDATE SET n = n + excluded.n
+                 RETURNING n",
+            )?;
+            let mut trim = tx.prepare_cached(
+                "DELETE FROM events WHERE seq IN (
+                     SELECT seq FROM events WHERE org_id = ?1 ORDER BY seq LIMIT ?2)",
+            )?;
+            let mut set = tx.prepare_cached("UPDATE event_counts SET n = ?2 WHERE org_id = ?1")?;
+            for (org, n) in added {
+                let total: i64 = count.query_row(params![org, n], |r| r.get(0))?;
+                if total > cap {
+                    trim.execute(params![org, total - cap])?;
+                    set.execute(params![org, cap])?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Record the latest posture for an active agent. Returns `None` if the
     /// agent is unknown or revoked, otherwise whether any check's state
     /// changed since the previous report.
-    pub fn set_posture(&self, agent_id: &str, posture: crate::posture::Posture) -> Option<bool> {
-        let mut g = self.lock();
-        if !g.agents.get(agent_id).is_some_and(|a| !a.revoked) {
-            return None;
-        }
-        let key = |p: &crate::posture::Posture| {
-            p.checks
-                .iter()
-                .map(|c| (c.id.clone(), c.state))
-                .collect::<Vec<_>>()
-        };
-        let changed = g
-            .posture
-            .get(agent_id)
-            .is_none_or(|old| key(old) != key(&posture));
-        g.posture.insert(agent_id.to_string(), posture);
-        Some(changed)
+    pub fn set_posture(&self, agent_id: &str, posture: Posture) -> Result<Option<bool>> {
+        self.write(|tx, _| {
+            if !get_agent(tx, agent_id)?.is_some_and(|a| !a.revoked) {
+                return Ok(None);
+            }
+            let key = |p: &Posture| {
+                p.checks
+                    .iter()
+                    .map(|c| (c.id.clone(), c.state))
+                    .collect::<Vec<_>>()
+            };
+            let changed = load_posture(tx, agent_id)?.is_none_or(|old| key(&old) != key(&posture));
+            tx.execute("DELETE FROM posture_checks WHERE agent_id = ?1", [agent_id])?;
+            tx.execute(
+                "INSERT INTO posture (agent_id, reported_ms, received_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                     reported_ms = excluded.reported_ms, received_ms = excluded.received_ms",
+                params![agent_id, posture.reported_ms, posture.received_ms],
+            )?;
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO posture_checks (agent_id, idx, id, title, state, severity, detail, value)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (i, c) in posture.checks.iter().enumerate() {
+                insert.execute(params![
+                    agent_id,
+                    to_i64(i),
+                    c.id,
+                    c.title,
+                    c.state,
+                    c.severity,
+                    c.detail,
+                    c.value
+                ])?;
+            }
+            Ok(Some(changed))
+        })
     }
 
     /// Latest posture of an agent, scoped to its organization.
-    pub fn posture(&self, org_id: &str, agent_id: &str) -> Option<crate::posture::Posture> {
-        let g = self.lock();
-        match g.agents.get(agent_id) {
-            Some(a) if a.org_id == org_id => g.posture.get(agent_id).cloned(),
-            _ => None,
-        }
+    pub fn posture(&self, org_id: &str, agent_id: &str) -> Result<Option<Posture>> {
+        self.read(|c| match get_agent(c, agent_id)? {
+            Some(a) if a.org_id == org_id => load_posture(c, agent_id),
+            _ => Ok(None),
+        })
     }
 
     /// Agents of an org with their latest posture, under one lock.
-    pub fn agents_with_posture(
-        &self,
-        org_id: &str,
-    ) -> Vec<(Agent, Option<crate::posture::Posture>)> {
+    pub fn agents_with_posture(&self, org_id: &str) -> Result<Vec<(Agent, Option<Posture>)>> {
         let g = self.lock();
-        g.agents
-            .values()
-            .filter(|a| a.org_id == org_id)
-            .map(|a| (a.clone(), g.posture.get(&a.id).cloned()))
+        let c = &g.conn;
+        let agents: Vec<Agent> = c
+            .prepare_cached(&format!(
+                "SELECT {AGENT_COLS} FROM agents WHERE org_id = ?1 ORDER BY enrolled_at_ms, id"
+            ))?
+            .query_map([org_id], agent_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        agents
+            .into_iter()
+            .map(|a| {
+                let p = load_posture(c, &a.id)?;
+                Ok((a, p))
+            })
             .collect()
     }
 
-    pub fn compliance(&self, org_id: &str) -> CompliancePolicy {
-        self.lock()
-            .compliance
-            .get(org_id)
-            .cloned()
-            .unwrap_or_default()
+    pub fn compliance(&self, org_id: &str) -> Result<CompliancePolicy> {
+        self.read(|c| {
+            let row: Option<(i64, String)> = c
+                .prepare_cached("SELECT version, body FROM compliance_policies WHERE org_id = ?1")?
+                .query_row([org_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((version, body)) = row else {
+                return Ok(CompliancePolicy::default());
+            };
+            let mut p: CompliancePolicy = serde_json::from_str(&body)
+                .map_err(|e| StoreError(format!("compliance policy for org {org_id}: {e}")))?;
+            p.version = u64::try_from(version).unwrap_or(0);
+            Ok(p)
+        })
     }
 
     /// Replace an org's compliance policy (already validated); returns the
     /// new version.
-    pub fn set_compliance(&self, org_id: &str, mut policy: CompliancePolicy) -> Option<u64> {
-        let mut g = self.lock();
-        if !g.orgs.contains_key(org_id) {
-            return None;
-        }
-        policy.version = g.compliance.get(org_id).map_or(1, |p| p.version + 1);
-        let v = policy.version;
-        g.compliance.insert(org_id.to_string(), policy);
-        Some(v)
+    pub fn set_compliance(
+        &self,
+        org_id: &str,
+        mut policy: CompliancePolicy,
+    ) -> Result<Option<u64>> {
+        self.write(|tx, _| {
+            if !org_exists(tx, org_id)? {
+                return Ok(None);
+            }
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT version FROM compliance_policies WHERE org_id = ?1",
+                    [org_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let next = current.map_or(1, |v| v.saturating_add(1));
+            policy.version = u64::try_from(next).unwrap_or(1);
+            // The version lives in its own column (and the policy's own
+            // deserializer refuses it).
+            let mut body = serde_json::to_value(&policy)
+                .map_err(|e| StoreError(format!("serializing compliance policy: {e}")))?;
+            if let Some(o) = body.as_object_mut() {
+                o.remove("version");
+            }
+            let body = body.to_string();
+            tx.execute(
+                "INSERT INTO compliance_policies (org_id, version, body) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(org_id) DO UPDATE SET version = excluded.version, body = excluded.body",
+                params![org_id, next, body],
+            )?;
+            Ok(Some(policy.version))
+        })
     }
 
     /// Reconcile an agent's open alerts with its currently failing checks:
     /// open alerts for new failures (rate-limited), resolve the rest.
-    /// Revocation is re-checked here, under the lock, so a report racing
+    /// Revocation is re-checked here, in the transaction, so a report racing
     /// a revoke can't leave alerts open. Returns (opened, resolved,
     /// suppressed).
     pub fn sync_alerts(
@@ -501,153 +1090,322 @@ impl Store {
         agent: &Agent,
         failing: &[Failing],
         now_ms: i64,
-    ) -> (usize, usize, usize) {
-        let mut g = self.lock();
-        let g = &mut *g;
-        let active = g
-            .agents
-            .get(&agent.id)
-            .is_some_and(|a| !a.revoked && a.org_id == agent.org_id);
-        let failing = if active { failing } else { &[] };
-        let q = g.alerts.entry(agent.org_id.clone()).or_default();
-        let resolved = q.resolve_agent(
-            &agent.id,
-            |check| failing.iter().any(|f| f.check_id == check),
-            now_ms,
-        );
-        let budget = g.alert_budget.entry(agent.id.clone()).or_default();
-        while budget.front().is_some_and(|t| now_ms - t >= 3_600_000) {
-            budget.pop_front();
-        }
-        let (mut opened, mut suppressed) = (0, 0);
-        for f in failing {
-            if q.open
-                .get(&agent.id)
-                .is_some_and(|m| m.contains_key(&f.check_id))
-            {
-                continue;
+    ) -> Result<(usize, usize, usize)> {
+        self.write(|tx, budgets| {
+            let active = get_agent(tx, &agent.id)?
+                .is_some_and(|a| !a.revoked && a.org_id == agent.org_id);
+            let failing = if active { failing } else { &[] };
+            let resolved = resolve_alerts(
+                tx,
+                &agent.id,
+                |check| failing.iter().any(|f| f.check_id == check),
+                now_ms,
+            )?;
+            let open: HashSet<String> = tx
+                .prepare_cached(
+                    "SELECT check_id FROM alerts WHERE agent_id = ?1 AND resolved_ms IS NULL",
+                )?
+                .query_map([&agent.id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let budget = budgets.entry(agent.id.clone()).or_default();
+            while budget.front().is_some_and(|t| now_ms - t >= 3_600_000) {
+                budget.pop_front();
             }
-            if budget.len() >= MAX_NEW_ALERTS_PER_AGENT_PER_HOUR {
-                suppressed += 1;
-                continue;
+            let (mut opened, mut suppressed) = (0, 0);
+            let mut total: Option<usize> = None;
+            for f in failing {
+                if open.contains(&f.check_id) {
+                    continue;
+                }
+                if budget.len() >= MAX_NEW_ALERTS_PER_AGENT_PER_HOUR {
+                    suppressed += 1;
+                    continue;
+                }
+                let count = match total {
+                    Some(n) => n,
+                    None => {
+                        let n: i64 = tx
+                            .prepare_cached("SELECT count(*) FROM alerts WHERE org_id = ?1")?
+                            .query_row([&agent.org_id], |r| r.get(0))?;
+                        usize::try_from(n).unwrap_or(usize::MAX)
+                    }
+                };
+                if count >= MAX_ALERTS_PER_ORG {
+                    // Evict the oldest resolved alert; if every alert is
+                    // open, refuse rather than evict a live one.
+                    let evicted = tx
+                        .prepare_cached(
+                            "DELETE FROM alerts WHERE seq = (
+                                 SELECT seq FROM alerts WHERE org_id = ?1 AND resolved_ms IS NOT NULL
+                                 ORDER BY resolved_ms, seq LIMIT 1)",
+                        )?
+                        .execute([&agent.org_id])?;
+                    if evicted == 0 {
+                        total = Some(count);
+                        suppressed += 1;
+                        continue;
+                    }
+                    total = Some(count - evicted);
+                } else {
+                    total = Some(count);
+                }
+                budget.push_back(now_ms);
+                tx.prepare_cached(&format!(
+                    "INSERT INTO alerts ({ALERT_COLS})
+                     VALUES (?1, ?2, ?3, ?4, 'posture_check_failed', ?5, ?6, ?7, ?8, ?9, NULL, NULL)"
+                ))?
+                .execute(params![
+                    uuid::Uuid::new_v4().to_string(),
+                    agent.org_id,
+                    agent.id,
+                    samara_common::display_safe(&agent.hostname, 255),
+                    f.check_id,
+                    f.title,
+                    f.severity,
+                    f.detail,
+                    now_ms
+                ])?;
+                total = total.map(|n| n + 1);
+                opened += 1;
             }
-            if q.open_count + q.resolved.len() >= MAX_ALERTS_PER_ORG
-                && q.resolved.pop_front().is_none()
-            {
-                // Full of open alerts: refuse rather than evict a live one.
-                suppressed += 1;
-                continue;
-            }
-            budget.push_back(now_ms);
-            q.open.entry(agent.id.clone()).or_default().insert(
-                f.check_id.clone(),
-                Alert {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    org_id: agent.org_id.clone(),
-                    agent_id: agent.id.clone(),
-                    hostname: samara_common::display_safe(&agent.hostname, 255),
-                    kind: "posture_check_failed",
-                    check_id: f.check_id.clone(),
-                    title: f.title.clone(),
-                    severity: f.severity,
-                    detail: f.detail.clone(),
-                    opened_ms: now_ms,
-                    resolved_ms: None,
-                    acknowledged_ms: None,
-                },
-            );
-            q.open_count += 1;
-            opened += 1;
-        }
-        (opened, resolved, suppressed)
+            Ok((opened, resolved, suppressed))
+        })
     }
 
     /// Newest first.
-    pub fn alerts(&self, org_id: &str, filter: AlertFilter, limit: usize) -> Vec<Alert> {
-        let g = self.lock();
-        let Some(q) = g.alerts.get(org_id) else {
-            return vec![];
+    pub fn alerts(&self, org_id: &str, filter: AlertFilter, limit: usize) -> Result<Vec<Alert>> {
+        let cond = match filter {
+            AlertFilter::Open => "AND resolved_ms IS NULL",
+            AlertFilter::Resolved => "AND resolved_ms IS NOT NULL",
+            AlertFilter::All => "",
         };
-        let mut out: Vec<&Alert> = Vec::new();
-        if filter != AlertFilter::Resolved {
-            out.extend(q.open.values().flat_map(|m| m.values()));
-        }
-        if filter != AlertFilter::Open {
-            out.extend(q.resolved.iter());
-        }
-        out.sort_by(|a, b| b.opened_ms.cmp(&a.opened_ms).then_with(|| a.id.cmp(&b.id)));
-        out.into_iter().take(limit).cloned().collect()
+        self.read(|c| {
+            Ok(c.prepare_cached(&format!(
+                "SELECT {ALERT_COLS} FROM alerts WHERE org_id = ?1 {cond}
+                 ORDER BY opened_ms DESC, id LIMIT ?2"
+            ))?
+            .query_map(params![org_id, to_i64(limit)], alert_row)?
+            .collect::<rusqlite::Result<_>>()?)
+        })
     }
 
-    pub fn acknowledge_alert(&self, org_id: &str, id: &str, now_ms: i64) -> bool {
-        let mut g = self.lock();
-        let Some(q) = g.alerts.get_mut(org_id) else {
-            return false;
-        };
-        let found = q
-            .open
-            .values_mut()
-            .flat_map(|m| m.values_mut())
-            .chain(q.resolved.iter_mut())
-            .find(|a| a.id == id);
-        match found {
-            Some(a) => {
-                a.acknowledged_ms.get_or_insert(now_ms);
-                true
-            }
-            None => false,
-        }
+    pub fn acknowledge_alert(&self, org_id: &str, id: &str, now_ms: i64) -> Result<bool> {
+        self.write(|tx, _| {
+            let n = tx.execute(
+                "UPDATE alerts SET acknowledged_ms = coalesce(acknowledged_ms, ?3)
+                 WHERE org_id = ?1 AND id = ?2",
+                params![org_id, id, now_ms],
+            )?;
+            Ok(n > 0)
+        })
     }
 
-    pub fn events(&self, org_id: &str, limit: usize) -> Vec<StoredEvent> {
-        self.lock()
-            .events
-            .get(org_id)
-            .map(|q| q.iter().rev().take(limit).cloned().collect())
-            .unwrap_or_default()
+    pub fn events(&self, org_id: &str, limit: usize) -> Result<Vec<StoredEvent>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT id, agent_id, org_id, timestamp_ms, received_ms, severity, summary
+                 FROM events WHERE org_id = ?1 ORDER BY seq DESC LIMIT ?2",
+            )?
+            .query_map(params![org_id, to_i64(limit)], |r| {
+                Ok(StoredEvent {
+                    id: r.get(0)?,
+                    agent_id: r.get(1)?,
+                    org_id: r.get(2)?,
+                    timestamp_ms: r.get(3)?,
+                    received_ms: r.get(4)?,
+                    severity: r.get(5)?,
+                    summary: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+        })
     }
 }
 
-/// Public, non-secret identifier for a token (prefix of its hash).
-fn token_id(hash: &[u8; 32]) -> String {
-    hex::encode(&hash[..8])
+/// Refuse a database that someone other than the server's user could
+/// modify, and create a missing one with owner-only permissions.
+///
+/// Unix: the path must not be a symlink; the file (and any `-wal`/`-shm`
+/// next to it) must be owned by the server's effective user and not
+/// accessible to group or others; the directory must be owned by that user
+/// or root and not writable by group or others (so the file can't be
+/// replaced). Windows: not checked yet (B10 gap); keep the database in a
+/// directory only the service account can write.
+pub fn check_db_path(path: &Path) -> anyhow::Result<()> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let euid = rustix::process::geteuid().as_raw();
+        let dmeta = std::fs::metadata(&dir)
+            .with_context(|| format!("database directory {}", dir.display()))?;
+        if (dmeta.uid() != euid && dmeta.uid() != 0) || dmeta.mode() & 0o022 != 0 {
+            bail!(
+                "database directory {} must be owned by this user (or root) and not \
+                 writable by group or others",
+                dir.display()
+            );
+        }
+        // Every ancestor, both as written and with symlinks resolved: one
+        // that others can write (and isn't sticky) lets them rename the
+        // database directory away and substitute their own.
+        let lexical = std::path::absolute(&dir)
+            .with_context(|| format!("database directory {}", dir.display()))?;
+        let real = std::fs::canonicalize(&dir)
+            .with_context(|| format!("database directory {}", dir.display()))?;
+        for a in lexical.ancestors().chain(real.ancestors()).skip(1) {
+            let m = std::fs::metadata(a)
+                .with_context(|| format!("database directory ancestor {}", a.display()))?;
+            let others_write = m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0;
+            if (m.uid() != euid && m.uid() != 0) || others_write {
+                bail!(
+                    "{} (an ancestor of the database directory) must be owned by this user \
+                     (or root) and not writable by group or others unless sticky",
+                    a.display()
+                );
+            }
+        }
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .with_context(|| format!("creating database {}", path.display()))?;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("database {}", path.display()));
+            }
+            Ok(_) => {}
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        for (file, required) in [
+            (path.to_path_buf(), true),
+            (dir.join(format!("{name}-wal")), false),
+            (dir.join(format!("{name}-shm")), false),
+            (dir.join(format!("{name}-journal")), false),
+        ] {
+            let meta = match std::fs::symlink_metadata(&file) {
+                Ok(m) => m,
+                Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("database {}", file.display())),
+            };
+            if !meta.file_type().is_file() {
+                bail!(
+                    "database {} must be a regular file, not a symlink",
+                    file.display()
+                );
+            }
+            if meta.nlink() != 1 {
+                bail!("database {} must not have other hard links", file.display());
+            }
+            if meta.uid() != euid || meta.mode() & 0o077 != 0 {
+                bail!(
+                    "database {} must be owned by this user with mode 0600 (got uid {} mode {:o})",
+                    file.display(),
+                    meta.uid(),
+                    meta.mode() & 0o7777
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &dir;
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("database {} must not be a symlink", path.display());
+        }
+        if !path.exists() {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .with_context(|| format!("creating database {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn test_cert(id: &str) -> anyhow::Result<((), String)> {
+        Ok(((), format!("serial-{id}")))
+    }
+
+    fn enroll_one(s: &Store, org: &Org) -> Agent {
+        let (_, tok) = s.create_token(&org.id, i64::MAX, None).unwrap().unwrap();
+        s.enroll(&tok, &HostInfo::default(), 0, test_cert)
+            .unwrap()
+            .0
+    }
+
     #[test]
     fn token_lifecycle() {
         let s = Store::default();
-        let org = s.create_org("Acme".into());
-        let (id, tok) = s.create_token(&org.id, 1_000, Some(2)).unwrap();
+        let org = s.create_org("Acme".into()).unwrap();
+        let (id, tok) = s.create_token(&org.id, 1_000, Some(2)).unwrap().unwrap();
         let host = HostInfo::default();
 
-        assert!(s.enroll(&tok, &host, 0).is_ok());
-        assert!(s.enroll(&tok, &host, 0).is_ok());
-        assert_eq!(s.enroll(&tok, &host, 0).unwrap_err(), TokenError::Invalid); // exhausted
+        assert!(s.enroll(&tok, &host, 0, test_cert).is_ok());
+        assert!(s.enroll(&tok, &host, 0, test_cert).is_ok());
+        assert_eq!(
+            s.enroll(&tok, &host, 0, test_cert).unwrap_err(),
+            TokenError::Invalid
+        ); // exhausted
 
-        let (id2, tok2) = s.create_token(&org.id, 1_000, None).unwrap();
-        assert!(s.enroll(&tok2, &host, 1_000).is_err()); // expired
-        assert!(s.revoke_token(&org.id, &id2));
-        assert!(s.enroll(&tok2, &host, 0).is_err()); // revoked
-        assert!(s.enroll("nope", &host, 0).is_err());
+        let (id2, tok2) = s.create_token(&org.id, 1_000, None).unwrap().unwrap();
+        assert!(s.enroll(&tok2, &host, 1_000, test_cert).is_err()); // expired
+        assert!(s.revoke_token(&org.id, &id2).unwrap());
+        assert!(s.enroll(&tok2, &host, 0, test_cert).is_err()); // revoked
+        assert!(s.enroll("nope", &host, 0, test_cert).is_err());
         assert_ne!(id, id2);
+        assert!(
+            s.create_token("no-such-org", 1_000, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tokens_are_stored_only_as_hashes() {
+        let s = Store::default();
+        let org = s.create_org("Acme".into()).unwrap();
+        let (_, tok) = s.create_token(&org.id, i64::MAX, None).unwrap().unwrap();
+        let g = s.lock();
+        let found: i64 = g
+            .conn
+            .query_row(
+                "SELECT count(*) FROM enrollment_tokens WHERE hex(hash) = upper(?1)",
+                [&tok],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 0, "plaintext token stored");
+        let hashed: Vec<u8> = g
+            .conn
+            .query_row("SELECT hash FROM enrollment_tokens", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(hashed, token_hash(&tok));
     }
 
     #[test]
     fn superseded_certificate_revokes_agent() {
         let s = Store::default();
-        let org = s.create_org("A".into());
-        let (_, tok) = s.create_token(&org.id, i64::MAX, None).unwrap();
-        let (agent, _) = s.enroll(&tok, &HostInfo::default(), 0).unwrap();
+        let org = s.create_org("A".into()).unwrap();
+        let agent = enroll_one(&s, &org);
         let id = &agent.id;
-        s.set_cert_serial(id, "s1".into(), None);
+        s.set_cert_serial(id, "s1".into(), None).unwrap();
         assert!(s.check_agent_cert(id, "s1").is_ok());
 
         // Renewal: s1 -> s2. Until s2 is used, s1 still works (grace).
-        s.set_cert_serial(id, "s2".into(), Some("s1".into()));
+        s.set_cert_serial(id, "s2".into(), Some("s1".into()))
+            .unwrap();
         assert!(s.check_agent_cert(id, "s1").is_ok());
         assert!(s.check_agent_cert(id, "s2").is_ok()); // grace ends
         assert_eq!(
@@ -669,30 +1427,106 @@ mod tests {
             severity: 0,
             summary: String::new(),
         };
-        s.add_events(vec![ev("victim", 0)]);
+        s.add_events(vec![ev("victim", 0)]).unwrap();
         s.add_events(
             (0..MAX_EVENTS_PER_ORG + 10)
                 .map(|i| ev("noisy", i))
                 .collect(),
+        )
+        .unwrap();
+        assert_eq!(s.events("victim", 10).unwrap().len(), 1);
+        let noisy = s.events("noisy", usize::MAX).unwrap();
+        assert_eq!(noisy.len(), MAX_EVENTS_PER_ORG);
+        // The oldest were evicted, newest first.
+        assert_eq!(noisy[0].id, (MAX_EVENTS_PER_ORG + 9).to_string());
+        assert_eq!(noisy.last().unwrap().id, "10");
+        // Later batches trim only their excess (the count is maintained).
+        s.add_events((0..5).map(|i| ev("noisy", 1_000_000 + i)).collect())
+            .unwrap();
+        let noisy = s.events("noisy", usize::MAX).unwrap();
+        assert_eq!(noisy.len(), MAX_EVENTS_PER_ORG);
+        assert_eq!(noisy.last().unwrap().id, "15");
+        assert_eq!(s.events("victim", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_certificate_issue_consumes_nothing() {
+        let s = Store::default();
+        let org = s.create_org("A".into()).unwrap();
+        let (_, tok) = s.create_token(&org.id, i64::MAX, Some(1)).unwrap().unwrap();
+        let fail = |_: &str| -> anyhow::Result<((), String)> { anyhow::bail!("pki down") };
+        assert_eq!(
+            s.enroll(&tok, &HostInfo::default(), 0, fail).unwrap_err(),
+            TokenError::Issue
         );
-        assert_eq!(s.events("victim", 10).len(), 1);
-        assert_eq!(s.events("noisy", usize::MAX).len(), MAX_EVENTS_PER_ORG);
+        assert!(s.agents(&org.id).unwrap().is_empty(), "no orphan agent row");
+        assert_eq!(s.tokens(&org.id).unwrap()[0].uses, 0, "no use burned");
+        // The single use is still there, and the serial is recorded with the
+        // agent in the same step.
+        let (agent, _, ()) = s.enroll(&tok, &HostInfo::default(), 0, test_cert).unwrap();
+        let serial = format!("serial-{}", agent.id);
+        assert_eq!(agent.cert_serial.as_deref(), Some(serial.as_str()));
+        assert!(s.check_agent_cert(&agent.id, &serial).is_ok());
+        assert!(s.enroll(&tok, &HostInfo::default(), 0, test_cert).is_err());
+    }
+
+    #[test]
+    fn heartbeats_coalesce_last_seen_writes() {
+        let s = Store::default();
+        let org = s.create_org("A".into()).unwrap();
+        let agent = enroll_one(&s, &org);
+        let seen = |s: &Store| s.agents(&org.id).unwrap()[0].last_seen_ms;
+        s.touch_agent(&agent.id, None, TOUCH_COALESCE_MS - 1)
+            .unwrap();
+        assert_eq!(seen(&s), 0, "within the window: not rewritten");
+        s.touch_agent(&agent.id, None, TOUCH_COALESCE_MS).unwrap();
+        assert_eq!(seen(&s), TOUCH_COALESCE_MS);
+        // Changed host details are always written.
+        let host = HostInfo {
+            hostname: "renamed".into(),
+            ..Default::default()
+        };
+        s.touch_agent(&agent.id, Some(&host), TOUCH_COALESCE_MS + 1)
+            .unwrap();
+        assert_eq!(s.agents(&org.id).unwrap()[0].hostname, "renamed");
+        assert_eq!(seen(&s), TOUCH_COALESCE_MS + 1);
+        // Unchanged host details within the window: not rewritten.
+        s.touch_agent(&agent.id, Some(&host), TOUCH_COALESCE_MS + 2)
+            .unwrap();
+        assert_eq!(seen(&s), TOUCH_COALESCE_MS + 1);
     }
 
     #[test]
     fn revoked_agents_are_inactive_and_org_scoped() {
         let s = Store::default();
-        let a = s.create_org("A".into());
-        let b = s.create_org("B".into());
-        let (_, tok) = s.create_token(&a.id, i64::MAX, None).unwrap();
-        let (agent, _) = s.enroll(&tok, &HostInfo::default(), 0).unwrap();
+        let a = s.create_org("A".into()).unwrap();
+        let b = s.create_org("B".into()).unwrap();
+        let agent = enroll_one(&s, &a);
         assert!(
-            !s.revoke_agent(&b.id, &agent.id),
+            !s.revoke_agent(&b.id, &agent.id).unwrap(),
             "other org must not revoke"
         );
-        assert!(s.active_agent(&agent.id).is_some());
-        assert!(s.revoke_agent(&a.id, &agent.id));
-        assert!(s.active_agent(&agent.id).is_none());
+        assert!(s.active_agent(&agent.id).unwrap().is_some());
+        assert!(s.revoke_agent(&a.id, &agent.id).unwrap());
+        assert!(s.active_agent(&agent.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn admin_revocation_resolves_open_alerts() {
+        let s = Store::default();
+        let org = s.create_org("A".into()).unwrap();
+        let agent = enroll_one(&s, &org);
+        let other = enroll_one(&s, &org);
+        s.sync_alerts(&agent, &failing(&["fw", "disk"]), 0).unwrap();
+        s.sync_alerts(&other, &failing(&["fw"]), 0).unwrap();
+        assert_eq!(open_alerts(&s, &org.id), 3);
+        assert!(s.revoke_agent(&org.id, &agent.id).unwrap());
+        let open = s.alerts(&org.id, AlertFilter::Open, usize::MAX).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            open[0].agent_id, other.id,
+            "only the revoked agent's alerts"
+        );
     }
 
     fn failing(ids: &[&str]) -> Vec<Failing> {
@@ -707,70 +1541,314 @@ mod tests {
     }
 
     fn open_alerts(s: &Store, org: &str) -> usize {
-        s.alerts(org, AlertFilter::Open, usize::MAX).len()
+        s.alerts(org, AlertFilter::Open, usize::MAX).unwrap().len()
     }
 
     #[test]
     fn full_org_refuses_new_alerts_rather_than_evicting_open_ones() {
         let s = Store::default();
-        let org = s.create_org("A".into());
-        let (_, tok) = s.create_token(&org.id, i64::MAX, None).unwrap();
+        let org = s.create_org("A".into()).unwrap();
+        let (_, tok) = s.create_token(&org.id, i64::MAX, None).unwrap().unwrap();
         let checks: Vec<String> = (0..MAX_NEW_ALERTS_PER_AGENT_PER_HOUR)
             .map(|i| format!("c{i}"))
             .collect();
         let ids: Vec<&str> = checks.iter().map(String::as_str).collect();
         let mut first = None;
         for _ in 0..MAX_ALERTS_PER_ORG / ids.len() {
-            let (agent, _) = s.enroll(&tok, &HostInfo::default(), 0).unwrap();
-            s.sync_alerts(&agent, &failing(&ids), 0);
+            let (agent, _, ()) = s.enroll(&tok, &HostInfo::default(), 0, test_cert).unwrap();
+            s.sync_alerts(&agent, &failing(&ids), 0).unwrap();
             first.get_or_insert(agent);
         }
         assert_eq!(open_alerts(&s, &org.id), MAX_ALERTS_PER_ORG);
-        let oldest: Vec<String> = s
-            .alerts(&org.id, AlertFilter::Open, usize::MAX)
-            .into_iter()
-            .map(|a| a.id)
-            .collect();
+        let ids_of = |s: &Store| -> Vec<String> {
+            s.alerts(&org.id, AlertFilter::Open, usize::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect()
+        };
+        let oldest = ids_of(&s);
         // Another device fails: refused (suppressed), nothing evicted.
-        let (extra, _) = s.enroll(&tok, &HostInfo::default(), 0).unwrap();
-        assert_eq!(s.sync_alerts(&extra, &failing(&["x"]), 1), (0, 0, 1));
-        let now: Vec<String> = s
-            .alerts(&org.id, AlertFilter::Open, usize::MAX)
-            .into_iter()
-            .map(|a| a.id)
-            .collect();
-        assert_eq!(now, oldest);
+        let (extra, _, ()) = s.enroll(&tok, &HostInfo::default(), 0, test_cert).unwrap();
+        assert_eq!(
+            s.sync_alerts(&extra, &failing(&["x"]), 1).unwrap(),
+            (0, 0, 1)
+        );
+        assert_eq!(ids_of(&s), oldest);
         // Once one resolves, its slot goes to the oldest *resolved* alert
         // being evicted, still never an open one.
         let first = first.unwrap();
-        assert_eq!(s.sync_alerts(&first, &[], 2).1, ids.len());
-        assert_eq!(s.sync_alerts(&extra, &failing(&["x"]), 3).0, 1);
+        assert_eq!(s.sync_alerts(&first, &[], 2).unwrap().1, ids.len());
+        assert_eq!(s.sync_alerts(&extra, &failing(&["x"]), 3).unwrap().0, 1);
         assert_eq!(open_alerts(&s, &org.id), MAX_ALERTS_PER_ORG - ids.len() + 1);
+        let total = s.alerts(&org.id, AlertFilter::All, usize::MAX).unwrap();
+        assert_eq!(total.len(), MAX_ALERTS_PER_ORG);
     }
 
     #[test]
     fn revocation_closes_alerts_even_when_racing_a_report() {
         let s = Store::default();
-        let org = s.create_org("A".into());
-        let (_, tok) = s.create_token(&org.id, i64::MAX, None).unwrap();
-        let (agent, _) = s.enroll(&tok, &HostInfo::default(), 0).unwrap();
+        let org = s.create_org("A".into()).unwrap();
+        let agent = enroll_one(&s, &org);
         // The gRPC handler holds a snapshot taken before the revoke.
         let stale = agent.clone();
-        assert!(s.revoke_agent(&org.id, &agent.id));
-        assert_eq!(s.sync_alerts(&stale, &failing(&["fw"]), 0).0, 0);
+        assert!(s.revoke_agent(&org.id, &agent.id).unwrap());
+        assert_eq!(s.sync_alerts(&stale, &failing(&["fw"]), 0).unwrap().0, 0);
         assert_eq!(open_alerts(&s, &org.id), 0);
 
         // Clone detection revokes and resolves open alerts too.
-        let (b, _) = s.enroll(&tok, &HostInfo::default(), 0).unwrap();
-        s.set_cert_serial(&b.id, "s1".into(), None);
-        s.sync_alerts(&b, &failing(&["fw"]), 0);
+        let b = enroll_one(&s, &org);
+        s.set_cert_serial(&b.id, "s1".into(), None).unwrap();
+        s.sync_alerts(&b, &failing(&["fw"]), 0).unwrap();
         assert_eq!(open_alerts(&s, &org.id), 1);
-        s.set_cert_serial(&b.id, "s2".into(), Some("s1".into()));
+        s.set_cert_serial(&b.id, "s2".into(), Some("s1".into()))
+            .unwrap();
         assert!(s.check_agent_cert(&b.id, "s2").is_ok());
         assert_eq!(
             s.check_agent_cert(&b.id, "s1").unwrap_err(),
             CertCheck::CloneDetected
         );
         assert_eq!(open_alerts(&s, &org.id), 0);
+    }
+
+    #[cfg(unix)]
+    fn private_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+
+    #[cfg(not(unix))]
+    fn private_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    /// Everything security-relevant survives a restart: orgs, token use
+    /// counts and revocation, agents, certificate serials (so clone
+    /// detection still works), revocations, posture, policies and alerts.
+    #[test]
+    fn state_survives_restart() {
+        let dir = private_dir();
+        let db = dir.path().join("samara.db");
+        let (org, agent, tok, revoked_tok, revoked_agent) = {
+            let s = Store::open(&db).unwrap();
+            let org = s.create_org("Acme".into()).unwrap();
+            let (_, tok) = s.create_token(&org.id, i64::MAX, Some(2)).unwrap().unwrap();
+            let (revoked_id, revoked_tok) =
+                s.create_token(&org.id, i64::MAX, None).unwrap().unwrap();
+            assert!(s.revoke_token(&org.id, &revoked_id).unwrap());
+            let host = HostInfo {
+                hostname: "laptop".into(),
+                ..Default::default()
+            };
+            let (agent, _, ()) = s.enroll(&tok, &host, 5, test_cert).unwrap();
+            s.set_cert_serial(&agent.id, "s1".into(), None).unwrap();
+            s.set_cert_serial(&agent.id, "s2".into(), Some("s1".into()))
+                .unwrap();
+            assert!(s.check_agent_cert(&agent.id, "s2").is_ok());
+            let (other, _, ()) = s.enroll(&tok, &host, 5, test_cert).unwrap();
+            assert!(s.revoke_agent(&org.id, &other.id).unwrap());
+            let posture = Posture {
+                reported_ms: 1,
+                received_ms: 2,
+                checks: vec![Check {
+                    id: "firewall".into(),
+                    title: "Firewall".into(),
+                    state: "fail",
+                    severity: "high",
+                    detail: "off".into(),
+                    value: String::new(),
+                }],
+            };
+            assert_eq!(s.set_posture(&agent.id, posture).unwrap(), Some(true));
+            s.sync_alerts(&agent, &failing(&["firewall"]), 3).unwrap();
+            let policy = Policy {
+                posture_interval_secs: 600,
+                ..Default::default()
+            };
+            assert_eq!(s.set_policy(&org.id, policy).unwrap(), Some(2));
+            let compliance = CompliancePolicy {
+                stale_after_secs: 99,
+                ..Default::default()
+            };
+            assert_eq!(s.set_compliance(&org.id, compliance).unwrap(), Some(1));
+            (org, agent, tok, revoked_tok, other)
+        };
+
+        let s = Store::open(&db).unwrap();
+        assert_eq!(s.org(&org.id).unwrap().unwrap().name, "Acme");
+        let host = HostInfo::default();
+        // Both uses were consumed before the restart.
+        assert_eq!(
+            s.enroll(&tok, &host, 6, test_cert).unwrap_err(),
+            TokenError::Invalid
+        );
+        assert_eq!(
+            s.enroll(&revoked_tok, &host, 6, test_cert).unwrap_err(),
+            TokenError::Invalid
+        );
+        let agents = s.agents(&org.id).unwrap();
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].hostname, "laptop");
+        // The superseded serial is still recognised as a clone.
+        assert!(s.check_agent_cert(&agent.id, "s2").is_ok());
+        assert_eq!(
+            s.check_agent_cert(&agent.id, "s1").unwrap_err(),
+            CertCheck::CloneDetected
+        );
+        assert!(s.active_agent(&revoked_agent.id).unwrap().is_none());
+        let p = s.posture(&org.id, &agent.id).unwrap().unwrap();
+        assert_eq!(p.checks[0].state, "fail");
+        assert_eq!(p.checks[0].severity, "high");
+        assert_eq!(s.policy(&org.id).unwrap().posture_interval_secs, 600);
+        assert_eq!(s.policy(&org.id).unwrap().version, 2);
+        let c = s.compliance(&org.id).unwrap();
+        assert_eq!((c.version, c.stale_after_secs), (1, 99));
+        // Clone detection resolved the alert, and that was persisted too.
+        let all = s.alerts(&org.id, AlertFilter::All, 10).unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].resolved_ms.is_some());
+    }
+
+    #[test]
+    fn refuses_foreign_and_newer_databases() {
+        let dir = private_dir();
+        let db = dir.path().join("samara.db");
+        drop(Store::open(&db).unwrap());
+        {
+            let c = Connection::open(&db).unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = Store::open(&db).err().unwrap().to_string();
+        assert!(err.contains("database"), "{err}");
+        let msg = format!("{:#}", Store::open(&db).err().unwrap());
+        assert!(msg.contains("newer"), "{msg}");
+
+        let other = dir.path().join("other.db");
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&other)
+                    .unwrap();
+            }
+            let c = Connection::open(&other).unwrap();
+            c.execute_batch("CREATE TABLE t (x)").unwrap();
+        }
+        let msg = format!("{:#}", Store::open(&other).err().unwrap());
+        assert!(msg.contains("not a Samara database"), "{msg}");
+
+        // A version without Samara's application_id, or a negative version
+        // with it, is not ours either.
+        Connection::open(&other)
+            .unwrap()
+            .pragma_update(None, "user_version", 1)
+            .unwrap();
+        let msg = format!("{:#}", Store::open(&other).err().unwrap());
+        assert!(msg.contains("not a Samara database"), "{msg}");
+        let c = Connection::open(&db).unwrap();
+        c.pragma_update(None, "user_version", -1).unwrap();
+        drop(c);
+        let msg = format!("{:#}", Store::open(&db).err().unwrap());
+        assert!(msg.contains("schema version -1"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_database_others_could_modify() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir();
+        let db = dir.path().join("samara.db");
+        drop(Store::open(&db).unwrap());
+        let mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "created with owner-only permissions");
+
+        // Group-readable or -writable file.
+        for bad in [0o640, 0o620, 0o604] {
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(bad)).unwrap();
+            assert!(Store::open(&db).is_err(), "mode {bad:o} accepted");
+        }
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Store::open(&db).is_ok());
+
+        // A WAL file others can write would let them inject transactions.
+        let wal = dir.path().join("samara.db-wal");
+        std::fs::write(&wal, b"").unwrap();
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(Store::open(&db).is_err(), "writable -wal accepted");
+        std::fs::remove_file(&wal).unwrap();
+
+        // Symlinked database.
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&db, &link).unwrap();
+        assert!(Store::open(&link).is_err(), "symlink accepted");
+
+        // A leftover rollback journal is replayed too.
+        let journal = dir.path().join("samara.db-journal");
+        std::fs::write(&journal, b"").unwrap();
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Store::open(&db).is_err(), "readable -journal accepted");
+        std::fs::remove_file(&journal).unwrap();
+
+        // A hard link elsewhere is a second way in.
+        let hard = dir.path().join("hard.db");
+        std::fs::hard_link(&db, &hard).unwrap();
+        let msg = format!("{:#}", Store::open(&db).err().unwrap());
+        assert!(msg.contains("hard link"), "{msg}");
+        std::fs::remove_file(&hard).unwrap();
+
+        // Directory others can write (they could swap the file).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Store::open(&db).is_err(), "world-writable dir accepted");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // An ancestor others can write (they could rename the directory
+        // away), unless it is sticky like /tmp.
+        let nested = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ndb = nested.join("samara.db");
+        let a = dir.path().join("a");
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let msg = format!("{:#}", Store::open(&ndb).err().unwrap());
+        assert!(msg.contains("ancestor"), "{msg}");
+        // Also through a symlinked path into that ancestor.
+        let via = dir.path().join("via");
+        std::os::unix::fs::symlink(&nested, &via).unwrap();
+        let msg = format!("{:#}", Store::open(&via.join("samara.db")).err().unwrap());
+        assert!(msg.contains("ancestor"), "{msg}");
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(Store::open(&ndb).is_ok(), "sticky ancestor refused");
+
+        // Read-only for us: refused at startup, not on every request. (Root
+        // ignores permissions, so this can only be checked unprivileged.)
+        if rustix::process::geteuid().as_raw() != 0 {
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o400)).unwrap();
+            let msg = format!("{:#}", Store::open(&db).err().unwrap());
+            assert!(msg.contains("not writable"), "{msg}");
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    /// A tampered row can't put an arbitrary string where the API promises
+    /// one of a fixed set of labels.
+    #[test]
+    fn stored_labels_are_mapped_to_known_values() {
+        let s = Store::default();
+        let org = s.create_org("A".into()).unwrap();
+        let agent = enroll_one(&s, &org);
+        s.sync_alerts(&agent, &failing(&["fw"]), 0).unwrap();
+        s.lock()
+            .conn
+            .execute("UPDATE alerts SET severity = '<script>', kind = 'x'", [])
+            .unwrap();
+        let a = &s.alerts(&org.id, AlertFilter::Open, 1).unwrap()[0];
+        assert_eq!((a.severity, a.kind), ("unspecified", "unknown"));
     }
 }

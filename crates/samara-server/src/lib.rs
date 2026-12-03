@@ -31,8 +31,16 @@ pub struct Config {
     /// Base URL agents use, embedded into enrollment URLs.
     pub agent_public_url: String,
     pub pki_dir: PathBuf,
+    /// SQLite database holding all server state (boundary B10). Created
+    /// with mode 0600 if missing; refused if other users could modify it.
+    #[serde(default = "default_database")]
+    pub database: PathBuf,
     /// Hex SHA-256 hashes of admin tokens (see `samara-server admin-token`).
     pub admin_token_sha256: Vec<String>,
+}
+
+fn default_database() -> PathBuf {
+    PathBuf::from("samara.db")
 }
 
 /// Validated runtime state shared by both listeners.
@@ -64,7 +72,7 @@ impl App {
             );
         }
         Ok(Self {
-            store: Arc::new(store::Store::default()),
+            store: Arc::new(store::Store::open(&cfg.database)?),
             pki: Arc::new(pki::Pki::load(&cfg.pki_dir)?),
             admin_token_hashes: Arc::new(hashes),
             agent_public_url: cfg.agent_public_url.clone(),
@@ -110,4 +118,38 @@ async fn serve_agents(app: App, listener: TcpListener) -> Result<()> {
         .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_database_is_where_state_lives() {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let pki_dir = tmp.path().join("pki");
+        pki::init_dev(&pki_dir, &["localhost".into()]).unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "agent_listen = \"127.0.0.1:0\"\nadmin_listen = \"127.0.0.1:0\"\n\
+             agent_public_url = \"https://localhost:8443\"\npki_dir = {:?}\n\
+             database = {:?}\nadmin_token_sha256 = [\"{}\"]\n",
+            pki_dir,
+            tmp.path().join("state.db"),
+            hex::encode(store::token_hash("t")),
+        ))
+        .unwrap();
+        let org = App::from_config(&cfg)
+            .unwrap()
+            .store
+            .create_org("Kept".into())
+            .unwrap();
+        assert!(tmp.path().join("state.db").exists());
+        let again = App::from_config(&cfg).unwrap();
+        assert_eq!(again.store.org(&org.id).unwrap().unwrap().name, "Kept");
+    }
 }

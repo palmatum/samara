@@ -41,7 +41,7 @@ async fn enroll_sync_and_report_happy_path() {
         .unwrap()
         .into_inner();
     assert_eq!(n.accepted, 1);
-    let stored = server.app.store.events(&org.id, 10);
+    let stored = server.app.store.events(&org.id, 10).unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(
         stored[0].agent_id,
@@ -174,7 +174,13 @@ async fn revoked_agent_is_denied_everywhere() {
     let mut c = agent.connect(&server.target()).await.unwrap();
     c.heartbeat(hb()).await.unwrap();
 
-    assert!(server.app.store.revoke_agent(&org.id, &agent.agent_id()));
+    assert!(
+        server
+            .app
+            .store
+            .revoke_agent(&org.id, &agent.agent_id())
+            .unwrap()
+    );
     assert_eq!(
         c.heartbeat(hb()).await.unwrap_err().code(),
         Code::PermissionDenied
@@ -380,7 +386,13 @@ async fn revocation_cuts_off_an_open_event_stream() {
     }
     // Let the server authenticate and start consuming, then revoke.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(server.app.store.revoke_agent(&org.id, &agent.agent_id()));
+    assert!(
+        server
+            .app
+            .store
+            .revoke_agent(&org.id, &agent.agent_id())
+            .unwrap()
+    );
     for _ in 0..2_000 {
         if tx.send(ev()).await.is_err() {
             break; // server already hung up

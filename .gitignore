@@ -4,6 +4,10 @@
 *.key.pem
 identity.pem
 /samara-server.toml
+# Server database (state, token hashes)
+*.db
+*.db-wal
+*.db-shm
 /dev-data/
 *.tmp
 .DS_Store
