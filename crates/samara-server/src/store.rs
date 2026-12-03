@@ -173,7 +173,7 @@ pub enum AlertFilter {
 
 /// "SAMR": marks the file as a Samara database.
 const APPLICATION_ID: i64 = 0x5341_4d52;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE orgs (
@@ -277,6 +277,104 @@ CREATE TABLE alerts (
 CREATE UNIQUE INDEX alerts_open ON alerts(agent_id, check_id) WHERE resolved_ms IS NULL;
 CREATE INDEX alerts_org ON alerts(org_id, resolved_ms, seq);
 ";
+
+/// Version 2: the admin audit log (boundary B4). Append-only: the triggers
+/// refuse updates and deletes, and each row's hash covers the previous
+/// row's, so a change by someone who bypasses the triggers (with write
+/// access to the file) breaks the chain from that row on.
+const SCHEMA_V2: &str = "
+CREATE TABLE audit (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms      INTEGER NOT NULL,
+    actor      TEXT NOT NULL,
+    org_id     TEXT,
+    action     TEXT NOT NULL,
+    target     TEXT,
+    status     INTEGER NOT NULL,
+    detail     TEXT NOT NULL,
+    prev_hash  BLOB NOT NULL,
+    hash       BLOB NOT NULL UNIQUE
+) STRICT;
+CREATE INDEX audit_org ON audit(org_id, seq);
+CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit
+    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+";
+
+/// Longest stored audit detail (JSON text); longer details are replaced by
+/// a marker.
+pub const AUDIT_DETAIL_MAX: usize = 4096;
+
+/// An admin action to record.
+#[derive(Debug, Clone)]
+pub struct NewAudit {
+    pub at_ms: i64,
+    pub actor: String,
+    pub org_id: Option<String>,
+    pub action: String,
+    pub target: Option<String>,
+    pub status: u16,
+    pub detail: serde_json::Value,
+}
+
+/// A recorded admin action.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AuditEntry {
+    pub seq: i64,
+    pub at_ms: i64,
+    pub actor: String,
+    pub org_id: Option<String>,
+    pub action: String,
+    pub target: Option<String>,
+    pub status: u16,
+    pub detail: serde_json::Value,
+    /// Hex SHA-256 chaining this entry to the one before.
+    pub hash: String,
+}
+
+/// Result of checking the audit chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditCheck {
+    /// Every entry links to the previous one. `head` is the last hash (hex),
+    /// to compare with copies kept elsewhere (the `audit:` log lines).
+    Intact { entries: u64, head: String },
+    /// The first entry whose hash or link doesn't match.
+    Broken { seq: i64 },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_hash(
+    prev: &[u8],
+    seq: i64,
+    at_ms: i64,
+    actor: &str,
+    org_id: Option<&str>,
+    action: &str,
+    target: Option<&str>,
+    status: i64,
+    detail: &str,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"samara-audit-v1\0");
+    h.update(prev);
+    h.update(seq.to_be_bytes());
+    h.update(at_ms.to_be_bytes());
+    h.update(status.to_be_bytes());
+    // Length-prefixed, with a presence tag for optional fields, so no two
+    // different entries hash the same input.
+    for f in [Some(actor), org_id, Some(action), target, Some(detail)] {
+        match f {
+            Some(v) => {
+                h.update([1]);
+                h.update((v.len() as u64).to_be_bytes());
+                h.update(v.as_bytes());
+            }
+            None => h.update([0]),
+        }
+    }
+    h.finalize().into()
+}
 
 struct Inner {
     conn: Connection,
@@ -521,10 +619,15 @@ impl Store {
         if !fresh && version < 1 {
             bail!("not a Samara database (schema version {version})");
         }
-        if fresh {
+        if fresh || version < SCHEMA_VERSION {
             let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA_V1)?;
-            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            if fresh {
+                tx.execute_batch(SCHEMA_V1)?;
+                tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            }
+            if fresh || version < 2 {
+                tx.execute_batch(SCHEMA_V2)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -1222,6 +1325,146 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Append an admin action to the audit log, chained to the last entry.
+    pub fn append_audit(&self, e: NewAudit) -> Result<AuditEntry> {
+        let mut detail = serde_json::to_string(&e.detail).unwrap_or_else(|_| "null".into());
+        if detail.len() > AUDIT_DETAIL_MAX {
+            detail = serde_json::json!({"truncated": true, "bytes": detail.len()}).to_string();
+        }
+        self.write(|tx, _| {
+            let (last_seq, prev): (i64, Vec<u8>) = tx
+                .query_row(
+                    "SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .unwrap_or((0, vec![0; 32]));
+            // Also covers AUTOINCREMENT never reusing a sequence number.
+            let seq: i64 = tx.query_row(
+                "SELECT max(?1, coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'audit'), 0)) + 1",
+                params![last_seq],
+                |r| r.get(0),
+            )?;
+            let status = i64::from(e.status);
+            let hash = audit_hash(
+                &prev,
+                seq,
+                e.at_ms,
+                &e.actor,
+                e.org_id.as_deref(),
+                &e.action,
+                e.target.as_deref(),
+                status,
+                &detail,
+            );
+            tx.execute(
+                "INSERT INTO audit (seq, at_ms, actor, org_id, action, target, status, detail,
+                                    prev_hash, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    seq, e.at_ms, e.actor, e.org_id, e.action, e.target, status, detail,
+                    prev, hash.to_vec()
+                ],
+            )?;
+            Ok(AuditEntry {
+                seq,
+                at_ms: e.at_ms,
+                actor: e.actor,
+                org_id: e.org_id,
+                action: e.action,
+                target: e.target,
+                status: e.status,
+                detail: serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
+                hash: hex::encode(hash),
+            })
+        })
+    }
+
+    /// Audit entries, newest first: all of them, or one organization's.
+    /// `before` pages back from a sequence number.
+    pub fn audit(
+        &self,
+        org_id: Option<&str>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT seq, at_ms, actor, org_id, action, target, status, detail, hash
+                 FROM audit
+                 WHERE (?1 IS NULL OR org_id = ?1) AND seq < ?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )?
+            .query_map(
+                params![org_id, before.unwrap_or(i64::MAX), to_i64(limit)],
+                |r| {
+                    let detail: String = r.get(7)?;
+                    let hash: Vec<u8> = r.get(8)?;
+                    let status: i64 = r.get(6)?;
+                    Ok(AuditEntry {
+                        seq: r.get(0)?,
+                        at_ms: r.get(1)?,
+                        actor: r.get(2)?,
+                        org_id: r.get(3)?,
+                        action: r.get(4)?,
+                        target: r.get(5)?,
+                        status: u16::try_from(status).unwrap_or(0),
+                        detail: serde_json::from_str(&detail).unwrap_or(serde_json::Value::Null),
+                        hash: hex::encode(hash),
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Recompute the audit chain from the start.
+    pub fn verify_audit(&self) -> Result<AuditCheck> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT seq, at_ms, actor, org_id, action, target, status, detail, prev_hash, hash
+                 FROM audit ORDER BY seq",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut prev = vec![0u8; 32];
+            let mut n = 0u64;
+            while let Some(r) = rows.next()? {
+                let seq: i64 = r.get(0)?;
+                let org: Option<String> = r.get(3)?;
+                let target: Option<String> = r.get(5)?;
+                let stored_prev: Vec<u8> = r.get(8)?;
+                let stored: Vec<u8> = r.get(9)?;
+                let want = audit_hash(
+                    &prev,
+                    seq,
+                    r.get(1)?,
+                    &r.get::<_, String>(2)?,
+                    org.as_deref(),
+                    &r.get::<_, String>(4)?,
+                    target.as_deref(),
+                    r.get(6)?,
+                    &r.get::<_, String>(7)?,
+                );
+                // Numbers are consecutive from 1: appends take theirs from
+                // sqlite_sequence, so a deleted row leaves a gap even if
+                // later rows were chained past it.
+                let consecutive = i64::try_from(n).is_ok_and(|n| seq == n + 1);
+                if !consecutive || stored_prev != prev || stored != want {
+                    return Ok(AuditCheck::Broken { seq });
+                }
+                prev = stored;
+                n += 1;
+            }
+            Ok(AuditCheck::Intact {
+                entries: n,
+                head: hex::encode(prev),
+            })
+        })
+    }
+}
+
 /// Refuse a database that someone other than the server's user could
 /// modify, and create a missing one with owner-only permissions.
 ///
@@ -1709,6 +1952,168 @@ mod tests {
         let all = s.alerts(&org.id, AlertFilter::All, 10).unwrap();
         assert_eq!(all.len(), 1);
         assert!(all[0].resolved_ms.is_some());
+    }
+
+    fn audit_entry(actor: &str, org: Option<&str>, action: &str) -> NewAudit {
+        NewAudit {
+            at_ms: 1_000,
+            actor: actor.into(),
+            org_id: org.map(Into::into),
+            action: action.into(),
+            target: None,
+            status: 200,
+            detail: serde_json::json!({"k": "v"}),
+        }
+    }
+
+    #[test]
+    fn audit_log_is_append_only_and_chained() {
+        let s = Store::default();
+        assert_eq!(
+            s.verify_audit().unwrap(),
+            AuditCheck::Intact {
+                entries: 0,
+                head: hex::encode([0u8; 32])
+            }
+        );
+        let a = s
+            .append_audit(audit_entry("alice", Some("o1"), "x"))
+            .unwrap();
+        let b = s.append_audit(audit_entry("bob", Some("o2"), "y")).unwrap();
+        let c = s.append_audit(audit_entry("carol", None, "z")).unwrap();
+        assert_eq!((a.seq, b.seq, c.seq), (1, 2, 3));
+        assert_ne!(a.hash, b.hash);
+        assert_eq!(
+            s.verify_audit().unwrap(),
+            AuditCheck::Intact {
+                entries: 3,
+                head: c.hash.clone()
+            }
+        );
+        // Newest first, per org, and paging.
+        let all = s.audit(None, None, 10).unwrap();
+        assert_eq!(all.iter().map(|e| e.seq).collect::<Vec<_>>(), [3, 2, 1]);
+        assert_eq!(all[2], a);
+        assert_eq!(
+            s.audit(Some("o2"), None, 10).unwrap(),
+            std::slice::from_ref(&b)
+        );
+        assert_eq!(s.audit(None, Some(3), 1).unwrap(), std::slice::from_ref(&b));
+        // Huge details are replaced, not stored.
+        let mut big = audit_entry("dave", None, "big");
+        big.detail = serde_json::json!({"x": "a".repeat(AUDIT_DETAIL_MAX)});
+        assert_eq!(s.append_audit(big).unwrap().detail["truncated"], true);
+
+        // The database refuses changes.
+        let g = s.lock();
+        for sql in [
+            "UPDATE audit SET actor = 'mallory' WHERE seq = 1",
+            "DELETE FROM audit WHERE seq = 1",
+            "DELETE FROM audit",
+        ] {
+            let err = g.conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("append-only"), "{sql}: {err}");
+        }
+    }
+
+    /// Someone with write access to the file can drop the triggers; the
+    /// chain still shows the first changed entry.
+    #[test]
+    fn audit_tampering_breaks_the_chain() {
+        let tampered = |sql: &str| {
+            let s = Store::default();
+            for i in 0..4 {
+                s.append_audit(audit_entry(&format!("u{i}"), Some("o"), "a"))
+                    .unwrap();
+            }
+            s.lock()
+                .conn
+                .execute_batch(&format!(
+                    "DROP TRIGGER audit_no_update; DROP TRIGGER audit_no_delete; {sql}"
+                ))
+                .unwrap();
+            s
+        };
+        for (sql, first_bad) in [
+            ("UPDATE audit SET actor = 'mallory' WHERE seq = 2", 2),
+            ("UPDATE audit SET status = 403 WHERE seq = 3", 3),
+            ("UPDATE audit SET detail = '{}' WHERE seq = 1", 1),
+            ("UPDATE audit SET org_id = NULL WHERE seq = 4", 4),
+            ("UPDATE audit SET target = 'x' WHERE seq = 2", 2),
+            ("UPDATE audit SET at_ms = 0 WHERE seq = 2", 2),
+            ("UPDATE audit SET action = 'sign-in' WHERE seq = 3", 3),
+            // The stored link alone (the hashes still agree).
+            ("UPDATE audit SET prev_hash = zeroblob(32) WHERE seq = 3", 3),
+            ("DELETE FROM audit WHERE seq = 2", 3),
+            ("DELETE FROM audit WHERE seq = 1", 2),
+            // Swapping two entries' content.
+            (
+                "UPDATE audit SET seq = 99 WHERE seq = 2; UPDATE audit SET seq = 2 WHERE seq = 3; \
+              UPDATE audit SET seq = 3 WHERE seq = 99",
+                2,
+            ),
+        ] {
+            let s = tampered(sql);
+            assert_eq!(
+                s.verify_audit().unwrap(),
+                AuditCheck::Broken { seq: first_bad },
+                "{sql}"
+            );
+        }
+        // Deleting the newest entry and appending again leaves a gap.
+        let s = tampered("DELETE FROM audit WHERE seq = 4");
+        assert!(matches!(
+            s.verify_audit().unwrap(),
+            AuditCheck::Intact { entries: 3, .. }
+        ));
+        s.append_audit(audit_entry("next", None, "a")).unwrap();
+        assert_eq!(s.verify_audit().unwrap(), AuditCheck::Broken { seq: 5 });
+    }
+
+    #[test]
+    fn version_1_databases_are_upgraded() {
+        let dir = private_dir();
+        let db = dir.path().join("samara.db");
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&db)
+                    .unwrap();
+            }
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(SCHEMA_V1).unwrap();
+            c.pragma_update(None, "application_id", APPLICATION_ID)
+                .unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+            c.execute(
+                "INSERT INTO orgs (id, name, created_ms) VALUES ('o1', 'Old', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&db).unwrap();
+        assert_eq!(s.orgs().unwrap()[0].name, "Old");
+        s.append_audit(audit_entry("a", Some("o1"), "x")).unwrap();
+        drop(s);
+        let c = Connection::open(&db).unwrap();
+        let v: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(c);
+        assert_eq!(
+            Store::open(&db)
+                .unwrap()
+                .audit(None, None, 5)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

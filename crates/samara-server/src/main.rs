@@ -27,6 +27,18 @@ enum Command {
     },
     /// Generate an admin API token and print it with its config hash.
     AdminToken,
+    /// Check the audit log's hash chain and print its head (compare it with
+    /// the latest `audit: recorded` hash in the server log). Exits non-zero
+    /// if the chain is broken.
+    VerifyAudit {
+        #[arg(
+            long,
+            short,
+            default_value = "samara-server.toml",
+            env = "SAMARA_CONFIG"
+        )]
+        config: PathBuf,
+    },
     /// Run the server.
     Serve {
         #[arg(
@@ -67,6 +79,18 @@ async fn main() -> Result<()> {
             println!();
             println!("Put only the sha256 value in admin_token_sha256; keep the token secret.");
             Ok(())
+        }
+        Command::VerifyAudit { config } => {
+            let cfg: samara_server::Config = samara_common::load_toml(&config)?;
+            match store::Store::open(&cfg.database)?.verify_audit()? {
+                store::AuditCheck::Intact { entries, head } => {
+                    println!("audit log intact: {entries} entries, head {head}");
+                    Ok(())
+                }
+                store::AuditCheck::Broken { seq } => {
+                    anyhow::bail!("audit log BROKEN at entry {seq}: it was changed or truncated")
+                }
+            }
         }
         Command::Serve { config } => {
             samara_server::serve(&samara_common::load_toml(&config)?).await

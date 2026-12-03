@@ -59,13 +59,14 @@ process.
 
 1. **Native sensors**: Windows ETW + minifilter + WFP; macOS Endpoint Security
    + Network Extension (see `crates/samara-agent/src/collectors/mod.rs`).
-2. **Admin hardening**: TLS, OIDC SSO and per-org roles done. Next: an
-   append-only audit log (boundary B4 gaps).
+2. **Admin hardening**: TLS, OIDC SSO, per-org roles and a hash-chained,
+   append-only audit log done. Next: signed audit checkpoints and export,
+   re-authentication for sensitive operations (boundary B4 gaps).
 3. **Storage**: SQLite persistence done. Next: a PostgreSQL backend for
    multiple server processes, retention policies, encryption at rest.
 4. **Detection engine** on the server; alert routing (webhook, SIEM, email).
-5. **Web admin console**: read-only dashboard done (devices, checks,
-   alerts). Next: admin actions (enrollment URLs, compliance rules,
-   acknowledge, revoke), on the SSO session with its CSRF token.
+5. **Web admin console**: dashboard and role-aware admin actions done
+   (enrollment URLs, compliance rules, acknowledge, revoke, organizations,
+   audit log). Next: agent policy editing, global audit view.
 6. **Signed trust bundles** for root rotation; signed releases; agent
    self-update with pinned signing keys.
