@@ -27,7 +27,7 @@ use subtle::ConstantTimeEq;
 use tracing::info;
 
 use crate::compliance;
-use crate::store::{AlertFilter, token_hash};
+use crate::store::{AlertFilter, StoreError, token_hash};
 
 type AdminState = crate::App;
 
@@ -171,10 +171,61 @@ async fn require_admin(State(s): State<AdminState>, req: Request, next: Next) ->
     }
 }
 
-type ApiResult<T> = Result<Json<T>, StatusCode>;
+/// Why a request failed. Store failures are logged and returned as a bare
+/// 500: the error text (SQL, paths) never reaches the client.
+enum ApiError {
+    Status(StatusCode),
+    Message(StatusCode, String),
+    Store(StoreError),
+}
 
-fn require_org(s: &AdminState, org: &str) -> Result<(), StatusCode> {
-    s.store.org(org).map(|_| ()).ok_or(StatusCode::NOT_FOUND)
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(c) => c.into_response(),
+            Self::Message(c, m) => (c, m).into_response(),
+            Self::Store(e) => {
+                tracing::error!(error = %e, "admin request failed");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+}
+
+impl From<StatusCode> for ApiError {
+    fn from(c: StatusCode) -> Self {
+        Self::Status(c)
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<(StatusCode, String)> for ApiError {
+    fn from((c, m): (StatusCode, String)) -> Self {
+        Self::Message(c, m)
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+fn require_org(s: &AdminState, org: &str) -> Result<(), ApiError> {
+    match s.store.org(org)? {
+        Some(_) => Ok(()),
+        None => Err(StatusCode::NOT_FOUND.into()),
+    }
+}
+
+/// 204 if something was changed, else 404.
+fn done(found: bool) -> Result<StatusCode, ApiError> {
+    if found {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(StatusCode::NOT_FOUND.into())
+    }
 }
 
 #[derive(Deserialize)]
@@ -182,21 +233,24 @@ struct CreateOrg {
     name: String,
 }
 
-async fn create_org(State(s): State<AdminState>, Json(b): Json<CreateOrg>) -> Response {
+async fn create_org(
+    State(s): State<AdminState>,
+    Json(b): Json<CreateOrg>,
+) -> Result<(StatusCode, Json<crate::store::Org>), ApiError> {
     if !samara_common::valid_name(&b.name) {
-        return (
+        return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            "name must be 1-100 characters with no control characters",
+            "name must be 1-100 characters with no control characters".to_string(),
         )
-            .into_response();
+            .into());
     }
-    let org = s.store.create_org(b.name);
+    let org = s.store.create_org(b.name)?;
     info!(org_id = ?org.id, name = ?org.name, "audit: organization created");
-    (StatusCode::CREATED, Json(org)).into_response()
+    Ok((StatusCode::CREATED, Json(org)))
 }
 
-async fn list_orgs(State(s): State<AdminState>) -> impl IntoResponse {
-    Json(s.store.orgs())
+async fn list_orgs(State(s): State<AdminState>) -> ApiResult<Vec<crate::store::Org>> {
+    Ok(Json(s.store.orgs()?))
 }
 
 #[derive(Deserialize)]
@@ -221,12 +275,12 @@ async fn create_token(
     State(s): State<AdminState>,
     Path(org): Path<String>,
     Json(b): Json<CreateToken>,
-) -> Result<(StatusCode, Json<CreatedToken>), StatusCode> {
+) -> Result<(StatusCode, Json<CreatedToken>), ApiError> {
     let ttl_hours = i64::from(b.ttl_hours.unwrap_or(24).clamp(1, 24 * 30));
     let expires_at_ms = samara_common::now_ms() + ttl_hours * 3_600_000;
     let (id, token) = s
         .store
-        .create_token(&org, expires_at_ms, b.max_uses)
+        .create_token(&org, expires_at_ms, b.max_uses)?
         .ok_or(StatusCode::NOT_FOUND)?;
     info!(org_id = ?org, token_id = ?id, ttl_hours, max_uses = ?b.max_uses, "audit: enrollment token created");
     let enrollment_url = format!(
@@ -250,19 +304,18 @@ async fn list_tokens(
     Path(org): Path<String>,
 ) -> ApiResult<Vec<crate::store::TokenInfo>> {
     require_org(&s, &org)?;
-    Ok(Json(s.store.tokens(&org)))
+    Ok(Json(s.store.tokens(&org)?))
 }
 
 async fn revoke_token(
     State(s): State<AdminState>,
     Path((org, id)): Path<(String, String)>,
-) -> StatusCode {
-    if s.store.revoke_token(&org, &id) {
+) -> Result<StatusCode, ApiError> {
+    let found = s.store.revoke_token(&org, &id)?;
+    if found {
         info!(org_id = ?org, token_id = ?id, "audit: enrollment token revoked");
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
     }
+    done(found)
 }
 
 #[derive(Serialize)]
@@ -281,11 +334,11 @@ async fn list_agents(
     Path(org): Path<String>,
 ) -> ApiResult<Vec<AgentView>> {
     require_org(&s, &org)?;
-    let policy = s.store.compliance(&org);
+    let policy = s.store.compliance(&org)?;
     let now = samara_common::now_ms();
     Ok(Json(
         s.store
-            .agents_with_posture(&org)
+            .agents_with_posture(&org)?
             .into_iter()
             .map(|(agent, posture)| AgentView {
                 compliance: compliance::evaluate(posture.as_ref(), agent.platform, &policy, now)
@@ -303,14 +356,14 @@ async fn get_agent_compliance(
 ) -> ApiResult<compliance::Evaluation> {
     let agent = s
         .store
-        .agents(&org)
+        .agents(&org)?
         .into_iter()
         .find(|a| a.id == id)
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(compliance::evaluate(
-        s.store.posture(&org, &id).as_ref(),
+        s.store.posture(&org, &id)?.as_ref(),
         agent.platform,
-        &s.store.compliance(&org),
+        &s.store.compliance(&org)?,
         samara_common::now_ms(),
     )))
 }
@@ -320,27 +373,27 @@ async fn get_compliance(
     Path(org): Path<String>,
 ) -> ApiResult<compliance::CompliancePolicy> {
     require_org(&s, &org)?;
-    Ok(Json(s.store.compliance(&org)))
+    Ok(Json(s.store.compliance(&org)?))
 }
 
 async fn put_compliance(
     State(s): State<AdminState>,
     Path(org): Path<String>,
     Json(policy): Json<compliance::CompliancePolicy>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> ApiResult<serde_json::Value> {
     policy
         .validate()
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let warnings = policy.warnings();
     let version = s
         .store
-        .set_compliance(&org, policy)
-        .ok_or((StatusCode::NOT_FOUND, "no such organization".into()))?;
+        .set_compliance(&org, policy)?
+        .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
     info!(org_id = ?org, version, "audit: compliance policy updated");
     // Re-judge every device now, so e.g. ignoring a check closes its alerts.
     let now = samara_common::now_ms();
-    for agent in s.store.agents(&org) {
-        compliance::reevaluate(&s.store, &agent, now);
+    for agent in s.store.agents(&org)? {
+        compliance::reevaluate(&s.store, &agent, now)?;
     }
     Ok(Json(
         serde_json::json!({ "version": version, "warnings": warnings }),
@@ -363,53 +416,48 @@ async fn list_alerts(
         None | Some("open") => AlertFilter::Open,
         Some("resolved") => AlertFilter::Resolved,
         Some("all") => AlertFilter::All,
-        Some(_) => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+        Some(_) => return Err(StatusCode::UNPROCESSABLE_ENTITY.into()),
     };
     Ok(Json(s.store.alerts(
         &org,
         filter,
         q.limit.unwrap_or(100).min(1_000),
-    )))
+    )?))
 }
 
 async fn acknowledge_alert(
     State(s): State<AdminState>,
     Path((org, id)): Path<(String, String)>,
-) -> StatusCode {
-    if s.store
-        .acknowledge_alert(&org, &id, samara_common::now_ms())
-    {
+) -> Result<StatusCode, ApiError> {
+    let found = s
+        .store
+        .acknowledge_alert(&org, &id, samara_common::now_ms())?;
+    if found {
         info!(org_id = ?org, alert_id = ?id, "audit: alert acknowledged");
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
     }
+    done(found)
 }
 
 async fn get_posture(
     State(s): State<AdminState>,
     Path((org, id)): Path<(String, String)>,
 ) -> ApiResult<crate::posture::Posture> {
-    s.store
-        .posture(&org, &id)
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+    match s.store.posture(&org, &id)? {
+        Some(p) => Ok(Json(p)),
+        None => Err(StatusCode::NOT_FOUND.into()),
+    }
 }
 
 async fn revoke_agent(
     State(s): State<AdminState>,
     Path((org, id)): Path<(String, String)>,
-) -> StatusCode {
-    if s.store.revoke_agent(&org, &id) {
-        info!(org_id = ?org, agent_id = ?id, "audit: agent revoked");
-        // Resolves the revoked agent's open alerts.
-        if let Some(agent) = s.store.agents(&org).into_iter().find(|a| a.id == id) {
-            compliance::reevaluate(&s.store, &agent, samara_common::now_ms());
-        }
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+) -> Result<StatusCode, ApiError> {
+    if !s.store.revoke_agent(&org, &id)? {
+        return Err(StatusCode::NOT_FOUND.into());
     }
+    // The store resolved the agent's open alerts in the same transaction.
+    info!(org_id = ?org, agent_id = ?id, "audit: agent revoked");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// JSON form of a policy. The server assigns versions.
@@ -465,7 +513,7 @@ fn lower_suffix(name: &str) -> String {
 
 async fn get_policy(State(s): State<AdminState>, Path(org): Path<String>) -> ApiResult<PolicyDoc> {
     require_org(&s, &org)?;
-    let p = s.store.policy(&org);
+    let p = s.store.policy(&org)?;
     Ok(Json(PolicyDoc {
         version: p.version,
         collectors: p.collectors,
@@ -490,7 +538,7 @@ async fn put_policy(
     State(s): State<AdminState>,
     Path(org): Path<String>,
     Json(doc): Json<PolicyDoc>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> ApiResult<serde_json::Value> {
     let mut rules = Vec::with_capacity(doc.dlp_rules.len());
     for r in doc.dlp_rules {
         let bad = |what: &str| {
@@ -519,8 +567,8 @@ async fn put_policy(
     };
     let version = s
         .store
-        .set_policy(&org, policy)
-        .ok_or((StatusCode::NOT_FOUND, "no such organization".into()))?;
+        .set_policy(&org, policy)?
+        .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
     info!(org_id = ?org, version, "audit: policy updated");
     Ok(Json(serde_json::json!({ "version": version })))
 }
@@ -537,7 +585,7 @@ async fn list_events(
 ) -> ApiResult<Vec<crate::store::StoredEvent>> {
     require_org(&s, &org)?;
     Ok(Json(
-        s.store.events(&org, q.limit.unwrap_or(100).min(1_000)),
+        s.store.events(&org, q.limit.unwrap_or(100).min(1_000))?,
     ))
 }
 

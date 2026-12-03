@@ -13,6 +13,15 @@ agent_public_url = "https://localhost:8443"
 
 pki_dir = "pki"
 
+# SQLite database with all server state: agents, revocations, enrollment
+# token hashes, policies, posture, alerts. Created (mode 0600) if missing.
+# The server refuses it if other users could modify the file or its
+# directory. Back it up; a backup is as sensitive as the original.
+# Relative paths resolve against the working directory: use an absolute path
+# in production (e.g. "/var/lib/samara/samara.db"). On Windows the file's
+# ACL is not checked yet; see docs/security/boundaries.md (B10).
+database = "samara.db"
+
 # SHA-256 of admin tokens (generate with `samara-server admin-token`).
 # Only hashes go here, never the tokens themselves.
 admin_token_sha256 = []

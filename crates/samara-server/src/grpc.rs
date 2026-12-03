@@ -21,7 +21,15 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 use crate::compliance;
 use crate::pki::Pki;
 use crate::posture;
-use crate::store::{Agent, CertCheck, Store, StoredEvent};
+use crate::store::{Agent, CertCheck, Store, StoreError, StoredEvent, TokenError};
+
+/// Store failures fail the call closed. Details stay in the server log.
+impl From<StoreError> for Status {
+    fn from(e: StoreError) -> Self {
+        tracing::error!(error = %e, "agent request failed");
+        Status::unavailable("server storage unavailable")
+    }
+}
 
 const HEARTBEAT_SECS: u32 = 60;
 const TRUST_BUNDLE_VERSION: u64 = 1;
@@ -67,12 +75,14 @@ impl AgentApi {
         let agent = self
             .store
             .check_agent_cert(agent_id, &serial)
-            .map_err(|e| {
-                if e == CertCheck::CloneDetected {
+            .map_err(|e| match e {
+                CertCheck::Unavailable => Status::unavailable("server storage unavailable"),
+                CertCheck::CloneDetected => {
                     warn!(agent_id = ?agent_id, serial = ?serial,
                         "audit: superseded certificate used, identity cloned; agent revoked");
+                    Status::permission_denied("agent unknown or revoked")
                 }
-                Status::permission_denied("agent unknown or revoked")
+                CertCheck::Denied => Status::permission_denied("agent unknown or revoked"),
             })?;
         Ok(Authed {
             agent,
@@ -81,25 +91,25 @@ impl AgentApi {
         })
     }
 
-    fn org(&self, org_id: &str) -> Option<Organization> {
-        self.store.org(org_id).map(|o| Organization {
+    fn org(&self, org_id: &str) -> Result<Option<Organization>, Status> {
+        Ok(self.store.org(org_id)?.map(|o| Organization {
             id: o.id,
             name: o.name,
-        })
+        }))
     }
 
-    fn compliance_summary(&self, agent: &Agent) -> ComplianceSummary {
+    fn compliance_summary(&self, agent: &Agent) -> Result<ComplianceSummary, Status> {
         let eval = compliance::evaluate(
-            self.store.posture(&agent.org_id, &agent.id).as_ref(),
+            self.store.posture(&agent.org_id, &agent.id)?.as_ref(),
             agent.platform,
-            &self.store.compliance(&agent.org_id),
+            &self.store.compliance(&agent.org_id)?,
             samara_common::now_ms(),
         );
-        ComplianceSummary {
+        Ok(ComplianceSummary {
             state: eval.proto_state() as i32,
             failing_check_ids: eval.failing.clone(),
             ignored_check_ids: eval.ignored.clone(),
-        }
+        })
     }
 }
 
@@ -117,15 +127,21 @@ impl AgentService for AgentApi {
             .parse_csr(&req.csr_pem)
             .map_err(|_| Status::invalid_argument("invalid CSR"))?;
         let host = req.host.unwrap_or_default();
-        let (agent, org) = self
+        // The certificate is issued inside the enrollment transaction, so a
+        // failure burns no token use and leaves no half-enrolled agent.
+        let (agent, org, cert) = self
             .store
-            .enroll(&req.enrollment_token, &host, samara_common::now_ms())
-            .map_err(|_| Status::permission_denied("invalid enrollment token"))?;
-        let (cert, serial) = self.pki.issue_agent_cert(csr, &agent.id).map_err(|e| {
-            warn!("issuing agent cert: {e:#}");
-            Status::internal("could not issue certificate")
-        })?;
-        self.store.set_cert_serial(&agent.id, serial, None);
+            .enroll(
+                &req.enrollment_token,
+                &host,
+                samara_common::now_ms(),
+                |id| self.pki.issue_agent_cert(csr, id),
+            )
+            .map_err(|e| match e {
+                TokenError::Invalid => Status::permission_denied("invalid enrollment token"),
+                TokenError::Unavailable => Status::unavailable("server storage unavailable"),
+                TokenError::Issue => Status::internal("could not issue certificate"),
+            })?;
         // `?` (Debug) escapes control characters: these strings are
         // attacker-influenced and must not forge log lines.
         info!(agent_id = ?agent.id, org = ?org.name, hostname = ?host.hostname, "audit: agent enrolled");
@@ -147,19 +163,19 @@ impl AgentService for AgentApi {
         let agent = self.authenticate(&req)?.agent;
         let req = req.into_inner();
         self.store
-            .touch_agent(&agent.id, req.host.as_ref(), samara_common::now_ms());
+            .touch_agent(&agent.id, req.host.as_ref(), samara_common::now_ms())?;
         Ok(Response::new(HeartbeatResponse {
-            latest_policy_version: self.store.policy(&agent.org_id).version,
+            latest_policy_version: self.store.policy(&agent.org_id)?.version,
             next_heartbeat_secs: HEARTBEAT_SECS,
-            organization: self.org(&agent.org_id),
+            organization: self.org(&agent.org_id)?,
             trust_bundle_version: TRUST_BUNDLE_VERSION,
-            compliance: Some(self.compliance_summary(&agent)),
+            compliance: Some(self.compliance_summary(&agent)?),
         }))
     }
 
     async fn get_policy(&self, req: Request<GetPolicyRequest>) -> Result<Response<Policy>, Status> {
         let agent = self.authenticate(&req)?.agent;
-        Ok(Response::new(self.store.policy(&agent.org_id)))
+        Ok(Response::new(self.store.policy(&agent.org_id)?))
     }
 
     async fn report_events(
@@ -184,7 +200,7 @@ impl AgentService for AgentApi {
             }
             // Revocation must also cut off a stream that is already open.
             if accepted.is_multiple_of(REVOCATION_RECHECK_EVERY)
-                && self.store.active_agent(&agent.id).is_none()
+                && self.store.active_agent(&agent.id)?.is_none()
             {
                 return Err(Status::permission_denied("agent unknown or revoked"));
             }
@@ -228,13 +244,13 @@ impl AgentService for AgentApi {
         let mut compliance = None;
         if let Some((p, event)) = latest_posture {
             let received_ms = p.received_ms;
-            match self.store.set_posture(&agent.id, p) {
+            match self.store.set_posture(&agent.id, p)? {
                 None => return Err(Status::permission_denied("agent unknown or revoked")),
                 // Unchanged reports refresh freshness and compliance but
                 // don't fill the event log.
                 Some(changed) => {
-                    compliance::reevaluate(&self.store, &agent, received_ms);
-                    compliance = Some(self.compliance_summary(&agent));
+                    compliance::reevaluate(&self.store, &agent, received_ms)?;
+                    compliance = Some(self.compliance_summary(&agent)?);
                     if changed {
                         batch.push(event);
                     }
@@ -242,7 +258,7 @@ impl AgentService for AgentApi {
             }
         }
         // TODO: detections / alert routing on ingest.
-        self.store.add_events(batch);
+        self.store.add_events(batch)?;
         Ok(Response::new(ReportEventsResponse {
             accepted,
             compliance,
@@ -270,8 +286,10 @@ impl AgentService for AgentApi {
             warn!("renewing agent cert: {e:#}");
             Status::internal("could not issue certificate")
         })?;
+        // On failure the new certificate is not handed out; the current one
+        // stays valid.
         self.store
-            .set_cert_serial(&agent_id, serial, Some(authed.serial));
+            .set_cert_serial(&agent_id, serial, Some(authed.serial))?;
         info!(agent_id = ?agent_id, "agent certificate renewed");
         Ok(Response::new(RenewCertificateResponse {
             client_cert_pem: cert,

@@ -399,9 +399,9 @@ pub fn evaluate(
 
 /// Evaluate an agent's latest posture against its org's policy and
 /// reconcile its alerts. Revoked agents have all their alerts resolved.
-pub fn reevaluate(store: &Store, agent: &Agent, now_ms: i64) -> Evaluation {
-    let policy = store.compliance(&agent.org_id);
-    let posture = store.posture(&agent.org_id, &agent.id);
+pub fn reevaluate(store: &Store, agent: &Agent, now_ms: i64) -> crate::store::Result<Evaluation> {
+    let policy = store.compliance(&agent.org_id)?;
+    let posture = store.posture(&agent.org_id, &agent.id)?;
     let eval = evaluate(posture.as_ref(), agent.platform, &policy, now_ms);
     let failing: Vec<Failing> = if agent.revoked {
         vec![]
@@ -415,14 +415,14 @@ pub fn reevaluate(store: &Store, agent: &Agent, now_ms: i64) -> Evaluation {
             })
             .collect()
     };
-    let (opened, resolved, suppressed) = store.sync_alerts(agent, &failing, now_ms);
+    let (opened, resolved, suppressed) = store.sync_alerts(agent, &failing, now_ms)?;
     if opened + resolved > 0 {
         tracing::info!(agent_id = ?agent.id, org_id = ?agent.org_id, opened, resolved, "posture alerts updated");
     }
     if suppressed > 0 {
         tracing::warn!(agent_id = ?agent.id, suppressed, "posture alert rate limit reached");
     }
-    eval
+    Ok(eval)
 }
 
 #[cfg(test)]

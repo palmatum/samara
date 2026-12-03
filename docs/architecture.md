@@ -47,9 +47,13 @@
 
 ## Storage
 
-The scaffold uses an in-memory store (`store.rs`). Its method surface is the
-contract for the planned PostgreSQL store, where every multi-step check
-(e.g. token consumption) must be a single transaction.
+Server state lives in one SQLite database (`store.rs`, `database` in
+`samara-server.toml`). Every multi-step check, such as consuming an
+enrollment token or detecting a cloned certificate, is a single
+transaction, durable before the server acts on it. The file's permissions
+are checked at startup (boundary B10). The store's method surface is the
+contract for a future PostgreSQL backend, for running more than one server
+process.
 
 ## Roadmap
 
@@ -57,7 +61,8 @@ contract for the planned PostgreSQL store, where every multi-step check
    + Network Extension (see `crates/samara-agent/src/collectors/mod.rs`).
 2. **Admin hardening**: TLS, OIDC + MFA, per-org RBAC, append-only audit log
    (boundary B4 gaps).
-3. **PostgreSQL store**, retention policies, encryption at rest.
+3. **Storage**: SQLite persistence done. Next: a PostgreSQL backend for
+   multiple server processes, retention policies, encryption at rest.
 4. **Detection engine** on the server; alert routing (webhook, SIEM, email).
 5. **Web admin console**: read-only dashboard done (devices, checks,
    alerts). Next: admin actions (enrollment URLs, compliance rules,

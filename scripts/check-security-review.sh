@@ -13,7 +13,7 @@ fail() { echo "::error::$1"; exit 1; }
 [ -n "$section" ] || fail "PR description is missing the '## Security review' section from the template."
 
 boundaries="$(printf '%s\n' "$section" | sed -n 's/^\*\*Boundaries touched:\*\*[[:space:]]*//p' | head -1)"
-if ! printf '%s' "$boundaries" | grep -Eq '(^|[^A-Za-z0-9])B[1-9]([^0-9]|$)' &&
+if ! printf '%s' "$boundaries" | grep -Eq '(^|[^A-Za-z0-9])B[1-9][0-9]*([^0-9]|$)' &&
    ! printf '%s' "$boundaries" | grep -Eiq '^none:[[:space:]]*[^[:space:]]+'; then
   fail "Fill in '**Boundaries touched:**' with boundary IDs (e.g. B1, B4) or 'none: <justification>'."
 fi

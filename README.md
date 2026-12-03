@@ -9,7 +9,8 @@ your fleet.**
 > one of them is anchored to the backend that configured it.
 
 > **Status: early scaffolding (pre-alpha).** The secure agent ⇄ server
-> channel, enrollment, certificate rotation, admin API, and DLP content engine
+> channel, enrollment, certificate rotation, persistent server state (SQLite),
+> admin API, and DLP content engine
 > exist and are tested. Native Windows/macOS sensors are next. Not for
 > production use yet.
 

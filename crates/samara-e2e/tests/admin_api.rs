@@ -11,7 +11,7 @@ fn bearer() -> String {
 #[tokio::test]
 async fn every_api_route_requires_admin_token() {
     let server = Server::start().await;
-    let org = server.app.store.create_org("Acme".into());
+    let org = server.app.store.create_org("Acme".into()).unwrap();
     let routes = [
         ("GET", "/api/v1/orgs".to_string()),
         ("POST", "/api/v1/orgs".to_string()),
@@ -158,7 +158,7 @@ async fn admin_flow_issues_working_enrollment_url() {
 async fn policy_validation_rejects_bad_input_and_versions_increase() {
     let server = Server::start().await;
     let auth = bearer();
-    let org = server.app.store.create_org("Acme".into());
+    let org = server.app.store.create_org("Acme".into()).unwrap();
     let uri = format!("/api/v1/orgs/{}/policy", org.id);
     let rule = |action: &str| {
         serde_json::json!({"dlp_rules": [{
@@ -194,7 +194,7 @@ async fn org_names_with_control_characters_are_rejected() {
         let (s, _) = call(&server, "POST", "/api/v1/orgs", Some(&auth), Some(body)).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
     }
-    assert!(server.app.store.orgs().is_empty());
+    assert!(server.app.store.orgs().unwrap().is_empty());
 }
 
 #[test]
@@ -268,7 +268,7 @@ fn assert_hardened(h: &axum::http::HeaderMap, what: &str) {
 #[tokio::test]
 async fn console_is_public_static_and_hardened() {
     let server = Server::start().await;
-    let org = server.app.store.create_org("SecretCorp".into());
+    let org = server.app.store.create_org("SecretCorp".into()).unwrap();
     for (path, ctype) in [
         ("/", "text/html"),
         ("/console.js", "text/javascript"),
