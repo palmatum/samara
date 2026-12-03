@@ -178,20 +178,80 @@ impl Store {
         write_atomic(&self.path(name), contents.as_bytes(), false)
     }
 
+    /// Check, before showing it to a user, that the display state really
+    /// comes from the service: the directory and the display files must be
+    /// owned by `owner` (the service account), must not be symlinks, and
+    /// must not be group- or world-writable. Otherwise another local user
+    /// who pre-created the directory could show fake status to everyone.
+    ///
+    /// Returns `false` if the directory does not exist (agent not installed).
+    ///
+    /// Windows: not yet checked (B6 release blocker: the directory DACL).
+    pub fn check_display_source(&self, #[allow(unused)] owner: u32) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let check = |path: &Path, must_exist: bool| -> Result<()> {
+                let meta = match std::fs::symlink_metadata(path) {
+                    Ok(m) => m,
+                    Err(e) if !must_exist && e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("checking {}", path.display()));
+                    }
+                };
+                if meta.file_type().is_symlink()
+                    || meta.uid() != owner
+                    || meta.permissions().mode() & 0o022 != 0
+                {
+                    anyhow::bail!("untrusted {} (wrong owner or permissions)", path.display());
+                }
+                Ok(())
+            };
+            if std::fs::symlink_metadata(&self.dir)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(false);
+            }
+            check(&self.dir, true)?;
+            for name in [ENROLLMENT_FILE, STATUS_FILE, POSTURE_FILE] {
+                check(&self.path(name), false)?;
+            }
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        Ok(self.dir.exists())
+    }
+
     pub fn read_file(&self, name: &str) -> Result<String> {
         let path = self.path(name);
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
     }
 }
 
+/// Largest state file read. They are small (a posture snapshot is a few
+/// KiB); the cap stops a planted file from exhausting memory in every
+/// reader, e.g. the tray in each user session.
+pub const MAX_STATE_FILE: u64 = 1024 * 1024;
+
 fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut text = String::new();
+    file.take(MAX_STATE_FILE + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if text.len() as u64 > MAX_STATE_FILE {
+        anyhow::bail!("{} is larger than {MAX_STATE_FILE} bytes", path.display());
     }
+    Ok(Some(
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+    ))
 }
 
 fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -261,6 +321,73 @@ mod tests {
         assert_eq!(mode(&dir.join(CA_FILE)), 0o644);
         assert_eq!(mode(&dir), 0o755);
         assert_eq!(store.read_file(IDENTITY_FILE).unwrap(), "rotated");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn me() -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        let probe = std::env::temp_dir().join(format!("samara-uid-{}", std::process::id()));
+        std::fs::write(&probe, "").unwrap();
+        let uid = std::fs::metadata(&probe).unwrap().uid();
+        std::fs::remove_file(probe).unwrap();
+        uid
+    }
+
+    #[test]
+    fn display_source_must_be_owned_and_not_writable_by_others() {
+        let dir = std::env::temp_dir().join(format!("samara-src-{}", std::process::id()));
+        let store = Store::new(dir.clone());
+        store.ensure_dir().unwrap();
+        store.save_status(&Status::default()).unwrap();
+        // Missing display files are fine; present ones are checked.
+        assert!(store.check_display_source(me()).unwrap());
+        // Wrong owner (the service account is someone else).
+        assert!(store.check_display_source(me().wrapping_add(1)).is_err());
+        // A group-writable file.
+        let status = dir.join(STATUS_FILE);
+        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(store.check_display_source(me()).is_err());
+        std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // A symlinked display file.
+        std::os::unix::fs::symlink(&status, dir.join(POSTURE_FILE)).unwrap();
+        assert!(store.check_display_source(me()).is_err());
+        std::fs::remove_file(dir.join(POSTURE_FILE)).unwrap();
+        // A world-writable directory.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(store.check_display_source(me()).is_err());
+        // A missing directory: nothing to show.
+        assert!(
+            !Store::new(dir.join("nope"))
+                .check_display_source(me())
+                .unwrap()
+        );
+        // A dangling symlink is not "missing".
+        std::os::unix::fs::symlink(dir.join("nope"), dir.join("dangling")).unwrap();
+        assert!(
+            Store::new(dir.join("dangling"))
+                .check_display_source(me())
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_state_files_are_refused() {
+        let dir = std::env::temp_dir().join(format!("samara-big-{}", std::process::id()));
+        let store = Store::new(dir.clone());
+        store.ensure_dir().unwrap();
+        let valid = toml::to_string(&Status {
+            policy_version: 7,
+            ..Default::default()
+        })
+        .unwrap();
+        // Valid TOML, so only the size can make it fail.
+        let big = format!("{valid}#{}", "x".repeat(MAX_STATE_FILE as usize));
+        store.write_file(STATUS_FILE, &big).unwrap();
+        let err = format!("{:#}", store.status().unwrap_err());
+        assert!(err.contains("larger than"), "{err}");
+        store.write_file(STATUS_FILE, &valid).unwrap();
+        assert_eq!(store.status().unwrap().policy_version, 7);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -33,8 +33,48 @@ checks don't count as needing attention. When the agent is out of sync, the
 verdict is marked "(as of last sync)". See [posture.md](posture.md).
 
 `In sync` means the last sync succeeded within 3 heartbeat intervals.
-Otherwise the readout says `Out of sync` and shows the last error. A tray and
-menu-bar indicator reading the same `status.toml` is planned.
+Otherwise the readout says `Out of sync` and shows the last error.
+
+## Menu bar and notification area
+
+`samara-tray` shows the same readout as an icon in the macOS menu bar or
+the Windows notification area. Click it for the details. The icon's colour
+and shape show the overall state:
+
+| Icon | Meaning |
+|---|---|
+| green disc | In sync and compliant |
+| amber ring | Needs a look: compliance unknown, stale or not evaluated, or local warnings |
+| red disc with a bar | Not compliant, or not syncing with the backend |
+| grey ring | Not enrolled, waiting for the first sync, or status unreadable |
+
+It is display-only. Every menu item is disabled, and there is no Quit,
+settings or any other action. It is not a running app as far as the user
+is concerned: on macOS it is an accessory process (no Dock icon, not in
+Cmd-Tab), and on Windows it has no window or taskbar button. It runs as the
+logged-in user, re-reads `enrollment.toml`, `status.toml` and
+`posture.toml` every 5 seconds, and never talks to the network or the
+service. Open menus update in place. `samara-tray --print` writes what it would show to stdout.
+
+Start it at login for every user:
+
+- **macOS:** install the binary root-owned at `/Library/Samara/samara-tray`
+  (not under `/usr/local`, which Homebrew may hand to a user) and
+  [`deploy/macos/io.github.palmatum.samara.tray.plist`](../deploy/macos/io.github.palmatum.samara.tray.plist)
+  to `/Library/LaunchAgents` (root:wheel, 0644). launchd starts one per GUI
+  login and restarts it after a crash.
+- **Windows:** install `samara-tray.exe` under `Program Files` and run
+  [`deploy/windows/install-tray.ps1`](../deploy/windows/install-tray.ps1)
+  elevated. It adds a quoted `HKLM\...\Run` entry, and refuses a binary
+  outside `Program Files`.
+
+Neither the binary nor any directory above it may be writable by users: it
+runs in every user's session.
+
+The tray only shows status the service demonstrably wrote. On macOS the data
+directory and display files must be owned by root, not symlinks, and not
+group- or world-writable; otherwise it shows "Status unavailable" with the
+reason. Files over 1 MiB are refused.
 
 ## Deployment
 
@@ -64,7 +104,7 @@ SAMARA_ENROLL_URL="$ENROLL_URL" samara-agent enroll
 |---|---|
 | `enroll <url>` | One-time setup |
 | `run` | Run the service in the foreground (service wrappers TBD) |
-| `status` | Read-only status readout |
+| `status` | Read-only status readout (also shown by `samara-tray`) |
 | `scan <path>` | Developer tool: run the DLP engine over a file |
 
 `--data-dir` / `SAMARA_DATA_DIR` overrides the data directory (development

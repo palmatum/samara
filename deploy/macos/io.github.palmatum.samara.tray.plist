@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SPDX-License-Identifier: AGPL-3.0-or-later
+  Samara menu-bar status indicator: one per logged-in GUI user.
+  Install to /Library/LaunchAgents (root:wheel, 0644). The binary, and
+  every directory above it, must be root-owned and not writable by anyone
+  else: this agent runs it in every user's session. /Library/Samara is
+  (unlike /usr/local, which Homebrew may hand to a user).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.palmatum.samara.tray</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Samara/samara-tray</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- Restart after a crash, not after a clean exit. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+</dict>
+</plist>

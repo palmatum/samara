@@ -1,0 +1,24 @@
+[package]
+name = "samara-tray"
+description = "Read-only Samara status indicator for the macOS menu bar and the Windows notification area"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+# tray-icon and tao need a newer toolchain than the rest of the workspace.
+rust-version = "1.92"
+
+[dependencies]
+samara-agent.workspace = true
+samara-common.workspace = true
+anyhow = "1.0.105"
+
+# The tray UI exists only on Windows and macOS. Elsewhere the binary is a
+# stub, so Linux builds and CI need no GTK.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = "0.28.0"
+tao = "0.38.0"
+
+[lints]
+workspace = true

@@ -34,7 +34,9 @@
      compliance policy (`compliance.rs`) and opens or resolves alerts
      ([posture.md](posture.md))
 3. **Status**: `samara-agent status` shows organization, sync state, last
-   sync, policy version, cert expiry, compliance, and device health.
+   sync, policy version, cert expiry, compliance, and device health. The
+   `samara-tray` helper shows the same readout in the macOS menu bar and
+   the Windows notification area (unprivileged, read-only, polls the files).
 
 ## Protocol
 
@@ -60,4 +62,3 @@ contract for the planned PostgreSQL store, where every multi-step check
 5. **Web admin console**.
 6. **Signed trust bundles** for root rotation; signed releases; agent
    self-update with pinned signing keys.
-7. Tray / menu-bar status indicator reading `status.toml`.
