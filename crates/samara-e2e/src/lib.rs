@@ -4,6 +4,8 @@
 //! Every boundary in docs/security/boundaries.md must have tests here that
 //! attempt to cross it illegitimately and assert that they fail.
 
+pub mod idp;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,7 +13,8 @@ use std::sync::Arc;
 use samara_agent::state::{self, Store as AgentStore};
 use samara_agent::transport::{self, ServerTarget};
 use samara_proto::v1::agent_service_client::AgentServiceClient;
-use samara_server::{App, pki, store};
+use samara_server::auth::{AdminEntry, Auth};
+use samara_server::{App, oidc, pki, store};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tonic::transport::Channel;
@@ -27,33 +30,75 @@ pub struct Server {
     pub pki_dir: PathBuf,
     /// On-disk database, for servers started with [`Server::start_persistent`].
     pub db: Option<PathBuf>,
+    /// The mock identity provider, for servers started with [`Server::start_sso`].
+    pub idp: Option<idp::Idp>,
+    opts: Options,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
     _tmp: TempDir,
 }
 
+/// How to start a test server.
+#[derive(Clone, Default)]
+pub struct Options {
+    pub persistent: bool,
+    /// SSO admins (enables the mock identity provider).
+    pub admins: Vec<AdminEntry>,
+    /// Admin listener TLS.
+    pub admin_tls: Option<Arc<rustls::ServerConfig>>,
+}
+
+/// The admin redirect URI registered with the mock provider. The in-process
+/// router doesn't care which host it is reached at.
+pub const REDIRECT_URI: &str = "http://localhost/auth/callback";
+
 impl Server {
     /// A server with an in-memory store.
     pub async fn start() -> Self {
-        Self::launch(TempDir::new().unwrap(), false).await
+        Self::start_with(Options::default()).await
     }
 
     /// A server whose store is a database file, so it can be restarted.
     pub async fn start_persistent() -> Self {
-        Self::launch(TempDir::new().unwrap(), true).await
+        Self::start_with(Options {
+            persistent: true,
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// A server with SSO through a mock identity provider.
+    pub async fn start_sso(admins: Vec<AdminEntry>) -> Self {
+        Self::start_with(Options {
+            admins,
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn start_with(opts: Options) -> Self {
+        Self::launch(TempDir::new().unwrap(), opts).await
     }
 
     /// Stop the server and start it again on the same PKI and database,
     /// on new ports.
     pub async fn restart(self) -> Self {
-        assert!(self.db.is_some(), "restart needs start_persistent");
+        let opts = self.opts.clone();
+        self.restart_with(opts).await
+    }
+
+    /// [`Server::restart`] with different options (the database is kept).
+    pub async fn restart_with(self, opts: Options) -> Self {
+        assert!(self.db.is_some(), "restart needs a persistent server");
+        assert!(opts.persistent, "restart_with must keep `persistent`");
         self.task.abort();
         let _ = self.task.await;
         let tmp = self._tmp;
         drop(self.app);
-        Self::launch(tmp, true).await
+        Self::launch(tmp, opts).await
     }
 
-    async fn launch(tmp: TempDir, persistent: bool) -> Self {
+    async fn launch(tmp: TempDir, opts: Options) -> Self {
+        let persistent = opts.persistent;
         let pki_dir = tmp.path().join("pki");
         if !pki_dir.exists() {
             pki::init_dev(&pki_dir, &[HOST.to_string()]).unwrap();
@@ -75,10 +120,28 @@ impl Server {
         let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let agent_addr = agent.local_addr().unwrap();
         let admin_addr = admin.local_addr().unwrap();
+        let (idp, settings) = if opts.admins.is_empty() {
+            (None, None)
+        } else {
+            let idp = idp::Idp::start(REDIRECT_URI).await;
+            let cfg = oidc::OidcConfig {
+                issuer: idp.issuer.clone(),
+                client_id: idp::CLIENT_ID.into(),
+                client_secret_file: None,
+                redirect_url: REDIRECT_URI.into(),
+                allowed_domain: Some(idp::DOMAIN.into()),
+                session_hours: 8,
+                idle_minutes: 60,
+            };
+            let settings = oidc::Settings::new(&cfg, idp::CLIENT_SECRET.into()).unwrap();
+            (Some(idp), Some(settings))
+        };
+        let auth = Auth::new(vec![store::token_hash(ADMIN_TOKEN)], &opts.admins, settings).unwrap();
         let app = App {
             store: Arc::new(store),
             pki: Arc::new(pki::Pki::load(&pki_dir).unwrap()),
-            admin_token_hashes: Arc::new(vec![store::token_hash(ADMIN_TOKEN)]),
+            auth: Arc::new(auth),
+            admin_tls: opts.admin_tls.clone(),
             agent_public_url: format!("https://{HOST}:{}", agent_addr.port()),
         };
         let task = tokio::spawn(samara_server::serve_on(app.clone(), agent, admin));
@@ -88,6 +151,8 @@ impl Server {
             admin_addr,
             pki_dir,
             db,
+            idp,
+            opts,
             task,
             _tmp: tmp,
         }
@@ -219,4 +284,126 @@ pub async fn admin_call(
         status,
         serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
     )
+}
+
+/// A minimal browser for the in-process admin router: keeps cookies set by
+/// the server (respecting `Max-Age=0`), sends them back, and can follow the
+/// SSO round trip through the mock provider.
+#[derive(Default, Clone)]
+pub struct Browser {
+    pub cookies: std::collections::BTreeMap<String, String>,
+}
+
+pub struct Page {
+    pub status: axum::http::StatusCode,
+    pub headers: axum::http::HeaderMap,
+    pub body: String,
+}
+
+impl Page {
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or(serde_json::Value::Null)
+    }
+
+    pub fn location(&self) -> String {
+        self.headers[axum::http::header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    pub fn set_cookies(&self) -> Vec<String> {
+        self.headers
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+impl Browser {
+    /// Send a request with this browser's cookies and extra headers.
+    pub async fn send(
+        &mut self,
+        server: &Server,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> Page {
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        let mut req = Request::builder().method(method).uri(uri);
+        if !self.cookies.is_empty() {
+            let c: Vec<String> = self
+                .cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            req = req.header(header::COOKIE, c.join("; "));
+        }
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let body = match body {
+            Some(b) => {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                Body::from(b.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = samara_server::admin::router(server.app.clone())
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = resp.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let page = Page {
+            status: parts.status,
+            headers: parts.headers,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        for c in page.set_cookies() {
+            let first = c.split(';').next().unwrap();
+            let (k, v) = first.split_once('=').unwrap();
+            if c.contains("Max-Age=0") {
+                self.cookies.remove(k);
+            } else {
+                self.cookies.insert(k.to_string(), v.to_string());
+            }
+        }
+        page
+    }
+
+    pub async fn get(&mut self, server: &Server, uri: &str) -> Page {
+        self.send(server, "GET", uri, &[], None).await
+    }
+
+    /// Start sign-in and pass through the provider. Returns the callback
+    /// path (with code and state) the provider redirected back to.
+    pub async fn to_provider_and_back(&mut self, server: &Server) -> Result<String, String> {
+        let start = self.get(server, "/auth/login").await;
+        assert_eq!(
+            start.status,
+            axum::http::StatusCode::SEE_OTHER,
+            "{}",
+            start.body
+        );
+        let back = server.idp.as_ref().unwrap().authorize(&start.location())?;
+        Ok(back.strip_prefix("http://localhost").unwrap().to_string())
+    }
+
+    /// The whole sign-in. Returns the callback page.
+    pub async fn sign_in(&mut self, server: &Server) -> Page {
+        let cb = self.to_provider_and_back(server).await.unwrap();
+        self.get(server, &cb).await
+    }
+
+    /// The CSRF token of the current session.
+    pub async fn csrf(&mut self, server: &Server) -> String {
+        let s = self.get(server, "/auth/session").await.json();
+        s["csrf"].as_str().unwrap().to_string()
+    }
 }

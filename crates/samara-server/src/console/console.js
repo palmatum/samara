@@ -6,8 +6,11 @@
 //   from endpoints). Text is only ever set with textContent / new Text();
 //   no HTML is ever built from strings.
 // * The admin token lives in this closure only: never in storage, cookies or
-//   URLs. Reloading the page forgets it.
-// * Read-only: the console only issues GET requests.
+//   URLs. Reloading the page forgets it. It is never sent with cookies.
+// * Single sign-on uses the server's HttpOnly session cookie, which this
+//   script can't read. The session's CSRF token (from /auth/session) is kept
+//   in this closure and sent only on sign-out.
+// * Read-only: the console issues GET requests, plus one POST to sign out.
 "use strict";
 (() => {
   const REFRESH_MS = 5000;
@@ -24,7 +27,8 @@
     warn: "Warn", not_applicable: "N/A", ignored: "Ignored", revoked: "Revoked",
   };
 
-  let token = null;
+  let token = null; // admin token, when signed in with one
+  let csrf = null; // CSRF token, when signed in through single sign-on
   let org = null;
   let selected = null;
   let timer = null;
@@ -61,18 +65,28 @@
 
   class AuthError extends Error {}
 
-  async function api(path) {
-    const resp = await fetch("/api/v1" + path, {
-      method: "GET",
-      headers: { Authorization: "Bearer " + token },
+  // The only place that talks to the network. With a token, cookies are
+  // never sent; without one, the session cookie is (same origin only).
+  // `background` marks automatic refreshes, which don't keep a sign-on
+  // session from idling out.
+  async function request(verb, path, background) {
+    const headers = {};
+    if (background) headers["X-Samara-Background"] = "1";
+    if (token) headers.Authorization = "Bearer " + token;
+    else if (csrf && verb !== "GET") headers["X-Samara-CSRF"] = csrf;
+    const resp = await fetch(path, {
+      method: verb,
+      headers,
       cache: "no-store",
-      credentials: "omit",
+      credentials: token ? "omit" : "same-origin",
       redirect: "error",
     });
     if (resp.status === 401) throw new AuthError("unauthorized");
     if (!resp.ok) throw new Error(path + ": HTTP " + resp.status);
-    return resp.json();
+    return resp.status === 204 ? null : resp.json();
   }
+
+  const api = (path, background) => request("GET", "/api/v1" + path, background);
 
   const enc = encodeURIComponent;
 
@@ -134,13 +148,13 @@
     fill($("alerts").tBodies[0], rows, 5, "No open alerts.");
   }
 
-  async function renderDetail(agents, g) {
+  async function renderDetail(agents, g, background) {
     const a = agents.find((x) => x.id === selected);
     if (!a) {
       $("detail").hidden = true;
       return;
     }
-    const ev = await api("/orgs/" + enc(org) + "/agents/" + enc(a.id) + "/compliance");
+    const ev = await api("/orgs/" + enc(org) + "/agents/" + enc(a.id) + "/compliance", background);
     if (g !== gen) return;
     $("detail-title").textContent = a.hostname || a.id;
     $("detail-meta").textContent =
@@ -163,36 +177,41 @@
     gen += 1;
     clearTimeout(timer);
     timer = null;
-    refresh(gen);
+    refresh(gen, false);
   }
 
-  async function refresh(g) {
+  // `background`: started by the timer rather than by the user.
+  async function refresh(g, background) {
     if (g !== gen) return;
     try {
       if (org) {
         const [agents, alerts] = await Promise.all([
-          api("/orgs/" + enc(org) + "/agents"),
-          api("/orgs/" + enc(org) + "/alerts?status=open"),
+          api("/orgs/" + enc(org) + "/agents", background),
+          api("/orgs/" + enc(org) + "/alerts?status=open", background),
         ]);
         if (g !== gen) return;
         renderAgents(agents);
         renderAlerts(alerts);
-        await renderDetail(agents, g);
+        await renderDetail(agents, g, background);
         if (g !== gen) return;
       }
       $("updated").textContent = "Updated " + new Date().toLocaleTimeString();
     } catch (e) {
       if (g !== gen) return;
-      if (e instanceof AuthError) return signOut("Token rejected.");
+      if (e instanceof AuthError) return signOut(rejected());
       $("updated").textContent = "Update failed: " + e.message;
     }
-    timer = setTimeout(() => refresh(g), REFRESH_MS);
+    timer = setTimeout(() => refresh(g, true), REFRESH_MS);
   }
 
-  async function signIn(t) {
+  const rejected = () => (token ? "Token rejected." : "Session ended. Sign in again.");
+
+  // `t` is an admin token, or null for an existing single sign-on session.
+  async function signIn(t, sessionCsrf) {
     gen += 1;
     const g = gen;
     token = t;
+    csrf = sessionCsrf || null;
     try {
       const orgs = await api("/orgs");
       if (g !== gen) return;
@@ -210,7 +229,7 @@
       restart();
     } catch (e) {
       if (g !== gen) return;
-      signOut(e instanceof AuthError ? "Token rejected." : "Sign-in failed: " + e.message);
+      signOut(e instanceof AuthError ? rejected() : "Sign-in failed: " + e.message);
     }
   }
 
@@ -219,6 +238,7 @@
     clearTimeout(timer);
     timer = null;
     token = null;
+    csrf = null;
     org = null;
     selected = null;
     // Forget everything the last session showed.
@@ -247,6 +267,21 @@
       selected = null;
       restart();
     });
-    $("logout").addEventListener("click", () => signOut(""));
+    $("logout").addEventListener("click", async () => {
+      // A session is ended on the server; a token is just forgotten.
+      if (csrf) {
+        try {
+          await request("POST", "/auth/logout");
+        } catch (e) {
+          return signOut("Sign-out failed: " + e.message);
+        }
+      }
+      signOut("");
+    });
+    // Resume a single sign-on session, or offer one if it is configured.
+    request("GET", "/auth/session").then((s) => {
+      $("sso").hidden = !s.sso;
+      if (s.signed_in && !token) signIn(null, s.csrf);
+    }).catch(() => {});
   });
 })();

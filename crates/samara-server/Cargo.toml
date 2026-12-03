@@ -31,6 +31,17 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 toml = "1.2.3"
 prost = "0.14.6"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+ring = "0.17.14"
+base64 = "0.22.1"
+url = "2.5.9"
+# Server only: the OIDC client verifies the identity provider against
+# Mozilla's roots. The agent must never use public roots (deny.toml).
+webpki-roots = "1.0.12"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+hyper = { version = "1.13.0", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "service", "http1"] }
+http-body-util = "0.1.5"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }

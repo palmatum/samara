@@ -3,11 +3,11 @@
 ```text
                        ┌──────────────────────── samara-server ────────────────────────┐
  samara-agent          │                                                               │
- ┌───────────────┐     │  agent listener :8443          admin listener 127.0.0.1:8080  │
- │ collectors    │     │  gRPC, TLS 1.3, mTLS            REST/JSON, bearer auth         │
+ ┌───────────────┐     │  agent listener :8443          admin listener (TLS optional)  │
+ │ collectors    │     │  gRPC, TLS 1.3, mTLS            REST/JSON, token or OIDC SSO   │
  │ DLP engine    │◄───►│  ┌──────────────┐              ┌─────────────────┐            │
  │ sync loop     │     │  │ grpc.rs      │              │ admin.rs        │◄── admins  │
- │ identity.pem  │     │  │ authenticate │              │ require_admin   │            │
+ │ identity.pem  │     │  │ authenticate │              │ authorize (RBAC)│            │
  │ roots.pem     │     │  └──────┬───────┘              └────────┬────────┘            │
  └───────────────┘     │         └──────────► store.rs ◄─────────┘                     │
                        │                      (orgs, tokens, agents, policy, events,   │
@@ -59,13 +59,13 @@ process.
 
 1. **Native sensors**: Windows ETW + minifilter + WFP; macOS Endpoint Security
    + Network Extension (see `crates/samara-agent/src/collectors/mod.rs`).
-2. **Admin hardening**: TLS, OIDC + MFA, per-org RBAC, append-only audit log
-   (boundary B4 gaps).
+2. **Admin hardening**: TLS, OIDC SSO and per-org roles done. Next: an
+   append-only audit log (boundary B4 gaps).
 3. **Storage**: SQLite persistence done. Next: a PostgreSQL backend for
    multiple server processes, retention policies, encryption at rest.
 4. **Detection engine** on the server; alert routing (webhook, SIEM, email).
 5. **Web admin console**: read-only dashboard done (devices, checks,
    alerts). Next: admin actions (enrollment URLs, compliance rules,
-   acknowledge, revoke), which need SSO first.
+   acknowledge, revoke), on the SSO session with its CSRF token.
 6. **Signed trust bundles** for root rotation; signed releases; agent
    self-update with pinned signing keys.
