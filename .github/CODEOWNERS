@@ -1,16 +1,18 @@
 # Every change requires security review (docs/security/review-process.md).
-# Replace with a team (e.g. @palmatum/security) once the org has one.
-*                                   @palmatum
+# An org can't own code: use a user, or a team (e.g. @palmatum/security)
+# once the org has one.
+*                                   @nkavassalis
 
-# Boundary-critical paths: branch protection should require 2 approvals here.
-/crates/samara-agent/src/transport.rs  @palmatum
-/crates/samara-agent/src/enroll.rs     @palmatum
-/crates/samara-agent/src/identity.rs   @palmatum
-/crates/samara-server/src/pki.rs       @palmatum
-/crates/samara-server/src/grpc.rs      @palmatum
-/crates/samara-server/src/admin.rs     @palmatum
-/crates/samara-e2e/                    @palmatum
-/proto/                                @palmatum
-/.github/                              @palmatum
-/deny.toml                             @palmatum
-/docs/security/                        @palmatum
+# Boundary-critical paths: require 2 approvals here once there are two
+# maintainers.
+/crates/samara-agent/src/transport.rs  @nkavassalis
+/crates/samara-agent/src/enroll.rs     @nkavassalis
+/crates/samara-agent/src/identity.rs   @nkavassalis
+/crates/samara-server/src/pki.rs       @nkavassalis
+/crates/samara-server/src/grpc.rs      @nkavassalis
+/crates/samara-server/src/admin.rs     @nkavassalis
+/crates/samara-e2e/                    @nkavassalis
+/proto/                                @nkavassalis
+/.github/                              @nkavassalis
+/deny.toml                             @nkavassalis
+/docs/security/                        @nkavassalis
