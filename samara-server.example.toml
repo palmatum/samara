@@ -53,8 +53,9 @@ admin_token_sha256 = []
 # Who may sign in, and with which role. Matched on the verified email the
 # provider asserts (case-insensitive). Roles, each including the ones before:
 #   viewer        read everything in its organizations
-#   operator      + enrollment tokens, acknowledging alerts, revoking agents
-#   policy_admin  + policy and compliance rules
+#   operator      + enrollment tokens, acknowledging and resolving alerts,
+#                   revoking agents
+#   policy_admin  + policy, compliance and detection rules
 #   owner         + creating organizations; always all organizations
 # `orgs` limits a non-owner to those organization ids; omit it for all.
 # [[admins]]
@@ -65,3 +66,34 @@ admin_token_sha256 = []
 # email = "helpdesk@example.com"
 # role = "operator"
 # orgs = ["0b7c...org id..."]
+
+# Alert notifications: every alert that opens (and, unless resolved =
+# false, resolves) is posted to each destination. Only defined here, never
+# through the admin API. https:// only (http:// to localhost for testing).
+# Secrets live in files (mode 0600), never in this file: url_file instead
+# of url when the URL itself is a credential. Delivery is in
+# order, at least once, retried for up to a day; see
+# docs/security/boundaries.md (B11).
+#
+# A webhook receiving JSON, signed with HMAC-SHA256: verify the
+# x-samara-signature header ("t=<ms>,v1=<hex>" over "<t>.<body>").
+# [[notify]]
+# name = "soc"                         # a-z, 0-9, _ and -; keys the cursor
+# url = "https://soc.example.com/hooks/samara"
+# secret_file = "/etc/samara/soc-hook-secret"
+# min_severity = "high"                # info, low, medium (default), high, critical
+# # orgs = ["0b7c...org id..."]        # only these organizations (default all)
+# # ca_file = "/etc/samara/soc-ca.pem" # trust only this CA
+#
+# A Slack incoming webhook. Its URL is a credential: keep it in a file.
+# [[notify]]
+# name = "chat"
+# url_file = "/etc/samara/slack-webhook-url"
+# format = "slack"
+# resolved = false
+#
+# [[notify]]
+# name = "siem"
+# url = "https://splunk.example.com:8088/services/collector/event"
+# format = "splunk"
+# authorization_file = "/etc/samara/splunk-hec"  # contains: Splunk <token>

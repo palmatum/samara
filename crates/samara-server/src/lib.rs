@@ -10,7 +10,10 @@
 pub mod admin;
 pub mod auth;
 pub mod compliance;
+pub mod detect;
 pub mod grpc;
+pub mod http;
+pub mod notify;
 pub mod oidc;
 pub mod pki;
 pub mod posture;
@@ -49,6 +52,9 @@ pub struct Config {
     /// Who may sign in with SSO, and with what role.
     #[serde(default)]
     pub admins: Vec<auth::AdminEntry>,
+    /// Where alerts are sent as they open and resolve (boundary B11).
+    #[serde(default)]
+    pub notify: Vec<notify::DestinationConfig>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +79,8 @@ pub struct App {
     /// Set when the admin listener serves HTTPS.
     pub admin_tls: Option<Arc<rustls::ServerConfig>>,
     pub agent_public_url: String,
+    /// Alert notification destinations, from the config file only.
+    pub notify: Arc<Vec<notify::Destination>>,
 }
 
 impl App {
@@ -100,12 +108,14 @@ impl App {
             .as_ref()
             .map(|t| load_admin_tls(&t.cert, &t.key))
             .transpose()?;
+        let notify = Arc::new(notify::destinations(&cfg.notify)?);
         Ok(Self {
             store: Arc::new(store::Store::open(&cfg.database)?),
             pki: Arc::new(pki::Pki::load(&cfg.pki_dir)?),
             auth: Arc::new(auth),
             admin_tls,
             agent_public_url: cfg.agent_public_url.clone(),
+            notify,
         })
     }
 }
@@ -167,6 +177,8 @@ pub async fn serve(cfg: &Config) -> Result<()> {
 
 /// Serve on pre-bound listeners (used by `serve` and the e2e tests).
 pub async fn serve_on(app: App, agent: TcpListener, admin: TcpListener) -> Result<()> {
+    // Stopped when this future is dropped or returns.
+    let _workers = notify::spawn(app.store.clone(), app.notify.clone());
     tokio::select! {
         r = serve_agents(app.clone(), agent) => r.context("agent listener"),
         r = serve_admin(app, admin) => r.context("admin listener"),

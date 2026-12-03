@@ -47,7 +47,7 @@ const failures = [];
 // Tags the console itself creates. Anything else in the page is injected markup.
 const ALLOWED_TAGS = ["header", "strong", "span", "label", "select", "option", "button", "main",
   "section", "h1", "h2", "p", "form", "input", "div", "table", "thead", "tbody", "tr", "th",
-  "td", "footer", "small", "script", "a", "textarea"];
+  "td", "footer", "small", "script", "a", "textarea", "code"];
 const check = (ok, what) => { if (!ok) failures.push(what); console.log((ok ? "ok   " : "FAIL ") + what); };
 try {
   const wsUrl = await new Promise((resolve, reject) => {
@@ -115,8 +115,8 @@ try {
     ["check title", "#checks tbody td:nth-child(1)"],
     ["check detail", "#checks tbody td:nth-child(5)"],
     ["alert host", "#alerts tbody td:nth-child(2)"],
-    ["alert title", "#alerts tbody td:nth-child(3)"],
-    ["alert detail", "#alerts tbody td:nth-child(5)"],
+    ["alert title", "#alerts tbody td:nth-child(4)"],
+    ["alert detail", "#alerts tbody td:nth-child(6)"],
   ]) {
     const text = await textOf(sel);
     const missing = fx.payloads.filter((p) => !text.includes(p));
@@ -147,15 +147,28 @@ try {
   check(await evaluate(`!document.getElementById("new-org").hidden
     && !document.getElementById("enroll-controls").hidden
     && !document.getElementById("compliance").hidden
+    && !document.getElementById("detections").hidden
     && !document.getElementById("revoke-agent").hidden`), "owner sees every admin control");
 
-  const ackButtons = () => evaluate(`document.querySelectorAll("#alerts tbody button").length`);
-  const unacked = await ackButtons();
-  check(await click("#alerts tbody button"), "acknowledge button shown");
+  const buttons = (label) => evaluate(`[...document.querySelectorAll("#alerts tbody button")]
+    .filter((b) => b.textContent === ${JSON.stringify(label)}).length`);
+  const clickLabel = (label) => evaluate(`(() => { const b = [...document.querySelectorAll("#alerts tbody button")]
+    .find((b) => b.textContent === ${JSON.stringify(label)} && !b.disabled);
+    if (!b) return false; b.click(); return true; })()`);
+  const unacked = await buttons("Acknowledge");
+  check(await clickLabel("Acknowledge"), "acknowledge button shown");
   await sleep(1500);
   check(await text("action-status") === "Alert acknowledged.", "alert acknowledged");
-  check(await evaluate(`[...document.querySelectorAll("#alerts tbody td")].some((t) => t.textContent === "Acknowledged")`)
-    && await ackButtons() === unacked - 1, "acknowledged alert has no button");
+  check(await evaluate(`[...document.querySelectorAll("#alerts tbody td span")].some((t) => t.textContent === "Acknowledged")`)
+    && await buttons("Acknowledge") === unacked - 1, "acknowledged alert has no button");
+  // Only the detection alert can be resolved by hand, not posture alerts.
+  check(await buttons("Resolve") === 1, "resolve shown only for the detection alert");
+  check(await evaluate(`[...document.querySelectorAll("#alerts tbody td")].some((t) => t.textContent === "Detection")`),
+    "detection alert labelled");
+  check(await clickLabel("Resolve"), "resolve button shown");
+  await sleep(1500);
+  check(await text("action-status") === "Alert resolved." && await buttons("Resolve") === 0,
+    "detection alert resolved");
 
   await evaluate(`document.getElementById("enroll-uses").value = "2"; true`);
   check(await click("#enroll-create"), "enrollment button shown");
@@ -200,6 +213,23 @@ try {
   const saved = await text("compliance-msg");
   check(saved.startsWith("Saved as version"), "compliance rules saved" + (saved.startsWith("Saved") ? "" : ": " + saved + " / " + await text("action-status")));
 
+  check((await evaluate(`document.getElementById("detections-json").value`)).includes('"rules"'),
+    "detection rules loaded");
+  check((await text("detections-builtin")).includes("shadow_copy_deletion (critical)"),
+    "built-in detection rules listed");
+  await evaluate(`document.getElementById("detections-json").value =
+    JSON.stringify({ rules: [{ id: "x", title: "t", severity: "high", process: { executable: ["a*b"] } }] }); true`);
+  await click("#detections-save");
+  await sleep(1500);
+  check((await text("action-status")).startsWith("Failed: HTTP 422"), "invalid detection rule refused");
+  await evaluate(`document.getElementById("detections-json").value =
+    JSON.stringify({ disabled_builtin: ["certutil_download"], rules: [{ id: "ncat", title: "Netcat",
+      severity: "medium", process: { executable: ["*/ncat"] } }] }); true`);
+  await click("#detections-save");
+  await sleep(1500);
+  const savedD = await text("detections-msg");
+  check(savedD === "Saved as version 1.", "detection rules saved" + (savedD ? ": " + savedD : ""));
+
   await evaluate(`window.confirm = () => true; true`);
   check(await click("#revoke-agent"), "revoke device button shown");
   await sleep(1500);
@@ -220,7 +250,8 @@ try {
   const actions = await evaluate(`[...document.querySelectorAll("#audit tbody td:nth-child(3)")].map((t) => t.textContent)`);
   for (const a of ["POST /orgs/{org}/alerts/{id}/acknowledge", "POST /orgs/{org}/enrollment-tokens",
     "POST /orgs/{org}/enrollment-tokens/{id}/revoke", "PUT /orgs/{org}/compliance",
-    "POST /orgs/{org}/agents/{id}/revoke"]) {
+    "POST /orgs/{org}/agents/{id}/revoke", "POST /orgs/{org}/alerts/{id}/resolve",
+    "PUT /orgs/{org}/detections"]) {
     check(actions.includes(a), "audit log shows " + a);
   }
   check(await evaluate(`document.getElementById("enroll-url").value === ""
@@ -241,7 +272,9 @@ try {
   check(await evaluate(`document.querySelectorAll("#agents tr td, #alerts tr td, #checks tr td, #tokens tr td, #audit tr td, #org option").length === 0
     && document.getElementById("tiles").childElementCount === 0
     && document.getElementById("enroll-url").value === ""
-    && document.getElementById("compliance-json").value === ""`), "sign out clears the dashboard");
+    && document.getElementById("compliance-json").value === ""
+    && document.getElementById("detections-json").value === ""
+    && document.getElementById("detections-builtin").textContent === ""`), "sign out clears the dashboard");
   const before = events.filter((e) => e.method === "Network.requestWillBeSent").length;
   await sleep(6000);
   const after = events.filter((e) => e.method === "Network.requestWillBeSent").length;

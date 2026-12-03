@@ -431,6 +431,20 @@ async fn roles_gate_every_mutation() {
         ),
         (
             "POST",
+            format!("/api/v1/orgs/{o}/alerts/none/resolve"),
+            None,
+            Role::Operator,
+            404,
+        ),
+        (
+            "PUT",
+            format!("/api/v1/orgs/{o}/detections"),
+            Some(json!({"rules": []})),
+            Role::PolicyAdmin,
+            200,
+        ),
+        (
+            "POST",
             format!("/api/v1/orgs/{o}/agents/{agent_id}/revoke"),
             None,
             Role::Operator,
@@ -445,6 +459,7 @@ async fn roles_gate_every_mutation() {
         format!("/api/v1/orgs/{o}/events"),
         format!("/api/v1/orgs/{o}/policy"),
         format!("/api/v1/orgs/{o}/compliance"),
+        format!("/api/v1/orgs/{o}/detections"),
         format!("/api/v1/orgs/{o}/agents/{agent_id}/compliance"),
     ];
     // No posture reported yet: the handler's 404, past the gate.

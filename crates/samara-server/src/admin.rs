@@ -66,6 +66,11 @@ pub fn router(state: AdminState) -> Router {
             "/orgs/{org}/alerts/{id}/acknowledge",
             post(acknowledge_alert),
         )
+        .route("/orgs/{org}/alerts/{id}/resolve", post(resolve_alert))
+        .route(
+            "/orgs/{org}/detections",
+            get(get_detections).put(put_detections),
+        )
         .route("/orgs/{org}/policy", get(get_policy).put(put_policy))
         .route("/orgs/{org}/events", get(list_events))
         .route("/orgs/{org}/audit", get(org_audit))
@@ -997,6 +1002,55 @@ async fn acknowledge_alert(
     done(found)
 }
 
+/// Close a detection or DLP alert (they don't resolve themselves). Posture
+/// alerts close only when the device passes again: 409.
+async fn resolve_alert(
+    State(s): State<AdminState>,
+    Path((org, id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    use crate::store::Resolve;
+    match s.store.resolve_alert(&org, &id, samara_common::now_ms())? {
+        Resolve::Resolved | Resolve::AlreadyResolved => Ok(StatusCode::NO_CONTENT),
+        Resolve::NotFound => Err(StatusCode::NOT_FOUND.into()),
+        Resolve::SelfResolving => Err((
+            StatusCode::CONFLICT,
+            "posture alerts resolve when the device passes the check".to_string(),
+        )
+            .into()),
+    }
+}
+
+async fn get_detections(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    require_org(&s, &org)?;
+    let policy = s.store.detection(&org)?;
+    Ok(Json(serde_json::json!({
+        "policy": policy,
+        "builtin": &*crate::detect::BUILTIN,
+    })))
+}
+
+async fn put_detections(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+    Json(policy): Json<crate::detect::DetectionPolicy>,
+) -> Result<Response, ApiError> {
+    policy
+        .validate()
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let version = s
+        .store
+        .set_detection(&org, policy)?
+        .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
+    Ok(with_audit(
+        Json(serde_json::json!({ "version": version })).into_response(),
+        None,
+        serde_json::json!({ "version": version }),
+    ))
+}
+
 async fn get_posture(
     State(s): State<AdminState>,
     Path((org, id)): Path<(String, String)>,
@@ -1298,9 +1352,11 @@ mod console_tests {
                 "\"post\", \"/orgs\", { name })",
                 "\"post\", \"/orgs/\" + enc(o) + \"/agents/\" + enc(id) + \"/revoke\")",
                 "\"post\", \"/orgs/\" + enc(o) + \"/alerts/\" + enc(a.id) + \"/acknowledge\")",
+                "\"post\", \"/orgs/\" + enc(o) + \"/alerts/\" + enc(a.id) + \"/resolve\")",
                 "\"post\", \"/orgs/\" + enc(o) + \"/enrollment-tokens\", body)",
                 "\"post\", \"/orgs/\" + enc(o) + \"/enrollment-tokens/\" + enc(t.id) + \"/revoke\")",
                 "\"put\", \"/orgs/\" + enc(o) + \"/compliance\", policy)",
+                "\"put\", \"/orgs/\" + enc(o) + \"/detections\", rules)",
             ]
         );
         // In session mode every write carries the CSRF token (the server
