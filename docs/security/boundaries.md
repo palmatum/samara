@@ -169,29 +169,109 @@ privileged identity.
 ## B4: Admin API
 
 **Threat:** an unauthenticated or under-privileged party changes policy,
-revokes agents, mints enrollment tokens, or reads telemetry.
+revokes agents, mints enrollment tokens, or reads telemetry. Includes
+forged or replayed sign-ins, CSRF against a signed-in admin, and an admin
+scoped to one organization reaching another.
 
 **Controls**
-- **Deny by default:** every `/api/*` route sits behind `require_admin`.
-  The only public routes are `/healthz` and the web console's three static
-  files (`/`, `/console.js`, `/console.css`), which contain no data. A test
-  calls every `/api` route without a token. Another probes the paths a
-  scanner would try, so a new public route has to be added there
-  deliberately; a router can't be fully enumerated. A third checks the
-  static files carry no tenant data.
-- **Web console (read-only).** It reads the API with a bearer token the
-  user types in. The token is held in a JavaScript closure only: never in
-  storage, cookies or URLs, and requests use `credentials: "omit"`. With no
-  ambient credentials there is nothing for CSRF to ride on, and the API
-  sends no CORS headers, so other origins can't read responses. The console
-  only issues GETs. Endpoint-controlled strings (hostnames, OS versions,
-  check titles and details) are rendered only as text nodes, never parsed
-  as HTML. The token field is a CSS-masked text input, not
-  `type="password"`, so browsers don't offer to save it in a (possibly
-  cloud-synced) password manager. Each refresh carries a generation number:
-  a response that comes back after an org switch or sign-out is dropped,
-  so it can't show the wrong org's data or restart polling. Sign-out also
-  clears everything the dashboard showed.
+- **Deny by default:** every `/api/*` route sits behind `authorize`, and
+  every route needs an entry in the central `auth::required_role` table:
+  a route missing from it gets 403 even for owners. The public routes are
+  `/healthz`, the web console's three static files (`/`, `/console.js`,
+  `/console.css`, no data) and the sign-in routes `/auth/login`,
+  `/auth/callback`, `/auth/session` and `POST /auth/logout`. Without SSO
+  configured, login and callback are 404 and `/auth/session` only says
+  `{"signed_in": false, "sso": false}`. A test calls every `/api` route
+  without credentials. Another probes the paths a scanner would try, so a
+  new public route has to be added there deliberately; a router can't be
+  fully enumerated. A third checks the static files carry no tenant data.
+- **Two ways in.** (1) Static admin tokens, configured only as SHA-256
+  hashes, compared in constant time across all hashes, exact `Bearer`
+  scheme only. A token acts as a global owner (break-glass and
+  automation). (2) OpenID Connect single sign-on (`[oidc]`) for people,
+  with a role per person (`[[admins]]`). The server refuses to start with
+  neither, with admins but no `[oidc]`, or with `[oidc]` but no admins. If
+  an `Authorization` header is present it alone decides: a wrong token is
+  401 even alongside a valid session cookie.
+- **Sign-in (authorization code flow).** `/auth/login` creates a pending
+  login with a random `state`, `nonce` and PKCE verifier (S256), and a
+  random binding value set as the `__Host-samara_login` cookie (Secure,
+  HttpOnly, SameSite=Lax, 10 minutes). The callback needs the `state` and
+  the matching binding cookie, which defeats login CSRF (an attacker can't
+  make a victim's browser finish the attacker's sign-in). Pending logins
+  are single use, expire after 10 minutes and are capped at 1024 (oldest
+  dropped first). The code
+  is redeemed with the client secret and the verifier, so a code stolen
+  from another sign-in is useless. The client secret is read from a 0600
+  file or the `SAMARA_OIDC_CLIENT_SECRET` environment variable, never from
+  the config file.
+- **ID token validation** (`oidc.rs`, our own code on `ring`, no JWT
+  library): RS256 and ES256 only (no `none`, no HMAC, so no key
+  confusion); the JWK's type and declared `alg` must match the header; a
+  `kid` is required; tokens with `crit` headers or over 16 KiB are
+  refused. Claims: exact `iss`; `aud` contains the client id, and with
+  several audiences `azp` must be the client; `exp`, `nbf` and `iat` with
+  60 s skew, and `iat` no older than 10 minutes; the `nonce` matches
+  (constant time); `email_verified` is the boolean `true`; `hd` equals
+  `allowed_domain` when set (Google Workspace: a personal Google account
+  with an allowlisted address has no `hd`). With Google as the issuer,
+  `allowed_domain` is required: the server refuses to start without it. The email is then looked up
+  in `[[admins]]` case-insensitively. The provider's discovery document
+  must name the configured issuer. Metadata and keys (JWKS) are cached
+  for an hour, keys refetched on an unknown `kid` at most once a minute,
+  and a failed metadata fetch makes sign-ins fail fast for 15 s instead
+  of each waiting on the provider. The client secret is redacted from
+  `Debug` output.
+- **Talking to the provider:** a minimal HTTPS client with the public web
+  roots (`webpki-roots`, allowed for the server only in `deny.toml`), no
+  redirects, 10 s timeout, 256 KiB response limit. Provider URLs must be
+  `https`, except loopback for tests.
+- **Sessions** are server-side: the browser holds a random 256-bit id in
+  `__Host-samara_session` (Secure, HttpOnly, SameSite=Strict, Path=/); the
+  server keeps only its SHA-256. Sessions end after `idle_minutes`
+  (default 60) without use and after `session_hours` (default 8) in any
+  case, and on sign-out, which removes them on the server. The console's
+  automatic refreshes carry `X-Samara-Background` and don't count as use,
+  so an unattended console still idles out (`/auth/session` reports
+  `idle_seconds_left`). At most 1024
+  live sessions. The callback answers with a page that moves on to the
+  console, so the Strict cookie is first sent on a same-site navigation.
+- **CSRF:** every session request other than GET/HEAD needs the session's
+  CSRF token in `X-Samara-CSRF` (constant-time compare), and is refused if
+  the browser says `Sec-Fetch-Site` is anything but `same-origin`. The
+  Strict cookie is a second layer. Bearer-token requests need no CSRF
+  token, since browsers never attach them on their own. The API sends no
+  CORS headers, so other origins can't read `/auth/session` (where the
+  console gets the CSRF token).
+- **Roles,** each including the ones before: `viewer` (read),
+  `operator` (enrollment tokens, acknowledging alerts, revoking agents),
+  `policy_admin` (policy and compliance rules), `owner` (creating
+  organizations). Owners are always global; other roles may be limited to
+  organization ids with `orgs`. An organization outside the admin's scope
+  answers 404 like an unknown one, and the organization list is filtered.
+- **TLS on the admin listener** (`[admin_tls]`): rustls with TLS 1.3 and
+  1.2, HTTP/1.1 only (HTTP/2 isn't offered). Connection limits
+  (`admin::ConnLimits`): 10 s for the handshake and 10 s for request
+  headers; a connection with no bytes moving for 30 s is closed (that
+  includes idle keep-alive); every connection ends after 10 minutes; at
+  most 32 connections per client address and 512 in total. HSTS is sent
+  only when TLS is on. The listener **refuses a non-loopback address
+  without TLS**.
+- **Web console.** It reads the API with either a bearer token the user
+  types in or the SSO session. The token is held in a JavaScript closure
+  only: never in storage, cookies or URLs, and token requests use
+  `credentials: "omit"`, so the token and the session cookie are never
+  sent together. In session mode it uses `credentials: "same-origin"` and
+  keeps the CSRF token in the closure. It issues GETs plus one POST, to
+  sign out. Endpoint-controlled strings (hostnames, OS versions, check
+  titles and details) are rendered only as text nodes, never parsed as
+  HTML. The page's one link is the sign-on link to `/auth/login`. The
+  token field is a CSS-masked text input, not `type="password"`, so
+  browsers don't offer to save it in a (possibly cloud-synced) password
+  manager. Each refresh carries a generation number: a response that
+  comes back after an org switch or sign-out is dropped, so it can't show
+  the wrong org's data or restart polling. Sign-out also clears
+  everything the dashboard showed.
 - **Browser hardening on every admin response:** a CSP of
   `default-src 'none'` with scripts, styles and fetches from this origin
   only (no inline code, no eval), `frame-ancestors 'none'` and
@@ -204,14 +284,10 @@ revokes agents, mints enrollment tokens, or reads telemetry.
   An injection bug therefore can't run script. It could still inject inert
   markup (for example a misleading link) in browsers without Trusted Types,
   which is why rendering stays text-only.
-- Admin tokens are configured only as SHA-256 hashes. Comparison is
-  constant-time across all configured hashes. Only the exact `Bearer` scheme
-  is accepted.
-- The listener **refuses to bind to a non-loopback address**, because it has
-  no TLS yet. Remote access must go through an authenticating TLS reverse
-  proxy.
-- The server refuses to start with no admin token configured.
-- Mutations are logged with an `audit:` prefix.
+- **Audit:** every mutation is logged as `audit: admin request` with who
+  (token or email), method, path and status; sign-ins, refused sign-ins
+  (with the reason, server-side only) and sign-outs are logged too. Error
+  pages shown to the browser are generic.
 - Policy input is validated. Unknown actions and severities are rejected,
   and the server assigns policy versions.
 - Posture, compliance and alert routes (`/agents/{id}/posture`,
@@ -223,23 +299,68 @@ revokes agents, mints enrollment tokens, or reads telemetry.
   unknown platforms, invalid or duplicate rules, and out-of-range thresholds
   are rejected with 422. Rules naming a check no agent reports are accepted
   but returned as `warnings`, so a typo'd check id is visible.
-  Policy changes and alert acknowledgements are audit-logged.
 
-**Code:** `crates/samara-server/src/admin.rs`.
+**Code:** `crates/samara-server/src/admin.rs`, `auth.rs`, `oidc.rs`.
 
-**Tests:** `samara-e2e/tests/admin_api.rs` (including
+**Tests:** `samara-e2e/tests/admin_sso.rs`, against a mock provider
+(`samara-e2e/src/idp.rs`) that checks client authentication, redirect URI,
+single-use codes and PKCE like a real one:
+- sign-in sets hardened cookies, sign-out ends the session server-side
+  (`sign_in_session_and_sign_out`);
+- wrong issuer, audience, nonce, missing nonce, expired, foreign key,
+  unknown `kid`, `alg: none`, a payload modified to escalate a viewer to
+  owner, and HS256 signed with the client secret are all refused
+  (`forged_or_wrong_id_tokens_are_refused`);
+- unverified email, wrong or missing `hd`, an account not in `[[admins]]`
+  (`only_verified_allowlisted_accounts_in_the_domain_get_in`);
+- login CSRF, another browser's binding cookie, replayed callbacks, code
+  injection across sign-ins, unknown or missing state, provider errors
+  (`login_csrf_replay_and_code_injection_are_refused`);
+- a discovery document naming another issuer;
+- missing, wrong or empty CSRF tokens, `Sec-Fetch-Site: cross-site` and
+  `same-site`, CSRF on sign-out, and no fallback from a bad bearer token
+  to the cookie (`session_mutations_need_the_csrf_token`);
+- each role against every mutating route (`roles_gate_every_mutation`),
+  and a request missing from the role table refused even for an owner
+  (`unclassified_requests_are_refused_even_for_owners`);
+- a scoped admin sees only its organizations and gets 404 for others
+  (`scoped_admins_see_and_change_only_their_orgs`);
+- TLS: HTTPS with HSTS, plain HTTP and untrusted clients get nothing, no
+  HSTS without TLS (`admin_listener_serves_tls_with_hsts`);
+- connections can't be held: no HTTP/2, no handshake, idle after the
+  handshake, headers trickled in, idle keep-alive, a stalled request body
+  and a busy connection
+  past its lifetime are all closed (`admin_tls_connections_cant_be_held_open`),
+  and one address can't take more than its share
+  (`one_address_cant_take_every_admin_connection`);
+- background refreshes don't extend a session
+  (`background_refreshes_dont_keep_a_session_alive`);
+- a failed provider lookup is cached (in
+  `provider_metadata_must_name_the_configured_issuer`).
+
+Unit tests in `oidc.rs` (an RS256 vector and tampering, the algorithm
+allowlist, malformed tokens, a table of claim failures, URL and secret file
+rules, PKCE) and `auth.rs` (config validation, the role table including
+unknown routes, session idle and absolute expiry, caps, single-use logins,
+cookie parsing with duplicates).
+
+Also `samara-e2e/tests/admin_api.rs` (including
 `org_names_with_control_characters_are_rejected`,
 `only_healthz_and_console_files_are_public`,
+`admin_listener_refuses_non_loopback_without_tls`,
 `console_is_public_static_and_hardened`, `admin_api_sends_no_cors_grants`);
 `admin.rs` `console_tests` (no HTML sinks, eval, storage, navigation or
-non-GET methods in the console's code; one `fetch` call; no inline or
-external code in its page; the CSP pinned exactly). These are string
-checks, a tripwire only: Trusted Types is the runtime guarantee. Also the
-CI `console` job, which runs `scripts/console-browser-test.mjs` in headless
-Chrome against `samara-e2e/tests/console_browser.rs`. That fixture puts XSS
-payloads in every endpoint-controlled field. The browser test checks:
+cookie access in the console's code; one `fetch` call; every request a GET
+except the one sign-out POST; the token never sent with cookies; one link,
+to `/auth/login`; no inline or external code in its page; the CSP pinned
+exactly). These are string checks, a tripwire only: Trusted Types is the
+runtime guarantee. Also the CI `console` job, which runs
+`scripts/console-browser-test.mjs` in headless Chrome against
+`samara-e2e/tests/console_browser.rs`. That fixture puts XSS payloads in
+every endpoint-controlled field. The browser test checks:
 - every payload is shown as text in every column it was planted in;
-- no element the console doesn't create exists in the page;
+- no element the console doesn't create exists in the page, and the only
+  link is the sign-on link (hidden without SSO);
 - there are no CSP violations;
 - Trusted Types blocks `innerHTML`;
 - there is no password field;
@@ -253,20 +374,43 @@ Also
 `compliance_and_alerts_are_org_scoped`).
 
 **Gaps (high priority, required before production use)**
-- No TLS on the admin listener itself.
-- Static bearer tokens. Planned: OIDC SSO with MFA required, and short-lived
-  sessions.
-- No RBAC: any admin token can act on **every** organization. Planned:
-  per-org roles (viewer / operator / policy-admin / owner).
 - The audit log is only structured tracing. Planned: an append-only,
   tamper-evident audit table, exportable.
-- The console is read-only. Admin actions in the UI need CSRF review first:
-  they must keep using the in-memory bearer token, never a cookie session.
-- No Host-header check. DNS rebinding can reach the loopback listener, but
-  only the static files are readable without a token.
-- The token is typed into a page served over plain HTTP on loopback (or an
-  SSH tunnel). Anything able to read browser memory or that local port
-  already has the token's level of access.
+- The console is read-only (apart from sign-out). Admin actions in the UI
+  need the CSRF header on every mutation, which the API already enforces.
+- Disabling an account at the provider doesn't end its Samara session
+  until it idles out or expires (at most `session_hours`). Remove the
+  person from `[[admins]]` and restart to end it at once.
+- Sessions live in memory: a restart signs everyone out, and several
+  server replicas wouldn't share them.
+- Identity is the verified email, not the provider's `sub`. If the
+  provider reassigns an address (Workspace admins can), the new holder
+  gets the role.
+- Samara doesn't check MFA itself (no `acr`/`amr` requirement): enforce
+  2-step verification in the Workspace (or other provider) policy.
+- Cookies are shared between ports of the same host, and browsers allow
+  Secure cookies on `http://localhost`. Another web service on the admin
+  host (or on localhost, while testing) can plant Samara's cookies: that
+  allows login CSRF or fixing a victim into the attacker's own admin
+  session. Don't co-host other web services on the admin hostname.
+- Many addresses together can still fill the 512 connections (32 each).
+  Put the listener on a private network or behind a proxy for exposure
+  beyond it.
+- No per-client rate limit. Anyone who can reach the listener can start
+  sign-ins faster than people finish them; past 1024 pending, the oldest
+  are dropped, so a flood makes real sign-ins fail and need a retry.
+  Existing sessions are not affected (only allowlisted admins can create
+  them). Keep the listener on a private network or behind a proxy that
+  rate-limits.
+- Groups and role changes need a config edit and restart; there is no
+  role management in the API.
+- Admin tokens are global owners. Keep them for break-glass and
+  automation, and prefer SSO for people.
+- No Host-header check. DNS rebinding can reach a loopback listener, but
+  the rebinding origin gets no Samara cookies, so only the static files
+  and `/auth/session` (signed out) are readable without a token.
+- The SSO round trip is tested in-process against the mock provider, not
+  yet in a real browser; a live test against Google is pending.
 - Sensitive operations (CA operations, org deletion) should require
   re-authentication or two-person approval.
 

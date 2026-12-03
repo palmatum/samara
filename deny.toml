@@ -27,10 +27,12 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# The agent must never pull in OS-trust-store roots (boundary B1).
+# The agent must never pull in OS-trust-store or public roots (boundary B1).
+# Only the server may use the public web roots, directly, to reach the
+# OIDC provider (boundary B4); it never uses them for agent connections.
 deny = [
     { name = "rustls-native-certs", wrappers = [] },
-    { name = "webpki-roots", wrappers = [] },
+    { name = "webpki-roots", wrappers = ["samara-server"] },
     { name = "openssl" },
     { name = "native-tls" },
 ]

@@ -3,19 +3,23 @@
 //!
 //! This is a primary security boundary. Rules:
 //!
-//! * Deny by default: every `/api` route sits behind [`require_admin`]; only
-//!   `/healthz` and the console's static files (no data) are public.
+//! * Deny by default: every `/api` route sits behind [`authorize`], which
+//!   authenticates (bearer token or SSO session), checks CSRF on session
+//!   mutations, the route's minimum role ([`auth::required_role`]) and the
+//!   principal's organizations. Only `/healthz`, the console's static files
+//!   (no data) and the `/auth/*` sign-in endpoints are public.
 //! * Every response carries a strict CSP and browser hardening headers
 //!   ([`security_headers`]); the console never builds HTML from API data.
 //! * Only SHA-256 hashes of admin tokens are configured; comparison is
 //!   constant-time.
-//! * The listener refuses non-loopback addresses until TLS + SSO land (see
-//!   docs/security-model.md roadmap: OIDC with MFA, RBAC scoped per org,
-//!   append-only audit log of every mutation).
+//! * The listener refuses non-loopback addresses unless it serves TLS.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Extension, MatchedPath, Path, Query, RawPathParams, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,11 +27,12 @@ use axum::{Json, Router};
 use samara_proto::v1::{Action, DlpRule, Policy, Severity};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use subtle::ConstantTimeEq;
-use tracing::info;
+use tokio::net::TcpListener;
+use tracing::{info, warn};
 
+use crate::auth::{self, CSRF_HEADER, LOGIN_COOKIE, Principal, SESSION_COOKIE, Via};
 use crate::compliance;
-use crate::store::{AlertFilter, StoreError, token_hash};
+use crate::store::{AlertFilter, StoreError};
 
 type AdminState = crate::App;
 
@@ -60,15 +65,23 @@ pub fn router(state: AdminState) -> Router {
         )
         .route("/orgs/{org}/policy", get(get_policy).put(put_policy))
         .route("/orgs/{org}/events", get(list_events))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
-    Router::new()
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
+    let tls = state.admin_tls.is_some();
+    let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/", get(console_page))
         .route("/console.js", get(console_script))
         .route("/console.css", get(console_style))
+        .route("/auth/login", get(login))
+        .route("/auth/callback", get(callback))
+        .route("/auth/session", get(session_info))
+        .route("/auth/logout", post(logout))
         .nest("/api/v1", api)
-        .layer(middleware::map_response(security_headers))
-        .with_state(state)
+        .layer(middleware::map_response(security_headers));
+    if tls {
+        r = r.layer(middleware::map_response(hsts));
+    }
+    r.with_state(state)
 }
 
 // The read-only web console. These are static files with no data in them,
@@ -111,7 +124,6 @@ pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; 
 
 /// Browser hardening on every admin response, API and console alike.
 async fn security_headers(mut resp: Response) -> Response {
-    use axum::http::HeaderValue;
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -139,36 +151,472 @@ async fn security_headers(mut resp: Response) -> Response {
     resp
 }
 
-pub fn check_bind(addr: &SocketAddr) -> Result<()> {
-    if !addr.ip().is_loopback() {
+/// Only over TLS: browsers must never fall back to plain HTTP here.
+async fn hsts(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        HeaderValue::from_static("max-age=31536000"),
+    );
+    resp
+}
+
+pub fn check_bind(addr: &SocketAddr, tls: bool) -> Result<()> {
+    if !addr.ip().is_loopback() && !tls {
         bail!(
-            "admin API must bind to loopback until TLS + SSO are implemented (got {addr}); \
-             front it with an authenticating TLS proxy if remote access is needed"
+            "admin API must bind to loopback unless admin_tls is configured (got {addr}): \
+             admin tokens and sessions must not cross the network in cleartext"
         );
     }
     Ok(())
 }
 
-async fn require_admin(State(s): State<AdminState>, req: Request, next: Next) -> Response {
-    let presented = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(token_hash);
-    let Some(hash) = presented else {
+/// Limits on admin TLS connections, so unauthenticated clients can't hold
+/// the listener: every connection must finish its handshake, send request
+/// headers, and keep making progress in bounded time, and no address may
+/// take more than its share.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnLimits {
+    pub max_connections: usize,
+    pub max_per_ip: usize,
+    pub handshake: Duration,
+    pub header_read: Duration,
+    /// No bytes either way for this long (between one and two times this)
+    /// closes the connection.
+    pub idle: Duration,
+    /// Even a busy connection is closed after this; browsers reconnect.
+    pub lifetime: Duration,
+}
+
+impl Default for ConnLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 512,
+            max_per_ip: 32,
+            handshake: Duration::from_secs(10),
+            header_read: Duration::from_secs(10),
+            idle: Duration::from_secs(30),
+            lifetime: Duration::from_secs(600),
+        }
+    }
+}
+
+/// Counts bytes moved, for the idle check.
+struct Activity<S> {
+    inner: S,
+    moved: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<S> Activity<S> {
+    fn bump(&self, n: usize) {
+        if n > 0 {
+            self.moved
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Activity<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let n = buf.filled().len() - before;
+        self.bump(n);
+        r
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Activity<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &r {
+            self.bump(*n);
+        }
+        r
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// One slot per connection from an address; released on drop.
+struct PerIp {
+    ip: std::net::IpAddr,
+    counts: Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+}
+
+impl PerIp {
+    fn acquire(
+        counts: &Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+        ip: std::net::IpAddr,
+        max: usize,
+    ) -> Option<Self> {
+        let mut c = counts.lock().unwrap_or_else(|e| e.into_inner());
+        let n = c.entry(ip).or_insert(0);
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            ip,
+            counts: counts.clone(),
+        })
+    }
+}
+
+impl Drop for PerIp {
+    fn drop(&mut self) {
+        let mut c = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = c.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                c.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Serve the admin router over TLS (HTTP/1.1 only) within `limits`.
+pub async fn serve_tls(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    router: Router,
+    limits: ConnLimits,
+) -> Result<()> {
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
+    let per_ip = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    loop {
+        let (tcp, peer) = match listener.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(error = %e, "admin listener accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Some(ip_slot) = PerIp::acquire(&per_ip, peer.ip(), limits.max_per_ip) else {
+            continue; // This address has its share: drop the connection.
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue; // At capacity: drop the connection.
+        };
+        let acceptor = acceptor.clone();
+        let svc = hyper_util::service::TowerToHyperService::new(router.clone());
+        tokio::spawn(async move {
+            let _slots = (slot, ip_slot);
+            let Ok(Ok(stream)) = tokio::time::timeout(limits.handshake, acceptor.accept(tcp)).await
+            else {
+                return;
+            };
+            let moved = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let io = Activity {
+                inner: stream,
+                moved: moved.clone(),
+            };
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(limits.header_read)
+                .serve_connection(hyper_util::rt::TokioIo::new(io), svc);
+            tokio::pin!(conn);
+            let end = tokio::time::sleep(limits.lifetime);
+            tokio::pin!(end);
+            let mut seen = 0;
+            // Dropping `conn` closes the connection.
+            loop {
+                tokio::select! {
+                    _ = &mut conn => break,
+                    _ = &mut end => break,
+                    _ = tokio::time::sleep(limits.idle) => {
+                        let now = moved.load(std::sync::atomic::Ordering::Relaxed);
+                        if now == seen {
+                            break;
+                        }
+                        seen = now;
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn session_cookie(h: &HeaderMap) -> Option<&str> {
+    auth::cookie(
+        h.get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+        SESSION_COOKIE,
+    )
+}
+
+/// Authenticate a request. A present `Authorization` header must be a valid
+/// bearer token (no falling back to a cookie); otherwise a live session.
+fn principal(s: &AdminState, h: &HeaderMap) -> Option<Principal> {
+    if let Some(v) = h.get(header::AUTHORIZATION) {
+        let t = v.to_str().ok()?.strip_prefix("Bearer ")?;
+        return s.auth.token(t);
+    }
+    // Automatic refreshes don't count as activity (see BACKGROUND_HEADER).
+    let touch = h.get(auth::BACKGROUND_HEADER).is_none();
+    s.auth.session(session_cookie(h)?, Instant::now(), touch)
+}
+
+/// A state-changing request on a session must carry the session's CSRF
+/// token, and must not come from another site.
+fn csrf_ok(p: &Principal, h: &HeaderMap) -> bool {
+    let Via::Session { csrf } = &p.via else {
+        return true; // Bearer tokens are never sent automatically.
+    };
+    let same_origin = header_str(h, "sec-fetch-site").is_none_or(|v| v == "same-origin");
+    same_origin && auth::csrf_ok(csrf, header_str(h, CSRF_HEADER))
+}
+
+fn is_mutation(m: &Method) -> bool {
+    !matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+/// Authentication, CSRF, role and organization checks for every `/api` route.
+async fn authorize(
+    State(s): State<AdminState>,
+    matched: MatchedPath,
+    params: RawPathParams,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let Some(p) = principal(&s, req.headers()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    // Check every configured hash without short-circuiting.
-    let ok = s
-        .admin_token_hashes
-        .iter()
-        .fold(subtle::Choice::from(0), |acc, h| acc | h.ct_eq(&hash));
-    if bool::from(ok) {
-        next.run(req).await
-    } else {
-        StatusCode::UNAUTHORIZED.into_response()
+    let mutation = is_mutation(req.method());
+    if mutation && !csrf_ok(&p, req.headers()) {
+        warn!(who = ?p.who, "admin request refused: CSRF check failed");
+        return StatusCode::FORBIDDEN.into_response();
     }
+    let route = matched.as_str();
+    let route = route.strip_prefix("/api/v1").unwrap_or(route);
+    match auth::required_role(req.method(), route) {
+        Some(need) if p.role >= need => {}
+        _ => return StatusCode::FORBIDDEN.into_response(),
+    }
+    // Outside the principal's organizations is indistinguishable from an
+    // organization that doesn't exist.
+    if let Some((_, org)) = params.iter().find(|(k, _)| *k == "org")
+        && !p.sees_org(org)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    req.extensions_mut().insert(p.clone());
+    let resp = next.run(req).await;
+    if mutation {
+        info!(who = ?p.who, %method, path = ?path, status = resp.status().as_u16(), "audit: admin request");
+    }
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// SSO sign-in (see oidc.rs). Public routes: they authenticate the browser.
+
+fn cookie_header(name: &str, value: &str, same_site: &str, max_age: u64) -> HeaderValue {
+    // Values are base64url: no characters that need quoting.
+    HeaderValue::try_from(format!(
+        "{name}={value}; Path=/; Secure; HttpOnly; SameSite={same_site}; Max-Age={max_age}"
+    ))
+    .expect("cookie values are base64url")
+}
+
+fn clear_login_cookie() -> HeaderValue {
+    cookie_header(LOGIN_COOKIE, "", "Lax", 0)
+}
+
+fn text(code: StatusCode, msg: &'static str) -> Response {
+    let mut r = (code, msg).into_response();
+    r.headers_mut()
+        .insert(header::SET_COOKIE, clear_login_cookie());
+    r
+}
+
+async fn login(State(s): State<AdminState>) -> Response {
+    let Some(provider) = &s.auth.oidc else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let l = s.auth.start_login(Instant::now());
+    match provider
+        .authorize_url(&l.state, &l.nonce, &l.verifier)
+        .await
+    {
+        Ok(url) => {
+            let mut r = StatusCode::SEE_OTHER.into_response();
+            let h = r.headers_mut();
+            match HeaderValue::try_from(url.as_str()) {
+                Ok(v) => h.insert(header::LOCATION, v),
+                Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            };
+            h.insert(
+                header::SET_COOKIE,
+                cookie_header(LOGIN_COOKIE, &l.binding, "Lax", auth::LOGIN_TTL.as_secs()),
+            );
+            r
+        }
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "sign-in provider unavailable");
+            (StatusCode::BAD_GATEWAY, "Sign-in provider unavailable.").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+/// Shown after sign-in. It navigates to the console itself, so the
+/// `SameSite=Strict` session cookie is sent: a redirect straight from the
+/// provider's cross-site navigation would not carry it.
+const SIGNED_IN_HTML: &str = "<!doctype html><meta charset=\"utf-8\">\
+    <meta http-equiv=\"refresh\" content=\"0;url=/\"><title>Samara</title>\
+    <p>Signed in. <a href=\"/\">Continue to the console</a>.</p>";
+
+async fn callback(
+    State(s): State<AdminState>,
+    headers: HeaderMap,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    let Some(provider) = &s.auth.oidc else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let binding = auth::cookie(
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+        LOGIN_COOKIE,
+    );
+    let now = Instant::now();
+    let Some((nonce, verifier)) = q
+        .state
+        .as_deref()
+        .and_then(|st| s.auth.finish_login(st, binding, now))
+    else {
+        warn!("admin sign-in refused: unknown, expired or unbound state");
+        return text(
+            StatusCode::BAD_REQUEST,
+            "This sign-in has expired or was started in another browser. Start again from the console.",
+        );
+    };
+    if let Some(e) = &q.error {
+        warn!(error = ?e, "admin sign-in refused by the provider");
+        return text(StatusCode::FORBIDDEN, "Sign-in failed.");
+    }
+    let Some(code) = &q.code else {
+        return text(StatusCode::BAD_REQUEST, "Sign-in failed.");
+    };
+    let id = match provider.exchange(code, &verifier, &nonce).await {
+        Ok(id) => id,
+        Err(e) => {
+            warn!(reason = %format!("{e:#}"), "audit: admin sign-in refused");
+            return text(StatusCode::FORBIDDEN, "Sign-in failed.");
+        }
+    };
+    let Some((session, _)) = s.auth.create_session(&id.email, now) else {
+        warn!(email = ?id.email, sub = ?id.sub, "audit: admin sign-in refused: not an admin");
+        return text(
+            StatusCode::FORBIDDEN,
+            "This account may not administer Samara.",
+        );
+    };
+    info!(email = ?id.email, sub = ?id.sub, "audit: admin signed in");
+    let mut r = (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        SIGNED_IN_HTML,
+    )
+        .into_response();
+    let h = r.headers_mut();
+    h.append(
+        header::SET_COOKIE,
+        cookie_header(
+            SESSION_COOKIE,
+            &session,
+            "Strict",
+            s.auth.session_ttl().as_secs(),
+        ),
+    );
+    h.append(header::SET_COOKIE, clear_login_cookie());
+    r
+}
+
+/// Who is signed in (with the CSRF token the console must send), or
+/// whether SSO is available. Readable only by this origin (no CORS).
+async fn session_info(State(s): State<AdminState>, headers: HeaderMap) -> Response {
+    let now = Instant::now();
+    let id = session_cookie(&headers);
+    let touch = headers.get(auth::BACKGROUND_HEADER).is_none();
+    let p = id.and_then(|id| s.auth.session(id, now, touch));
+    let Some(p) = p else {
+        return Json(serde_json::json!({
+            "signed_in": false,
+            "sso": s.auth.oidc.is_some(),
+        }))
+        .into_response();
+    };
+    let Via::Session { csrf } = &p.via else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let mut orgs: Option<Vec<&String>> = p.orgs.as_ref().map(|o| o.iter().collect());
+    if let Some(o) = &mut orgs {
+        o.sort();
+    }
+    Json(serde_json::json!({
+        "signed_in": true,
+        "email": p.who,
+        "role": p.role,
+        "orgs": orgs,
+        "csrf": csrf,
+        // Rounded up, so a session just used shows the full idle time.
+        "idle_seconds_left": id
+            .and_then(|id| s.auth.idle_left(id, now))
+            .map(|d| d.as_millis().div_ceil(1000)),
+    }))
+    .into_response()
+}
+
+async fn logout(State(s): State<AdminState>, headers: HeaderMap) -> Response {
+    let clear = cookie_header(SESSION_COOKIE, "", "Strict", 0);
+    let mut done = StatusCode::NO_CONTENT.into_response();
+    done.headers_mut().insert(header::SET_COOKIE, clear);
+    let Some(id) = session_cookie(&headers) else {
+        return done;
+    };
+    let Some(p) = s.auth.session(id, Instant::now(), true) else {
+        return done;
+    };
+    if !csrf_ok(&p, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    s.auth.end_session(id);
+    info!(email = ?p.who, "audit: admin signed out");
+    done
 }
 
 /// Why a request failed. Store failures are logged and returned as a bare
@@ -249,8 +697,13 @@ async fn create_org(
     Ok((StatusCode::CREATED, Json(org)))
 }
 
-async fn list_orgs(State(s): State<AdminState>) -> ApiResult<Vec<crate::store::Org>> {
-    Ok(Json(s.store.orgs()?))
+async fn list_orgs(
+    State(s): State<AdminState>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Vec<crate::store::Org>> {
+    let mut orgs = s.store.orgs()?;
+    orgs.retain(|o| p.sees_org(&o.id));
+    Ok(Json(orgs))
 }
 
 #[derive(Deserialize)]
@@ -660,8 +1113,10 @@ mod console_tests {
         ] {
             assert!(!js.contains(leak), "console.js uses {leak}");
         }
-        assert!(js.contains("credentials: \"omit\""));
-        // Exactly one place talks to the network, and it is the GET-only api().
+        // The token is never sent along with the session cookie.
+        assert!(js.contains("credentials: token ? \"omit\" : \"same-origin\""));
+        assert!(!js.contains("\"include\""));
+        // Exactly one place talks to the network: request().
         assert_eq!(js.matches("fetch(").count(), 1, "one fetch call only");
     }
 
@@ -669,11 +1124,30 @@ mod console_tests {
     fn console_is_read_only() {
         let js = js_code();
         let words: Vec<&str> = js.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-        for m in ["post", "put", "patch", "delete"] {
+        for m in ["put", "patch", "delete"] {
             assert!(!words.contains(&m), "console.js issues {m}");
         }
+        // Every request() call is a GET, except the one sign-out POST.
         assert_eq!(js.matches("method:").count(), 1);
-        assert!(js.contains("method: \"get\""));
+        assert!(js.contains("method: verb,"));
+        let calls: Vec<&str> = js.split("request(").skip(1).collect();
+        let mut posts = 0;
+        for c in &calls {
+            if c.starts_with("verb, path, background)") {
+                continue; // the definition
+            }
+            if c.starts_with("\"post\", \"/auth/logout\")") {
+                posts += 1;
+                continue;
+            }
+            assert!(
+                c.starts_with("\"get\", \""),
+                "non-GET request: {}",
+                &c[..c.len().min(40)]
+            );
+        }
+        assert_eq!(posts, 1, "one sign-out POST");
+        assert_eq!(words.iter().filter(|w| **w == "post").count(), 1);
     }
 
     #[test]
@@ -708,9 +1182,19 @@ mod console_tests {
                 );
             }
         }
-        for tag in ["<iframe", "<object", "<embed", "<base", "<style", "<a "] {
+        for tag in [
+            "<iframe",
+            "<object",
+            "<embed",
+            "<base",
+            "<style",
+            "<form method",
+        ] {
             assert!(!html.contains(tag), "console page has {tag}");
         }
+        // One link: to the single sign-on start, same origin.
+        assert_eq!(html.matches("<a ").count(), 1);
+        assert!(html.contains("<a href=\"/auth/login\">"));
     }
 
     #[test]

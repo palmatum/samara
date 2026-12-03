@@ -76,6 +76,13 @@ cargo run -p samara-agent -- --data-dir dev-data status
 #    ssh -L 8080:127.0.0.1:8080 <server-host>
 ```
 
+For people, configure single sign-on instead of sharing admin tokens:
+`[oidc]` (any OpenID Connect provider; Google Workspace is the tested
+example) and `[[admins]]` with a role per person, optionally limited to some
+organizations. To serve the console beyond loopback, set `[admin_tls]`; the
+server refuses a non-loopback `admin_listen` without it. See
+`samara-server.example.toml` and boundary B4 in `docs/security/boundaries.md`.
+
 ## Testing
 
 ```sh

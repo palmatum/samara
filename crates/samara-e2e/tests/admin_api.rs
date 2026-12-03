@@ -61,8 +61,9 @@ async fn every_api_route_requires_admin_token() {
     }
 }
 
-/// The public routes are `/healthz` and the console's three static files
-/// (tested below). Anything else is either under `/api/v1` (the route test
+/// The public routes are `/healthz`, the console's three static files
+/// (tested below) and the sign-in routes under `/auth` (tests/admin_sso.rs;
+/// without SSO configured only `/auth/session` answers, saying so). Anything else is either under `/api/v1` (the route test
 /// above) or does not exist. Probes the paths a scanner would try, since a
 /// router can't be enumerated: a new public route has to show up here.
 #[tokio::test]
@@ -87,13 +88,25 @@ async fn only_healthz_and_console_files_are_public() {
         "/api/v1/",
         "/api/v2/orgs",
         "/v1/orgs",
+        "/auth",
+        "/auth/",
+        "/auth/login",
+        "/auth/callback",
+        "/auth/logout",
+        "/auth/admin",
+        "/auth/session/x",
     ] {
         let (status, _) = call(&server, "GET", path, None, None).await;
+        // POST-only (and with no session it only clears the cookie).
+        let post_only = path == "/auth/logout" && status == StatusCode::METHOD_NOT_ALLOWED;
         assert!(
-            status == StatusCode::NOT_FOUND || status == StatusCode::UNAUTHORIZED,
+            status == StatusCode::NOT_FOUND || status == StatusCode::UNAUTHORIZED || post_only,
             "{path} is public: {status}"
         );
     }
+    let (status, body) = call(&server, "GET", "/auth/session", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, serde_json::json!({"signed_in": false, "sso": false}));
 }
 
 #[tokio::test]
@@ -198,11 +211,23 @@ async fn org_names_with_control_characters_are_rejected() {
 }
 
 #[test]
-fn admin_listener_refuses_non_loopback() {
-    assert!(samara_server::admin::check_bind(&"0.0.0.0:8080".parse().unwrap()).is_err());
-    assert!(samara_server::admin::check_bind(&"10.0.0.5:8080".parse().unwrap()).is_err());
-    assert!(samara_server::admin::check_bind(&"127.0.0.1:8080".parse().unwrap()).is_ok());
-    assert!(samara_server::admin::check_bind(&"[::1]:8080".parse().unwrap()).is_ok());
+fn admin_listener_refuses_non_loopback_without_tls() {
+    use samara_server::admin::check_bind;
+    for (addr, tls, ok) in [
+        ("0.0.0.0:8080", false, false),
+        ("10.0.0.5:8080", false, false),
+        ("[::]:8080", false, false),
+        ("127.0.0.1:8080", false, true),
+        ("[::1]:8080", false, true),
+        ("0.0.0.0:8443", true, true),
+        ("10.0.0.5:8443", true, true),
+    ] {
+        assert_eq!(
+            check_bind(&addr.parse().unwrap(), tls).is_ok(),
+            ok,
+            "{addr} tls={tls}"
+        );
+    }
 }
 
 /// Raw GET response (status, headers, body) from the admin router.

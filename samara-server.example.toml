@@ -3,9 +3,16 @@
 # Agent-facing gRPC listener (mTLS). Agents connect here.
 agent_listen = "0.0.0.0:8443"
 
-# Admin REST API. Must be loopback until TLS + SSO land; put an
-# authenticating TLS reverse proxy in front for remote access.
+# Admin console and REST API. The server refuses a non-loopback address
+# unless [admin_tls] is set.
 admin_listen = "127.0.0.1:8080"
+
+# TLS for the admin listener (needed to listen beyond loopback). Use a
+# certificate from a public or company CA for the admin hostname; this is not
+# the agent PKI. The key file must be mode 0600 (Unix).
+# [admin_tls]
+# cert = "/etc/samara/admin-cert.pem"
+# key = "/etc/samara/admin-key.pem"
 
 # How agents reach agent_listen; embedded in enrollment URLs. The host must
 # be one of the --hostname values given to `samara-server init-pki`.
@@ -25,3 +32,36 @@ database = "samara.db"
 # SHA-256 of admin tokens (generate with `samara-server admin-token`).
 # Only hashes go here, never the tokens themselves.
 admin_token_sha256 = []
+
+# Single sign-on for the console (OpenID Connect). Example: Google Workspace.
+# Create an OAuth client of type "Web application" and register exactly
+# redirect_url as an authorized redirect URI. The redirect must be served
+# over HTTPS ([admin_tls]), except for localhost while testing.
+# [oidc]
+# issuer = "https://accounts.google.com"
+# client_id = "1234567890-abc.apps.googleusercontent.com"
+# # The client secret: a file (mode 0600), or the SAMARA_OIDC_CLIENT_SECRET
+# # environment variable. Never put it in this file.
+# client_secret_file = "/etc/samara/oidc-client-secret"
+# redirect_url = "https://samara.example.com/auth/callback"
+# # Google Workspace: only accounts of this domain (the "hd" claim).
+# # Required with Google.
+# allowed_domain = "example.com"
+# session_hours = 8   # absolute session lifetime, 1-24
+# idle_minutes = 60   # sign out after this long idle, 5-480
+
+# Who may sign in, and with which role. Matched on the verified email the
+# provider asserts (case-insensitive). Roles, each including the ones before:
+#   viewer        read everything in its organizations
+#   operator      + enrollment tokens, acknowledging alerts, revoking agents
+#   policy_admin  + policy and compliance rules
+#   owner         + creating organizations; always all organizations
+# `orgs` limits a non-owner to those organization ids; omit it for all.
+# [[admins]]
+# email = "it-lead@example.com"
+# role = "owner"
+#
+# [[admins]]
+# email = "helpdesk@example.com"
+# role = "operator"
+# orgs = ["0b7c...org id..."]

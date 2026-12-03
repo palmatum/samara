@@ -47,7 +47,7 @@ const failures = [];
 // Tags the console itself creates. Anything else in the page is injected markup.
 const ALLOWED_TAGS = ["header", "strong", "span", "label", "select", "option", "button", "main",
   "section", "h1", "h2", "p", "form", "input", "div", "table", "thead", "tbody", "tr", "th",
-  "td", "footer", "small", "script"];
+  "td", "footer", "small", "script", "a"];
 const check = (ok, what) => { if (!ok) failures.push(what); console.log((ok ? "ok   " : "FAIL ") + what); };
 try {
   const wsUrl = await new Promise((resolve, reject) => {
@@ -94,6 +94,11 @@ try {
   const tags = await evaluate(`[...new Set([...document.body.querySelectorAll("*")].map((e) => e.localName))]`);
   const foreign = tags.filter((t) => !ALLOWED_TAGS.includes(t));
   check(foreign.length === 0, "no payload rendered as markup" + (foreign.length ? ": " + foreign : ""));
+  // The page's one link is its own single sign-on link; any other is a payload.
+  check(await evaluate(`(() => { const a = document.querySelectorAll("a");
+    return a.length === 1 && a[0].parentElement.id === "sso"
+      && a[0].getAttribute("href") === "/auth/login"; })()`), "only link is the sign-on link");
+  check(await evaluate(`document.getElementById("sso").hidden`), "no sign-on link without SSO");
   check(await evaluate(`document.querySelectorAll("script:not([src])").length === 0`), "no inline scripts");
   // Each payload is shown literally (as text) in every place it was planted.
   // Checked per column, so a column that isn't rendered can't hide behind
