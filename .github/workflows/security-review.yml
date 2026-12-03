@@ -13,6 +13,10 @@ permissions:
 
 jobs:
   checklist:
+    # Dependabot can't fill in the PR template. Its version bumps still need
+    # CI and code-owner approval. `user.login` is the PR author, which a
+    # contributor can't set to the bot.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

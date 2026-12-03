@@ -17,7 +17,9 @@ bump, a default flipped, an error message that becomes an oracle.
    or auth changes, secrets handling, dependencies, and the tests added. The
    `security-review` CI check fails until the section is completed. That
    check only proves the author *filled in* the checklist. The actual review
-   is enforced by the code-owner approval in step 3.
+   is enforced by the code-owner approval in step 3. Dependabot PRs skip
+   the check (the bot can't fill in a template); they still need green CI
+   and code-owner approval.
 2. **Boundary changes need adversarial tests.** If the change touches a
    boundary, it must add or update tests in `crates/samara-e2e` that try to
    cross the boundary illegitimately. It must also update that boundary's
@@ -61,13 +63,16 @@ Contributions produced with AI assistance follow the same process. See
 [AGENTS.md](../../AGENTS.md) for the rules automated agents must follow,
 including running a security review before proposing a change.
 
-## Repository settings (to be configured on GitHub)
+## Repository settings (configured on GitHub)
 
 Branch protection on `main`:
 - Require a pull request; require approval from Code Owners; dismiss stale
   approvals on new commits; require approval of the most recent push.
-- Required status checks: `ci / fmt`, `ci / clippy`, `ci / test (*)`,
-  `ci / deny`, `security-review / checklist`.
+- Required status checks: `fmt`, `clippy (*)` and `test (*)` on
+  ubuntu/windows/macos, `deny`, and `checklist`.
+- Admins are not subject to these rules, so a sole maintainer can merge
+  (that bypass is visible in the PR timeline). Turn on "include
+  administrators" once there is a second code owner.
 - Require conversation resolution; block force pushes and deletion.
 - Enable private vulnerability reporting, secret scanning with push
   protection, and Dependabot alerts.
