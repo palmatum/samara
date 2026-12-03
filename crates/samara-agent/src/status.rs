@@ -1,99 +1,188 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The end-user status readout. Read-only by design: endpoints have no local
 //! configuration, everything is managed on the backend.
+//!
+//! [`readout`] builds a display model from the files the service writes;
+//! `samara-agent status` prints it and the `samara-tray` helper shows it in
+//! the menu bar / notification area, so both always agree. Every string in
+//! it has been through `display_safe`.
 
 use anyhow::Result;
 
-use crate::state::Store;
+use crate::posture::Snapshot;
+use crate::state::{Compliance, Enrollment, Status, Store};
 
-pub fn print(store: &Store) -> Result<()> {
-    println!("Samara agent {}", samara_common::VERSION);
-    println!("  {}", samara_common::ATTRIBUTION);
-    let Some(enrollment) = store.enrollment()? else {
-        println!("  Status:          Not enrolled");
-        return Ok(());
-    };
-    let status = store.status()?;
-    let now = samara_common::now_ms();
-    // Server-supplied strings are sanitised before reaching the terminal.
-    let org = samara_common::display_safe(
-        status
-            .organization_name
-            .as_deref()
-            .unwrap_or(&enrollment.organization_name),
-        100,
-    );
-
-    println!("  Organization:    {org}");
-    println!("  Agent ID:        {}", enrollment.agent_id);
-    println!("  Server:          {}", enrollment.server_addr);
-    println!("  Status:          {}", sync_state(&status, now));
-    match status.last_sync_ms {
-        Some(t) => println!("  Last sync:       {}", ago(now - t)),
-        None => println!("  Last sync:       never"),
-    }
-    println!("  Policy version:  {}", status.policy_version);
-    if let Some(t) = status.cert_not_after_ms {
-        println!(
-            "  Cert expires:    in {}",
-            ago(t - now).trim_end_matches(" ago")
-        );
-    }
-    let in_sync = sync_state(&status, now) == "In sync";
-    print_posture(store, status.compliance.as_ref(), in_sync, now)?;
-    if let Some(err) = &status.last_error {
-        println!(
-            "  Last error:      {}",
-            samara_common::display_safe(err, 300)
-        );
-    }
-    Ok(())
+/// Overall indicator (the tray icon colour).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    /// In sync and compliant (or nothing to report).
+    Good,
+    /// Needs a look: compliance unknown/stale/not evaluated, or local
+    /// warnings with no verdict yet.
+    Attention,
+    /// Not compliant, or not syncing with the backend.
+    Bad,
+    /// Not enrolled, or waiting for the first sync.
+    Inactive,
 }
 
-fn print_posture(
-    store: &Store,
-    compliance: Option<&crate::state::Compliance>,
-    in_sync: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRow {
+    /// pass, fail, warn, unknown, n/a, ignored, FAIL (counted by the org)
+    pub state: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Readout {
+    pub health: Health,
+    /// One line, e.g. "In sync · Compliant" (tooltip).
+    pub headline: String,
+    /// (label, value) in display order.
+    pub rows: Vec<(&'static str, String)>,
+    pub checks: Vec<CheckRow>,
+}
+
+pub fn readout(store: &Store, now: i64) -> Result<Readout> {
+    let Some(enrollment) = store.enrollment()? else {
+        return Ok(build(None, &Status::default(), None, now));
+    };
+    Ok(build(
+        Some(&enrollment),
+        &store.status()?,
+        store.posture()?.as_ref(),
+        now,
+    ))
+}
+
+/// Pure part of [`readout`], for tests.
+fn build(
+    enrollment: Option<&Enrollment>,
+    status: &Status,
+    snap: Option<&Snapshot>,
     now: i64,
-) -> Result<()> {
+) -> Readout {
+    let safe = samara_common::display_safe;
+    let Some(enrollment) = enrollment else {
+        return Readout {
+            health: Health::Inactive,
+            headline: "Not enrolled".into(),
+            rows: vec![("Status", "Not enrolled".into())],
+            checks: vec![],
+        };
+    };
+    let mut rows = Vec::new();
+    // Server-supplied strings are sanitised before reaching the screen.
+    let org = status
+        .organization_name
+        .as_deref()
+        .unwrap_or(&enrollment.organization_name);
+    rows.push(("Organization", safe(org, 100)));
+    rows.push(("Agent ID", safe(&enrollment.agent_id, 64)));
+    rows.push(("Server", safe(&enrollment.server_addr, 255)));
+    let sync = sync_state(status, now);
+    rows.push(("Status", sync.into()));
+    rows.push((
+        "Last sync",
+        status.last_sync_ms.map_or("never".into(), |t| ago(now - t)),
+    ));
+    rows.push(("Policy version", status.policy_version.to_string()));
+    if let Some(t) = status.cert_not_after_ms {
+        rows.push((
+            "Cert expires",
+            format!("in {}", ago(t - now).trim_end_matches(" ago")),
+        ));
+    }
+    let in_sync = sync == "In sync";
+    let compliance = status.compliance.as_ref();
     if let Some(c) = compliance {
         // The verdict comes from the backend; don't present an old one as
         // current.
         let when = if in_sync { "" } else { " (as of last sync)" };
-        println!("  Compliance:      {}{when}", compliance_label(&c.state));
+        rows.push((
+            "Compliance",
+            format!("{}{when}", compliance_label(&c.state)),
+        ));
     }
-    let Some(snap) = store.posture()? else {
-        println!("  Device health:   not checked yet");
-        return Ok(());
-    };
-    let attention = snap
-        .checks
-        .iter()
-        .filter(|c| matches!(shown_state(c, compliance), "fail" | "warn" | "FAIL"))
-        .count();
-    let summary = if snap.checks.iter().all(|c| c.state == "n/a") {
-        "not supported on this platform".to_string()
-    } else {
-        match attention {
-            0 => "OK".to_string(),
-            1 => "1 item needs attention".to_string(),
-            n => format!("{n} items need attention"),
+    let mut checks = Vec::new();
+    let mut attention = 0;
+    match snap {
+        None => rows.push(("Device health", "not checked yet".into())),
+        Some(snap) => {
+            for c in &snap.checks {
+                let state = shown_state(c, compliance);
+                if matches!(state, "fail" | "warn" | "FAIL") {
+                    attention += 1;
+                }
+                checks.push(CheckRow {
+                    state: safe(state, 7),
+                    title: safe(&c.title, 30),
+                    detail: safe(&c.detail, 120),
+                });
+            }
+            let summary = if snap.checks.iter().all(|c| c.state == "n/a") {
+                "not supported on this platform".to_string()
+            } else {
+                match attention {
+                    0 => "OK".to_string(),
+                    1 => "1 item needs attention".to_string(),
+                    n => format!("{n} items need attention"),
+                }
+            };
+            rows.push((
+                "Device health",
+                format!("{summary} (checked {})", ago(now - snap.checked_ms)),
+            ));
         }
+    }
+    if let Some(err) = &status.last_error {
+        rows.push(("Last error", safe(err, 300)));
+    }
+
+    let health = match (sync, compliance.map(|c| c.state.as_str())) {
+        ("Waiting for first sync", _) => Health::Inactive,
+        ("Out of sync", _) | (_, Some("noncompliant")) => Health::Bad,
+        (_, Some("compliant")) => Health::Good,
+        (_, Some(_)) => Health::Attention,
+        (_, None) if attention > 0 => Health::Attention,
+        (_, None) => Health::Good,
     };
-    println!(
-        "  Device health:   {summary} (checked {})",
-        ago(now - snap.checked_ms)
-    );
-    for c in &snap.checks {
-        let state = shown_state(c, compliance);
-        // posture.toml lives in the protected data dir, but sanitise anyway:
-        // it is printed to a terminal.
-        println!(
-            "    [{:<7}] {:<30} {}",
-            samara_common::display_safe(state, 7),
-            samara_common::display_safe(&c.title, 30),
-            samara_common::display_safe(&c.detail, 120)
-        );
+    let verdict = match compliance {
+        Some(c) => match c.state.as_str() {
+            "compliant" => "Compliant",
+            "noncompliant" => "Not compliant",
+            "unknown" => "Compliance unknown",
+            "stale" => "Compliance stale",
+            _ => "Not evaluated yet",
+        },
+        None if attention > 0 => "Needs attention",
+        None => "",
+    };
+    let headline = match verdict {
+        "" => sync.to_string(),
+        v => format!("{sync} · {v}"),
+    };
+    Readout {
+        health,
+        headline,
+        rows,
+        checks,
+    }
+}
+
+pub fn print(store: &Store) -> Result<()> {
+    println!("Samara agent {}", samara_common::VERSION);
+    println!("  {}", samara_common::ATTRIBUTION);
+    let r = readout(store, samara_common::now_ms())?;
+    // Checks are listed right after the "Device health" summary row.
+    for (label, value) in &r.rows {
+        println!("  {:<17}{value}", format!("{label}:"));
+        if *label == "Device health" {
+            for c in &r.checks {
+                println!("    [{:<7}] {:<30} {}", c.state, c.title, c.detail);
+            }
+        }
     }
     Ok(())
 }
@@ -103,7 +192,7 @@ fn print_posture(
 /// the backend counts against compliance.
 fn shown_state<'a>(
     c: &'a crate::posture::SnapshotCheck,
-    compliance: Option<&crate::state::Compliance>,
+    compliance: Option<&Compliance>,
 ) -> &'a str {
     match compliance {
         Some(x) if x.ignored.contains(&c.id) => "ignored",
@@ -122,7 +211,7 @@ fn compliance_label(state: &str) -> &'static str {
     }
 }
 
-fn sync_state(status: &crate::state::Status, now: i64) -> &'static str {
+fn sync_state(status: &Status, now: i64) -> &'static str {
     let Some(last) = status.last_sync_ms else {
         return "Waiting for first sync";
     };
@@ -147,7 +236,133 @@ fn ago(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Status;
+    use crate::posture::SnapshotCheck;
+
+    fn enrolled() -> Enrollment {
+        Enrollment {
+            agent_id: "a1".into(),
+            organization_id: "o1".into(),
+            organization_name: "Acme\u{202e}gnp.exe".into(),
+            server_addr: "agents.example.com:8443".into(),
+            server_name: "agents.example.com".into(),
+            enrolled_at_ms: 0,
+        }
+    }
+
+    fn snap(states: &[(&str, &str)]) -> Snapshot {
+        Snapshot {
+            checked_ms: 1_000_000,
+            checks: states
+                .iter()
+                .map(|(id, st)| SnapshotCheck {
+                    id: id.to_string(),
+                    title: id.to_string(),
+                    state: st.to_string(),
+                    detail: "\x1b[31mred".into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn synced(compliance: Option<&str>) -> Status {
+        Status {
+            heartbeat_secs: 60,
+            last_sync_ms: Some(1_000_000),
+            compliance: compliance.map(|s| Compliance {
+                state: s.into(),
+                failing: vec!["disk".into()],
+                ignored: vec!["firewall".into()],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn readout_health_and_headline() {
+        let now = 1_010_000;
+        let r = build(None, &Status::default(), None, now);
+        assert_eq!(
+            (r.health, r.headline.as_str()),
+            (Health::Inactive, "Not enrolled")
+        );
+
+        let e = enrolled();
+        let s = snap(&[("firewall", "fail"), ("disk", "pass"), ("sip", "pass")]);
+        let r = build(Some(&e), &synced(Some("noncompliant")), Some(&s), now);
+        assert_eq!(r.health, Health::Bad);
+        assert_eq!(r.headline, "In sync · Not compliant");
+        // Ignored firewall doesn't count; the org's failing disk does.
+        let states: Vec<&str> = r.checks.iter().map(|c| c.state.as_str()).collect();
+        assert_eq!(states, ["ignored", "FAIL", "pass"]);
+        assert!(
+            r.rows
+                .iter()
+                .any(|(l, v)| *l == "Device health" && v.starts_with("1 item"))
+        );
+
+        let ok = snap(&[("disk", "pass")]);
+        let r = build(Some(&e), &synced(Some("compliant")), Some(&ok), now);
+        assert_eq!(
+            (r.health, r.headline.as_str()),
+            (Health::Good, "In sync · Compliant")
+        );
+        for st in ["unknown", "stale", "not_evaluated"] {
+            assert_eq!(
+                build(Some(&e), &synced(Some(st)), Some(&ok), now).health,
+                Health::Attention
+            );
+        }
+        // No verdict yet: local warnings decide.
+        let warn = snap(&[("x", "warn")]);
+        assert_eq!(
+            build(Some(&e), &synced(None), Some(&warn), now).health,
+            Health::Attention
+        );
+        assert_eq!(
+            build(Some(&e), &synced(None), Some(&ok), now).health,
+            Health::Good
+        );
+
+        // Out of sync beats a (stale) compliant verdict.
+        let late = build(
+            Some(&e),
+            &synced(Some("compliant")),
+            Some(&ok),
+            now + 600_000,
+        );
+        assert_eq!(late.health, Health::Bad);
+        assert!(late.headline.starts_with("Out of sync"));
+        let mut waiting = synced(None);
+        waiting.last_sync_ms = None;
+        assert_eq!(
+            build(Some(&e), &waiting, None, now).health,
+            Health::Inactive
+        );
+    }
+
+    #[test]
+    fn readout_strings_are_display_safe() {
+        let r = build(
+            Some(&enrolled()),
+            &synced(None),
+            Some(&snap(&[("x", "pass")])),
+            1_010_000,
+        );
+        let all = r
+            .rows
+            .iter()
+            .map(|(_, v)| v.clone())
+            .chain(
+                r.checks
+                    .iter()
+                    .flat_map(|c| [c.state.clone(), c.title.clone(), c.detail.clone()]),
+            )
+            .collect::<String>();
+        assert!(
+            !all.contains('\u{202e}') && !all.contains('\x1b'),
+            "{all:?}"
+        );
+    }
 
     #[test]
     fn sync_state_rules() {

@@ -278,6 +278,25 @@ alters its state, or silences it.
   interpolated into a command. On macOS parsers match whole lines of stdout
   only. Tool output that isn't recognized maps to UNKNOWN, never PASS.
   Verified on macOS 27 and Windows 11 hosts (see posture.md).
+- **The tray helper (`samara-tray`) is outside the trusted agent.** It runs
+  as the logged-in user and only reads the display files the agent already
+  makes readable for `status` (`enrollment.toml`, `status.toml`,
+  `posture.toml`). It has no network access, no IPC with the service, writes
+  nothing, takes no input from them beyond display, and offers no actions
+  (every menu item is disabled). So compromising it, or a user faking its
+  icon, grants nothing. It has no data-directory flag (on Windows the
+  directory follows `%ProgramData%`, which a user can only change for their
+  own session). Before reading, it checks that the data directory and
+  display files are owned by root, are not symlinks and are not group- or
+  world-writable (`Store::check_display_source`), so a user who pre-creates
+  the directory can't show other users a fake "Compliant". State files over
+  1 MiB are refused (`MAX_STATE_FILE`), for every reader. Displayed strings
+  are `display_safe` and capped (tooltip 100 UTF-16 units; lines 100
+  characters before `&` is doubled to stop it forming menu mnemonics; at
+  most 30 check rows). Launch-at-login entries point at a binary in a
+  root/admin-only tree: `/Library/Samara` via a LaunchAgent in
+  `/Library/LaunchAgents`, and a quoted `Program Files` path in
+  `HKLM\...\Run` (the install script refuses anything else).
 
 **Gaps**
 - **Windows: release blocker.** `%ProgramData%` default ACLs let ordinary
@@ -289,6 +308,19 @@ alters its state, or silences it.
   independent review; not yet verified on a Windows host.)
 - Status and enrollment files are not integrity-protected. Today they are
   display-only, so they must never become inputs to security decisions.
+- **Windows: the tray needs users to read the display files.** When the
+  SYSTEM/Administrators-only DACL above is added, grant Users read on
+  `enrollment.toml`, `status.toml` and `posture.toml` only. `identity.pem`
+  and the directory itself stay admin-only, and make the tray check the
+  owner and DACL as it does on macOS. Until then, the Windows tray reads
+  through the default (too-open) `%ProgramData%` ACL and does no owner
+  check, so another user can spoof what it shows.
+- The tray is not a tamper-evident indicator: any local process can draw a
+  look-alike icon. It informs users; it does not prove compliance.
+- macOS: the owner check and the read are separate steps. A non-root admin
+  (who can write `/Library/Application Support`) could swap the directory
+  in between; such users can usually become root anyway. Parse errors show
+  part of the bad file's content, sanitised and capped.
 - **Posture is self-reported and falsifiable** by anyone with local admin
   rights (stop or patch the agent, shim the OS tools, edit
   `posture.toml`). The server treats it as evidence only. It must not

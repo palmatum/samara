@@ -148,6 +148,10 @@ mod tests {
             .unwrap()
             .self_signed(&key)
             .unwrap();
-        assert_eq!(pem_encode_cert(cert.der()).trim(), cert.pem().trim());
+        let ours = pem_encode_cert(cert.der());
+        // We always write LF; rcgen uses the platform line ending (CRLF on
+        // Windows), so compare line by line.
+        assert!(!ours.contains('\r'));
+        assert!(ours.lines().eq(cert.pem().trim().lines()), "{ours}");
     }
 }

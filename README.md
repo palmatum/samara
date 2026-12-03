@@ -21,7 +21,8 @@ your fleet.**
   adversarial tests. Every change goes through a
   [mandatory security review](docs/security/review-process.md).
 - **Zero local configuration.** Endpoints show only a read-only status
-  (organization, sync state, last sync). Everything is configured centrally
+  (organization, sync state, compliance) on the command line and in the
+  menu bar or notification area. Everything is configured centrally
   and securely on the backend.
 - **One-URL deployment.** Push the agent with an enrollment URL through your
   MDM or deployment tool. That is all the setup there is.
@@ -34,6 +35,7 @@ your fleet.**
 | Crate | What it is |
 |---|---|
 | `samara-agent` | Endpoint agent (Rust). Device posture checks, collectors, DLP enforcement, sync |
+| `samara-tray` | Read-only status indicator for the macOS menu bar and Windows notification area |
 | `samara-server` | Backend: agent gRPC endpoint (mTLS), admin REST API, compliance policy and posture alerts |
 | `samara-dlp` | Platform-independent content inspection engine |
 | `samara-proto` | Wire protocol (`proto/samara/v1/agent.proto`) |
