@@ -158,11 +158,13 @@ async fn ignoring_a_check_resolves_its_alerts_and_shows_on_the_agent() {
     .await;
     assert_eq!(alerts(&server, &org, "open").await.len(), 1);
 
-    // A rule for another platform doesn't apply to this (Linux test) agent.
+    // A rule for another platform doesn't apply to this agent (which reports
+    // the host OS: Linux, macOS or Windows in CI).
+    let other = if cfg!(windows) { "macos" } else { "windows" };
     let (s, v) = put_compliance(
         &server,
         &org,
-        json!({"rules": [{"check": "firewall", "platform": "windows", "mode": "ignore"}]}),
+        json!({"rules": [{"check": "firewall", "platform": other, "mode": "ignore"}]}),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
