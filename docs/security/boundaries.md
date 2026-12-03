@@ -172,8 +172,38 @@ privileged identity.
 revokes agents, mints enrollment tokens, or reads telemetry.
 
 **Controls**
-- **Deny by default:** every `/api/*` route sits behind `require_admin`;
-  `/healthz` is the only public route. A test enumerates every route.
+- **Deny by default:** every `/api/*` route sits behind `require_admin`.
+  The only public routes are `/healthz` and the web console's three static
+  files (`/`, `/console.js`, `/console.css`), which contain no data. A test
+  calls every `/api` route without a token. Another probes the paths a
+  scanner would try, so a new public route has to be added there
+  deliberately; a router can't be fully enumerated. A third checks the
+  static files carry no tenant data.
+- **Web console (read-only).** It reads the API with a bearer token the
+  user types in. The token is held in a JavaScript closure only: never in
+  storage, cookies or URLs, and requests use `credentials: "omit"`. With no
+  ambient credentials there is nothing for CSRF to ride on, and the API
+  sends no CORS headers, so other origins can't read responses. The console
+  only issues GETs. Endpoint-controlled strings (hostnames, OS versions,
+  check titles and details) are rendered only as text nodes, never parsed
+  as HTML. The token field is a CSS-masked text input, not
+  `type="password"`, so browsers don't offer to save it in a (possibly
+  cloud-synced) password manager. Each refresh carries a generation number:
+  a response that comes back after an org switch or sign-out is dropped,
+  so it can't show the wrong org's data or restart polling. Sign-out also
+  clears everything the dashboard showed.
+- **Browser hardening on every admin response:** a CSP of
+  `default-src 'none'` with scripts, styles and fetches from this origin
+  only (no inline code, no eval), `frame-ancestors 'none'` and
+  `form-action 'none'`, and Trusted Types with no policies
+  (`require-trusted-types-for 'script'; trusted-types 'none'`), so every
+  HTML and script sink (`innerHTML`, `eval`, ...) throws at runtime; plus
+  `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
+  `Cache-Control: no-store` and same-origin COOP/CORP. These headers cover
+  responses axum generates itself too (404, 405, extractor rejections).
+  An injection bug therefore can't run script. It could still inject inert
+  markup (for example a misleading link) in browsers without Trusted Types,
+  which is why rendering stays text-only.
 - Admin tokens are configured only as SHA-256 hashes. Comparison is
   constant-time across all configured hashes. Only the exact `Bearer` scheme
   is accepted.
@@ -198,7 +228,26 @@ revokes agents, mints enrollment tokens, or reads telemetry.
 **Code:** `crates/samara-server/src/admin.rs`.
 
 **Tests:** `samara-e2e/tests/admin_api.rs` (including
-`org_names_with_control_characters_are_rejected`), and
+`org_names_with_control_characters_are_rejected`,
+`only_healthz_and_console_files_are_public`,
+`console_is_public_static_and_hardened`, `admin_api_sends_no_cors_grants`);
+`admin.rs` `console_tests` (no HTML sinks, eval, storage, navigation or
+non-GET methods in the console's code; one `fetch` call; no inline or
+external code in its page; the CSP pinned exactly). These are string
+checks, a tripwire only: Trusted Types is the runtime guarantee. Also the
+CI `console` job, which runs `scripts/console-browser-test.mjs` in headless
+Chrome against `samara-e2e/tests/console_browser.rs`. That fixture puts XSS
+payloads in every endpoint-controlled field. The browser test checks:
+- every payload is shown as text in every column it was planted in;
+- no element the console doesn't create exists in the page;
+- there are no CSP violations;
+- Trusted Types blocks `innerHTML`;
+- there is no password field;
+- nothing is in storage or cookies;
+- sign-out clears the page and stops polling;
+- a response held in flight across sign-out is dropped.
+
+Also
 `samara-e2e/tests/posture.rs` (`posture_is_org_scoped_and_unauthenticated_reports_fail`),
 `samara-e2e/tests/compliance.rs` (`compliance_policy_input_is_validated`,
 `compliance_and_alerts_are_org_scoped`).
@@ -211,8 +260,13 @@ revokes agents, mints enrollment tokens, or reads telemetry.
   per-org roles (viewer / operator / policy-admin / owner).
 - The audit log is only structured tracing. Planned: an append-only,
   tamper-evident audit table, exportable.
-- No CSRF or browser protections yet, because there is no web UI yet. They
-  must land together with any UI.
+- The console is read-only. Admin actions in the UI need CSRF review first:
+  they must keep using the in-memory bearer token, never a cookie session.
+- No Host-header check. DNS rebinding can reach the loopback listener, but
+  only the static files are readable without a token.
+- The token is typed into a page served over plain HTTP on loopback (or an
+  SSH tunnel). Anything able to read browser memory or that local port
+  already has the token's level of access.
 - Sensitive operations (CA operations, org deletion) should require
   re-authentication or two-person approval.
 

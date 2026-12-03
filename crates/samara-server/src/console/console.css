@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+:root {
+  --bg: #f6f8fa; --fg: #1f2328; --muted: #656d76; --line: #d0d7de; --card: #fff;
+  --good: #1a7f37; --warn: #9a6700; --bad: #cf222e; --idle: #6e7781;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117; --fg: #e6edf3; --muted: #8d96a0; --line: #30363d; --card: #161b22;
+    --good: #3fb950; --warn: #d29922; --bad: #f85149; --idle: #8b949e;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--bg); color: var(--fg); }
+header { display: flex; gap: 1rem; align-items: center; padding: .75rem 1.5rem;
+  background: var(--card); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 1.1rem; margin: 0 1rem 0 0; }
+header #updated { margin-left: auto; }
+main { padding: 1rem 1.5rem; max-width: 1200px; }
+h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+.muted { color: var(--muted); }
+.error { color: var(--bad); }
+input, select, button { font: inherit; padding: .35rem .6rem; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--card); color: var(--fg); }
+button { cursor: pointer; }
+#login-form { display: flex; gap: .5rem; max-width: 520px; }
+#login-form input { flex: 1; }
+table { width: 100%; border-collapse: collapse; background: var(--card);
+  border: 1px solid var(--line); border-radius: 6px; }
+th, td { text-align: left; padding: .45rem .7rem; border-bottom: 1px solid var(--line);
+  vertical-align: top; }
+th { font-weight: 600; color: var(--muted); font-size: .85rem; }
+tr:last-child td { border-bottom: none; }
+#agents tbody tr { cursor: pointer; }
+#agents tbody tr:hover, #agents tbody tr.selected { background: color-mix(in srgb, var(--line) 35%, transparent); }
+td.empty { color: var(--muted); text-align: center; }
+td.detail { color: var(--muted); max-width: 32rem; overflow-wrap: anywhere; }
+.badge { display: inline-block; padding: .05rem .5rem; border-radius: 999px; font-size: .8rem;
+  font-weight: 600; border: 1px solid currentColor; white-space: nowrap; }
+.good { color: var(--good); } .warn { color: var(--warn); }
+.bad { color: var(--bad); } .idle { color: var(--idle); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: .75rem; }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .75rem 1rem; }
+.tile .n { font-size: 1.6rem; font-weight: 600; }
+.counts span { margin-right: .6rem; white-space: nowrap; }
+footer { padding: 1rem 1.5rem; font-size: .8rem; }
+
+/* Masks the token input without making it a password field (see index.html). */
+.secret { -webkit-text-security: disc; }

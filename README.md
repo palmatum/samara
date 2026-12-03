@@ -36,7 +36,7 @@ your fleet.**
 |---|---|
 | `samara-agent` | Endpoint agent (Rust). Device posture checks, collectors, DLP enforcement, sync |
 | `samara-tray` | Read-only status indicator for the macOS menu bar and Windows notification area |
-| `samara-server` | Backend: agent gRPC endpoint (mTLS), admin REST API, compliance policy and posture alerts |
+| `samara-server` | Backend: agent gRPC endpoint (mTLS), admin REST API, read-only web console, compliance policy and posture alerts |
 | `samara-dlp` | Platform-independent content inspection engine |
 | `samara-proto` | Wire protocol (`proto/samara/v1/agent.proto`) |
 | `samara-common` | Shared types |
@@ -69,6 +69,10 @@ URL=$(curl -s -H "Authorization: Bearer $TOKEN" -d '{"ttl_hours":1}' \
 echo "$URL" | cargo run -p samara-agent -- --data-dir dev-data enroll -
 cargo run -p samara-agent -- --data-dir dev-data run &
 cargo run -p samara-agent -- --data-dir dev-data status
+
+# 6. Web console (read-only): open http://localhost:8080/ and sign in with
+#    the admin token. From another machine, tunnel it:
+#    ssh -L 8080:127.0.0.1:8080 <server-host>
 ```
 
 ## Testing
@@ -77,6 +81,11 @@ cargo run -p samara-agent -- --data-dir dev-data status
 cargo test --workspace                       # unit + e2e + adversarial tests
 cargo clippy --all-targets -- -D warnings
 cargo deny check
+
+# Web console in headless Chrome against hostile data (needs Node 22+)
+SAMARA_CONSOLE_FIXTURE=/tmp/fx.json \
+  cargo test -p samara-e2e --test console_browser -- --ignored &
+node scripts/console-browser-test.mjs /tmp/fx.json
 ```
 
 ## Contributing

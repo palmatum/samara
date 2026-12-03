@@ -61,11 +61,39 @@ async fn every_api_route_requires_admin_token() {
     }
 }
 
+/// The public routes are `/healthz` and the console's three static files
+/// (tested below). Anything else is either under `/api/v1` (the route test
+/// above) or does not exist. Probes the paths a scanner would try, since a
+/// router can't be enumerated: a new public route has to show up here.
 #[tokio::test]
-async fn healthz_is_the_only_public_route() {
+async fn only_healthz_and_console_files_are_public() {
     let server = Server::start().await;
     let (status, _) = call(&server, "GET", "/healthz", None, None).await;
     assert_eq!(status, StatusCode::OK);
+    for path in [
+        "/index.html",
+        "/console",
+        "/console.js.map",
+        "/static/console.js",
+        "/favicon.ico",
+        "/admin",
+        "/metrics",
+        "/debug",
+        "/debug/pprof",
+        "/status",
+        "/.env",
+        "/api",
+        "/api/v1",
+        "/api/v1/",
+        "/api/v2/orgs",
+        "/v1/orgs",
+    ] {
+        let (status, _) = call(&server, "GET", path, None, None).await;
+        assert!(
+            status == StatusCode::NOT_FOUND || status == StatusCode::UNAUTHORIZED,
+            "{path} is public: {status}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -175,4 +203,138 @@ fn admin_listener_refuses_non_loopback() {
     assert!(samara_server::admin::check_bind(&"10.0.0.5:8080".parse().unwrap()).is_err());
     assert!(samara_server::admin::check_bind(&"127.0.0.1:8080".parse().unwrap()).is_ok());
     assert!(samara_server::admin::check_bind(&"[::1]:8080".parse().unwrap()).is_ok());
+}
+
+/// Raw GET response (status, headers, body) from the admin router.
+async fn raw(
+    server: &Server,
+    uri: &str,
+    auth: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    raw_req(server, "GET", uri, auth, None).await
+}
+
+async fn raw_req(
+    server: &Server,
+    method: &str,
+    uri: &str,
+    auth: Option<&str>,
+    json: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(a) = auth {
+        req = req.header(header::AUTHORIZATION, a);
+    }
+    let body = match json {
+        Some(j) => {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(j.to_owned())
+        }
+        None => Body::empty(),
+    };
+    let resp = samara_server::admin::router(server.app.clone())
+        .oneshot(req.body(body).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = resp.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    (
+        parts.status,
+        parts.headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn assert_hardened(h: &axum::http::HeaderMap, what: &str) {
+    assert_eq!(
+        h["content-security-policy"],
+        samara_server::admin::CSP,
+        "{what}"
+    );
+    assert_eq!(h["x-content-type-options"], "nosniff", "{what}");
+    assert_eq!(h["x-frame-options"], "DENY", "{what}");
+    assert_eq!(h["cache-control"], "no-store", "{what}");
+    assert_eq!(h["referrer-policy"], "no-referrer", "{what}");
+    assert_eq!(h["cross-origin-opener-policy"], "same-origin", "{what}");
+    assert_eq!(h["cross-origin-resource-policy"], "same-origin", "{what}");
+}
+
+/// The console's files are public, so they must carry no tenant data, and
+/// every admin response (including refusals and 404s) is browser-hardened.
+#[tokio::test]
+async fn console_is_public_static_and_hardened() {
+    let server = Server::start().await;
+    let org = server.app.store.create_org("SecretCorp".into());
+    for (path, ctype) in [
+        ("/", "text/html"),
+        ("/console.js", "text/javascript"),
+        ("/console.css", "text/css"),
+    ] {
+        let (s, h, body) = raw(&server, path, None).await;
+        assert_eq!(s, StatusCode::OK, "{path}");
+        assert!(
+            h["content-type"].to_str().unwrap().starts_with(ctype),
+            "{path}"
+        );
+        assert_hardened(&h, path);
+        assert!(
+            !body.contains("SecretCorp") && !body.contains(&org.id),
+            "{path} leaks data"
+        );
+    }
+    // The data stays behind the token.
+    let (s, h, body) = raw(&server, "/api/v1/orgs", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(!body.contains("SecretCorp"));
+    assert_hardened(&h, "401");
+    let (s, h, body) = raw(&server, "/api/v1/orgs", Some(&bearer())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("SecretCorp"));
+    assert_hardened(&h, "api");
+    let (s, h, _) = raw(&server, "/nope", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_hardened(&h, "404");
+    // Responses axum generates itself (method not allowed, extractor
+    // rejections) are hardened too.
+    let (s, h, _) = raw_req(&server, "DELETE", "/console.js", None, None).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    assert_hardened(&h, "405");
+    let (s, h, _) = raw_req(&server, "POST", "/api/v1/orgs", Some(&bearer()), Some("{")).await;
+    assert!(s.is_client_error(), "bad json: {s}");
+    assert_hardened(&h, "bad json");
+    let uri = format!("/api/v1/orgs/{}/alerts?status=bogus", org.id);
+    let (s, h, _) = raw(&server, &uri, Some(&bearer())).await;
+    assert!(s.is_client_error(), "bad query: {s}");
+    assert_hardened(&h, "bad query");
+}
+
+/// Cross-origin pages can't read the API: no CORS headers are ever sent, so
+/// a browser blocks the response even if the request is made.
+#[tokio::test]
+async fn admin_api_sends_no_cors_grants() {
+    let server = Server::start().await;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    let req = Request::builder()
+        .uri("/api/v1/orgs")
+        .header("origin", "https://evil.example")
+        .header("authorization", bearer())
+        .body(Body::empty())
+        .unwrap();
+    let resp = samara_server::admin::router(server.app.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert!(
+        resp.headers()
+            .keys()
+            .all(|k| !k.as_str().starts_with("access-control-")),
+        "{:?}",
+        resp.headers()
+    );
 }
