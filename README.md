@@ -37,7 +37,7 @@ your fleet.**
 |---|---|
 | `samara-agent` | Endpoint agent (Rust). Device posture checks, collectors, DLP enforcement, sync |
 | `samara-tray` | Read-only status indicator for the macOS menu bar and Windows notification area |
-| `samara-server` | Backend: agent gRPC endpoint (mTLS), admin REST API, read-only web console, compliance policy and posture alerts |
+| `samara-server` | Backend: agent gRPC endpoint (mTLS), admin REST API, web console, audit log, compliance policy and posture alerts |
 | `samara-dlp` | Platform-independent content inspection engine |
 | `samara-proto` | Wire protocol (`proto/samara/v1/agent.proto`) |
 | `samara-common` | Shared types |
@@ -71,7 +71,7 @@ echo "$URL" | cargo run -p samara-agent -- --data-dir dev-data enroll -
 cargo run -p samara-agent -- --data-dir dev-data run &
 cargo run -p samara-agent -- --data-dir dev-data status
 
-# 6. Web console (read-only): open http://localhost:8080/ and sign in with
+# 6. Web console: open http://localhost:8080/ and sign in with
 #    the admin token. From another machine, tunnel it:
 #    ssh -L 8080:127.0.0.1:8080 <server-host>
 ```
@@ -82,6 +82,10 @@ example) and `[[admins]]` with a role per person, optionally limited to some
 organizations. To serve the console beyond loopback, set `[admin_tls]`; the
 server refuses a non-loopback `admin_listen` without it. See
 `samara-server.example.toml` and boundary B4 in `docs/security/boundaries.md`.
+
+Every admin change (and every refused attempt) is recorded in an append-only,
+hash-chained audit log, shown in the console and at `/api/v1/orgs/{org}/audit`.
+Check the chain with `samara-server verify-audit --config samara-server.toml`.
 
 ## Testing
 

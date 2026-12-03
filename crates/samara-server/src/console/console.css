@@ -47,3 +47,12 @@ footer { padding: 1rem 1.5rem; font-size: .8rem; }
 
 /* Masks the token input without making it a password field (see index.html). */
 .secret { -webkit-text-security: disc; }
+
+.controls { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: .5rem 0; }
+#enroll-uses { width: 8rem; }
+.url { width: 100%; font-family: ui-monospace, monospace; }
+textarea { width: 100%; font: 13px/1.4 ui-monospace, monospace; padding: .5rem;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); }
+button.danger { color: var(--bad); border-color: var(--bad); }
+button:disabled { opacity: .5; cursor: default; }
+#action-status:empty, #compliance-msg:empty { display: none; }

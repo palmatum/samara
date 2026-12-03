@@ -13,6 +13,9 @@
 //! * Only SHA-256 hashes of admin tokens are configured; comparison is
 //!   constant-time.
 //! * The listener refuses non-loopback addresses unless it serves TLS.
+//! * Every authenticated mutation, allowed or refused, is written to the
+//!   append-only audit log ([`audit`]); handlers add details with
+//!   [`AuditDetail`].
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,11 +31,11 @@ use samara_proto::v1::{Action, DlpRule, Policy, Severity};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::auth::{self, CSRF_HEADER, LOGIN_COOKIE, Principal, SESSION_COOKIE, Via};
 use crate::compliance;
-use crate::store::{AlertFilter, StoreError};
+use crate::store::{AlertFilter, NewAudit, StoreError};
 
 type AdminState = crate::App;
 
@@ -65,6 +68,8 @@ pub fn router(state: AdminState) -> Router {
         )
         .route("/orgs/{org}/policy", get(get_policy).put(put_policy))
         .route("/orgs/{org}/events", get(list_events))
+        .route("/orgs/{org}/audit", get(org_audit))
+        .route("/audit", get(all_audit))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let tls = state.admin_tls.is_some();
     let mut r = Router::new()
@@ -404,33 +409,99 @@ async fn authorize(
     next: Next,
 ) -> Response {
     let Some(p) = principal(&s, req.headers()) else {
+        // Unauthenticated requests are not recorded: anyone could fill the
+        // log with them.
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let mutation = is_mutation(req.method());
-    if mutation && !csrf_ok(&p, req.headers()) {
-        warn!(who = ?p.who, "admin request refused: CSRF check failed");
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let route = matched.as_str();
-    let route = route.strip_prefix("/api/v1").unwrap_or(route);
-    match auth::required_role(req.method(), route) {
-        Some(need) if p.role >= need => {}
-        _ => return StatusCode::FORBIDDEN.into_response(),
-    }
-    // Outside the principal's organizations is indistinguishable from an
-    // organization that doesn't exist.
-    if let Some((_, org)) = params.iter().find(|(k, _)| *k == "org")
-        && !p.sees_org(org)
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let (method, path) = (req.method().clone(), req.uri().path().to_string());
-    req.extensions_mut().insert(p.clone());
-    let resp = next.run(req).await;
+    let route = route.strip_prefix("/api/v1").unwrap_or(route).to_string();
+    let param = |name: &str| {
+        params
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.to_string())
+    };
+    let org = param("org");
+    let method = req.method().clone();
+    let mutation = is_mutation(&method);
+    let resp = 'resp: {
+        if mutation && !csrf_ok(&p, req.headers()) {
+            warn!(who = ?p.who, "admin request refused: CSRF check failed");
+            break 'resp refused(StatusCode::FORBIDDEN, "csrf");
+        }
+        match auth::required_role(&method, &route) {
+            Some(need) if p.role >= need => {}
+            _ => break 'resp refused(StatusCode::FORBIDDEN, "role"),
+        }
+        // Outside the principal's organizations is indistinguishable from
+        // an organization that doesn't exist.
+        if let Some(org) = &org
+            && !p.sees_org(org)
+        {
+            break 'resp refused(StatusCode::NOT_FOUND, "organization scope");
+        }
+        req.extensions_mut().insert(p.clone());
+        next.run(req).await
+    };
     if mutation {
-        info!(who = ?p.who, %method, path = ?path, status = resp.status().as_u16(), "audit: admin request");
+        let d = resp.extensions().get::<AuditDetail>().cloned();
+        audit(
+            &s,
+            NewAudit {
+                at_ms: samara_common::now_ms(),
+                actor: p.who.clone(),
+                org_id: org.or_else(|| d.as_ref().and_then(|d| d.org_id.clone())),
+                action: format!("{method} {route}"),
+                target: param("id"),
+                status: resp.status().as_u16(),
+                detail: d.map_or(serde_json::Value::Null, |d| d.detail),
+            },
+        );
     }
     resp
+}
+
+/// A refusal by [`authorize`], with the reason for the audit log.
+fn refused(status: StatusCode, why: &'static str) -> Response {
+    let mut r = status.into_response();
+    r.extensions_mut().insert(AuditDetail {
+        org_id: None,
+        detail: serde_json::json!({ "refused": why }),
+    });
+    r
+}
+
+/// What a handler adds to its audit entry (as a response extension). Never
+/// put secrets here (enrollment tokens or URLs).
+#[derive(Clone, Debug)]
+pub struct AuditDetail {
+    /// For actions whose organization isn't in the path (creating one).
+    pub org_id: Option<String>,
+    pub detail: serde_json::Value,
+}
+
+fn with_audit(mut r: Response, org_id: Option<String>, detail: serde_json::Value) -> Response {
+    r.extensions_mut().insert(AuditDetail { org_id, detail });
+    r
+}
+
+/// Append to the audit log, and log the entry with its chain hash so copies
+/// of the server log anchor the chain. A failed append is logged loudly;
+/// the action itself has already happened.
+fn audit(s: &AdminState, e: NewAudit) {
+    match s.store.append_audit(e) {
+        Ok(e) => info!(
+            seq = e.seq,
+            hash = %e.hash,
+            who = ?e.actor,
+            org_id = ?e.org_id,
+            action = ?e.action,
+            target = ?e.target,
+            status = e.status,
+            "audit: recorded"
+        ),
+        Err(err) => error!(error = %err, "audit: FAILED to record an admin action"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,14 +610,27 @@ async fn callback(
             return text(StatusCode::FORBIDDEN, "Sign-in failed.");
         }
     };
+    let event = |action: &str, status: StatusCode| NewAudit {
+        at_ms: samara_common::now_ms(),
+        actor: id.email.clone(),
+        org_id: None,
+        action: action.into(),
+        target: None,
+        status: status.as_u16(),
+        detail: serde_json::json!({ "sub": id.sub }),
+    };
     let Some((session, _)) = s.auth.create_session(&id.email, now) else {
-        warn!(email = ?id.email, sub = ?id.sub, "audit: admin sign-in refused: not an admin");
+        // Recorded: only a verified account of the allowed domain gets here.
+        audit(
+            &s,
+            event("sign-in refused: not an admin", StatusCode::FORBIDDEN),
+        );
         return text(
             StatusCode::FORBIDDEN,
             "This account may not administer Samara.",
         );
     };
-    info!(email = ?id.email, sub = ?id.sub, "audit: admin signed in");
+    audit(&s, event("sign-in", StatusCode::OK));
     let mut r = (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         SIGNED_IN_HTML,
@@ -615,7 +699,18 @@ async fn logout(State(s): State<AdminState>, headers: HeaderMap) -> Response {
         return StatusCode::FORBIDDEN.into_response();
     }
     s.auth.end_session(id);
-    info!(email = ?p.who, "audit: admin signed out");
+    audit(
+        &s,
+        NewAudit {
+            at_ms: samara_common::now_ms(),
+            actor: p.who,
+            org_id: None,
+            action: "sign-out".into(),
+            target: None,
+            status: StatusCode::NO_CONTENT.as_u16(),
+            detail: serde_json::Value::Null,
+        },
+    );
     done
 }
 
@@ -684,7 +779,7 @@ struct CreateOrg {
 async fn create_org(
     State(s): State<AdminState>,
     Json(b): Json<CreateOrg>,
-) -> Result<(StatusCode, Json<crate::store::Org>), ApiError> {
+) -> Result<Response, ApiError> {
     if !samara_common::valid_name(&b.name) {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -693,8 +788,13 @@ async fn create_org(
             .into());
     }
     let org = s.store.create_org(b.name)?;
-    info!(org_id = ?org.id, name = ?org.name, "audit: organization created");
-    Ok((StatusCode::CREATED, Json(org)))
+    let detail = serde_json::json!({ "name": org.name });
+    let id = Some(org.id.clone());
+    Ok(with_audit(
+        (StatusCode::CREATED, Json(org)).into_response(),
+        id,
+        detail,
+    ))
 }
 
 async fn list_orgs(
@@ -728,27 +828,35 @@ async fn create_token(
     State(s): State<AdminState>,
     Path(org): Path<String>,
     Json(b): Json<CreateToken>,
-) -> Result<(StatusCode, Json<CreatedToken>), ApiError> {
+) -> Result<Response, ApiError> {
     let ttl_hours = i64::from(b.ttl_hours.unwrap_or(24).clamp(1, 24 * 30));
     let expires_at_ms = samara_common::now_ms() + ttl_hours * 3_600_000;
     let (id, token) = s
         .store
         .create_token(&org, expires_at_ms, b.max_uses)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    info!(org_id = ?org, token_id = ?id, ttl_hours, max_uses = ?b.max_uses, "audit: enrollment token created");
     let enrollment_url = format!(
         "{}/enroll/{token}?ca={}",
         s.agent_public_url.trim_end_matches('/'),
         s.pki.root_pin
     );
-    Ok((
-        StatusCode::CREATED,
-        Json(CreatedToken {
-            id,
-            expires_at_ms,
-            max_uses: b.max_uses,
-            enrollment_url,
-        }),
+    // The token and URL are secrets: never in the audit detail.
+    let detail = serde_json::json!({
+        "token_id": id, "ttl_hours": ttl_hours, "max_uses": b.max_uses,
+    });
+    Ok(with_audit(
+        (
+            StatusCode::CREATED,
+            Json(CreatedToken {
+                id,
+                expires_at_ms,
+                max_uses: b.max_uses,
+                enrollment_url,
+            }),
+        )
+            .into_response(),
+        None,
+        detail,
     ))
 }
 
@@ -765,9 +873,6 @@ async fn revoke_token(
     Path((org, id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let found = s.store.revoke_token(&org, &id)?;
-    if found {
-        info!(org_id = ?org, token_id = ?id, "audit: enrollment token revoked");
-    }
     done(found)
 }
 
@@ -833,7 +938,7 @@ async fn put_compliance(
     State(s): State<AdminState>,
     Path(org): Path<String>,
     Json(policy): Json<compliance::CompliancePolicy>,
-) -> ApiResult<serde_json::Value> {
+) -> Result<Response, ApiError> {
     policy
         .validate()
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
@@ -842,14 +947,15 @@ async fn put_compliance(
         .store
         .set_compliance(&org, policy)?
         .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
-    info!(org_id = ?org, version, "audit: compliance policy updated");
     // Re-judge every device now, so e.g. ignoring a check closes its alerts.
     let now = samara_common::now_ms();
     for agent in s.store.agents(&org)? {
         compliance::reevaluate(&s.store, &agent, now)?;
     }
-    Ok(Json(
-        serde_json::json!({ "version": version, "warnings": warnings }),
+    Ok(with_audit(
+        Json(serde_json::json!({ "version": version, "warnings": warnings })).into_response(),
+        None,
+        serde_json::json!({ "version": version }),
     ))
 }
 
@@ -991,7 +1097,7 @@ async fn put_policy(
     State(s): State<AdminState>,
     Path(org): Path<String>,
     Json(doc): Json<PolicyDoc>,
-) -> ApiResult<serde_json::Value> {
+) -> Result<Response, ApiError> {
     let mut rules = Vec::with_capacity(doc.dlp_rules.len());
     for r in doc.dlp_rules {
         let bad = |what: &str| {
@@ -1022,8 +1128,40 @@ async fn put_policy(
         .store
         .set_policy(&org, policy)?
         .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
-    info!(org_id = ?org, version, "audit: policy updated");
-    Ok(Json(serde_json::json!({ "version": version })))
+    Ok(with_audit(
+        Json(serde_json::json!({ "version": version })).into_response(),
+        None,
+        serde_json::json!({ "version": version }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditQuery {
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+const AUDIT_PAGE_MAX: usize = 500;
+
+/// One organization's audit entries, newest first.
+async fn org_audit(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+    Query(q): Query<AuditQuery>,
+) -> ApiResult<Vec<crate::store::AuditEntry>> {
+    require_org(&s, &org)?;
+    let limit = q.limit.unwrap_or(100).min(AUDIT_PAGE_MAX);
+    Ok(Json(s.store.audit(Some(&org), q.before, limit)?))
+}
+
+/// Every audit entry (owners): includes sign-ins and organization creation.
+async fn all_audit(
+    State(s): State<AdminState>,
+    Query(q): Query<AuditQuery>,
+) -> ApiResult<Vec<crate::store::AuditEntry>> {
+    let limit = q.limit.unwrap_or(100).min(AUDIT_PAGE_MAX);
+    Ok(Json(s.store.audit(None, q.before, limit)?))
 }
 
 #[derive(Deserialize)]
@@ -1121,33 +1259,60 @@ mod console_tests {
     }
 
     #[test]
-    fn console_is_read_only() {
+    fn console_writes_only_what_it_should() {
         let js = js_code();
-        let words: Vec<&str> = js.split(|c: char| !c.is_ascii_alphanumeric()).collect();
-        for m in ["put", "patch", "delete"] {
-            assert!(!words.contains(&m), "console.js issues {m}");
+        // No DELETE or PATCH verbs anywhere.
+        for v in ["\"delete\"", "\"patch\"", "'delete'", "'patch'", "`"] {
+            assert!(!js.contains(v), "console.js has {v}");
         }
-        // Every request() call is a GET, except the one sign-out POST.
+        // One fetch, whose method is request()'s verb.
         assert_eq!(js.matches("method:").count(), 1);
         assert!(js.contains("method: verb,"));
-        let calls: Vec<&str> = js.split("request(").skip(1).collect();
-        let mut posts = 0;
-        for c in &calls {
-            if c.starts_with("verb, path, background)") {
-                continue; // the definition
-            }
-            if c.starts_with("\"post\", \"/auth/logout\")") {
-                posts += 1;
-                continue;
-            }
-            assert!(
-                c.starts_with("\"get\", \""),
-                "non-GET request: {}",
-                &c[..c.len().min(40)]
-            );
-        }
-        assert_eq!(posts, 1, "one sign-out POST");
-        assert_eq!(words.iter().filter(|w| **w == "post").count(), 1);
+        // Every request() call is a GET, the sign-out POST or mutate().
+        let mut calls: Vec<&str> = js
+            .split("request(")
+            .skip(1)
+            .map(|c| &c[..c.find(';').unwrap_or(c.len())])
+            .filter(|c| !c.starts_with("\"get\", "))
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            [
+                "\"post\", \"/auth/logout\")",
+                "verb, \"/api/v1\" + path, false, body)",
+                "verb, path, background, body) {\n    const headers = {}",
+            ]
+        );
+        // And these are all the writes the console can make: each an
+        // existing, role-checked admin API route (see auth::required_role).
+        let mut writes: Vec<&str> = js
+            .split("mutate(")
+            .skip(1)
+            .map(|c| &c[..c.find(';').unwrap()])
+            .collect();
+        writes.sort_unstable();
+        assert_eq!(
+            writes,
+            [
+                "\"post\", \"/orgs\", { name })",
+                "\"post\", \"/orgs/\" + enc(o) + \"/agents/\" + enc(id) + \"/revoke\")",
+                "\"post\", \"/orgs/\" + enc(o) + \"/alerts/\" + enc(a.id) + \"/acknowledge\")",
+                "\"post\", \"/orgs/\" + enc(o) + \"/enrollment-tokens\", body)",
+                "\"post\", \"/orgs/\" + enc(o) + \"/enrollment-tokens/\" + enc(t.id) + \"/revoke\")",
+                "\"put\", \"/orgs/\" + enc(o) + \"/compliance\", policy)",
+            ]
+        );
+        // In session mode every write carries the CSRF token (the server
+        // refuses it otherwise; this keeps the console working).
+        assert!(
+            js.contains("else if (csrf && verb !== \"get\") headers[\"x-samara-csrf\"] = csrf;")
+        );
+        // Destructive actions ask first.
+        assert_eq!(js.matches("confirm(").count(), 1);
+        // The one-time enrollment URL goes into a read-only input, nowhere else.
+        assert_eq!(js.matches("enrollment_url").count(), 1);
+        assert!(js.contains("$(\"enroll-url\").value = created.enrollment_url;"));
     }
 
     #[test]

@@ -99,6 +99,9 @@ pub fn required_role(method: &Method, route: &str) -> Option<Role> {
         "/orgs/{org}/policy" if read => Viewer,
         "/orgs/{org}/policy" if method == Method::PUT => PolicyAdmin,
         "/orgs/{org}/events" if read => Viewer,
+        "/orgs/{org}/audit" if read => Viewer,
+        // Includes events outside any organization (sign-ins, new orgs).
+        "/audit" if read => Owner,
         _ => return None,
     })
 }
@@ -221,8 +224,16 @@ impl Auth {
             .token_hashes
             .iter()
             .fold(subtle::Choice::from(0), |acc, t| acc | t.ct_eq(&h));
+        // Name the token by a prefix of its configured hash (not secret), so
+        // the audit log tells tokens apart. Which one matched is no secret
+        // once the token is known to be valid.
+        let name = |t: &[u8; 32]| format!("admin-token:{}", &hex::encode(t)[..12]);
         bool::from(ok).then(|| Principal {
-            who: "admin-token".into(),
+            who: self
+                .token_hashes
+                .iter()
+                .find(|t| **t == h)
+                .map_or_else(|| "admin-token".into(), name),
             role: Role::Owner,
             orgs: None,
             via: Via::Token,

@@ -47,7 +47,7 @@ const failures = [];
 // Tags the console itself creates. Anything else in the page is injected markup.
 const ALLOWED_TAGS = ["header", "strong", "span", "label", "select", "option", "button", "main",
   "section", "h1", "h2", "p", "form", "input", "div", "table", "thead", "tbody", "tr", "th",
-  "td", "footer", "small", "script", "a"];
+  "td", "footer", "small", "script", "a", "textarea"];
 const check = (ok, what) => { if (!ok) failures.push(what); console.log((ok ? "ok   " : "FAIL ") + what); };
 try {
   const wsUrl = await new Promise((resolve, reject) => {
@@ -139,11 +139,109 @@ try {
   check(await evaluate(`(() => { try { document.createElement("div")["inner" + "HTML"] = "<b>x</b>"; return false; }
     catch (e) { return e instanceof TypeError; } })()`), "Trusted Types block HTML sinks");
 
+  // Admin actions (an admin token acts as owner). Each goes through the UI,
+  // and what comes back (including server error text) stays inert.
+  const text = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
+  const click = (sel) => evaluate(`(() => { const b = document.querySelector(${JSON.stringify(sel)});
+    if (!b || b.hidden || b.disabled) return false; b.click(); return true; })()`);
+  check(await evaluate(`!document.getElementById("new-org").hidden
+    && !document.getElementById("enroll-controls").hidden
+    && !document.getElementById("compliance").hidden
+    && !document.getElementById("revoke-agent").hidden`), "owner sees every admin control");
+
+  const ackButtons = () => evaluate(`document.querySelectorAll("#alerts tbody button").length`);
+  const unacked = await ackButtons();
+  check(await click("#alerts tbody button"), "acknowledge button shown");
+  await sleep(1500);
+  check(await text("action-status") === "Alert acknowledged.", "alert acknowledged");
+  check(await evaluate(`[...document.querySelectorAll("#alerts tbody td")].some((t) => t.textContent === "Acknowledged")`)
+    && await ackButtons() === unacked - 1, "acknowledged alert has no button");
+
+  await evaluate(`document.getElementById("enroll-uses").value = "2"; true`);
+  check(await click("#enroll-create"), "enrollment button shown");
+  await sleep(1500);
+  const enrollUrl = await evaluate(`document.getElementById("enroll-url").value`);
+  check(/^https:\/\/[^/]+\/enroll\/[^?]+\?ca=/.test(enrollUrl) &&
+    !(await evaluate(`document.getElementById("enroll-result").hidden`)), "enrollment URL shown once");
+  check(await evaluate(`document.getElementById("enroll-url").readOnly`), "enrollment URL is read-only");
+  check(!(await evaluate(`document.body.innerText`)).includes(enrollUrl.split("/enroll/")[1]),
+    "enrollment token not rendered as page text");
+  check(await evaluate(`[...document.querySelectorAll("#tokens tbody td")].some((t) => t.textContent === "0 / 2")`),
+    "new token listed with its use limit");
+  // Revoke the token just created (its row is the one with "0 / 2").
+  const newRow = `[...document.querySelectorAll("#tokens tbody tr")]
+    .find((r) => r.children[2] && r.children[2].textContent === "0 / 2")`;
+  check(await evaluate(`(() => { const b = (${newRow})?.querySelector("button.danger");
+    if (!b) return false; b.click(); return true; })()`), "token revoke button shown");
+  await sleep(1500);
+  check(await text("action-status") === "Enrollment token revoked." &&
+    await evaluate(`(${newRow})?.children[3].textContent === "Revoked"`), "new token revoked");
+
+  await sleep(500);
+  check((await evaluate(`document.getElementById("compliance-json").value`)).includes('"rules"'),
+    "compliance rules loaded");
+  await evaluate(`document.getElementById("compliance-json").value = "{nope"; true`);
+  await click("#compliance-save");
+  await sleep(500);
+  check((await text("compliance-msg")).startsWith("Not valid JSON"), "invalid JSON refused locally");
+  // The server's rejection names the bad field: a payload, shown as text.
+  await evaluate(`document.getElementById("compliance-json").value =
+    JSON.stringify({ rules: [], [${JSON.stringify(fx.payloads[0])}]: 1 }); true`);
+  await click("#compliance-save");
+  await sleep(1500);
+  const refusal = await text("action-status");
+  check(refusal.startsWith("Failed: HTTP 422") && refusal.includes(fx.payloads[0]),
+    "server rejection shown as text");
+  check(await text("compliance-msg") === "", "earlier message cleared on save");
+  await evaluate(`document.getElementById("compliance-json").value =
+    JSON.stringify({ rules: [{ check: "firewall", mode: "ignore" }] }); true`);
+  await click("#compliance-save");
+  await sleep(1500);
+  const saved = await text("compliance-msg");
+  check(saved.startsWith("Saved as version"), "compliance rules saved" + (saved.startsWith("Saved") ? "" : ": " + saved + " / " + await text("action-status")));
+
+  await evaluate(`window.confirm = () => true; true`);
+  check(await click("#revoke-agent"), "revoke device button shown");
+  await sleep(1500);
+  check(await text("action-status") === "Device revoked." &&
+    await evaluate(`document.getElementById("revoke-agent").hidden`), "device revoked");
+
+  const orgName = fx.payloads[0] + " " + fx.payloads[2]; // names are capped at 100
+  await evaluate(`document.getElementById("new-org-name").value = ${JSON.stringify(orgName)}; true`);
+  check(await click("#new-org-create"), "new organization button shown");
+  await sleep(1500);
+  check(await text("action-status") === "Organization created." &&
+    await evaluate(`document.getElementById("org").selectedOptions[0].textContent === ${JSON.stringify(orgName)}`),
+    "new organization created and selected");
+  // Back to the first organization: its audit log has every action above.
+  await evaluate(`const o = document.getElementById("org"); o.value = ${JSON.stringify(fx.org)};
+    o.dispatchEvent(new Event("change")); true`);
+  await sleep(1500);
+  const actions = await evaluate(`[...document.querySelectorAll("#audit tbody td:nth-child(3)")].map((t) => t.textContent)`);
+  for (const a of ["POST /orgs/{org}/alerts/{id}/acknowledge", "POST /orgs/{org}/enrollment-tokens",
+    "POST /orgs/{org}/enrollment-tokens/{id}/revoke", "PUT /orgs/{org}/compliance",
+    "POST /orgs/{org}/agents/{id}/revoke"]) {
+    check(actions.includes(a), "audit log shows " + a);
+  }
+  check(await evaluate(`document.getElementById("enroll-url").value === ""
+    && document.getElementById("enroll-result").hidden`), "enrollment URL forgotten on org change");
+  check(await evaluate(`window.__xss === undefined`), "no payload executed by admin actions");
+  const tags2 = await evaluate(`[...new Set([...document.body.querySelectorAll("*")].map((e) => e.localName))]`);
+  check(tags2.every((t) => ALLOWED_TAGS.includes(t)), "admin actions render no markup");
+
+  // A fresh enrollment URL on screen, to check sign-out forgets it.
+  await click("#enroll-create");
+  await sleep(1500);
+  check((await evaluate(`document.getElementById("enroll-url").value`)).includes("/enroll/"),
+    "second enrollment URL shown");
+
   // Signing out forgets the token and everything shown, and stops polling.
   await evaluate(`document.getElementById("logout").click(); true`);
   check(await evaluate(`document.getElementById("login").hidden === false`), "sign out returns to login");
-  check(await evaluate(`document.querySelectorAll("#agents tr td, #alerts tr td, #checks tr td, #org option").length === 0
-    && document.getElementById("tiles").childElementCount === 0`), "sign out clears the dashboard");
+  check(await evaluate(`document.querySelectorAll("#agents tr td, #alerts tr td, #checks tr td, #tokens tr td, #audit tr td, #org option").length === 0
+    && document.getElementById("tiles").childElementCount === 0
+    && document.getElementById("enroll-url").value === ""
+    && document.getElementById("compliance-json").value === ""`), "sign out clears the dashboard");
   const before = events.filter((e) => e.method === "Network.requestWillBeSent").length;
   await sleep(6000);
   const after = events.filter((e) => e.method === "Network.requestWillBeSent").length;

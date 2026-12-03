@@ -38,6 +38,7 @@ hyper = { version = "1.13.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 rustls = { version = "0.23.47", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+hex = "0.4.3"
 
 [dev-dependencies]
 rcgen = "0.14.10"

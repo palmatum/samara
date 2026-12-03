@@ -262,8 +262,18 @@ scoped to one organization reaching another.
   only: never in storage, cookies or URLs, and token requests use
   `credentials: "omit"`, so the token and the session cookie are never
   sent together. In session mode it uses `credentials: "same-origin"` and
-  keeps the CSRF token in the closure. It issues GETs plus one POST, to
-  sign out. Endpoint-controlled strings (hostnames, OS versions, check
+  keeps the CSRF token in the closure, sent on every write. Writes go
+  through one helper, to a fixed list of existing POST/PUT admin routes
+  (acknowledge an alert, revoke a device, create and revoke enrollment
+  tokens, save compliance rules, create an organization) plus the sign-out
+  POST; never DELETE or PATCH. Buttons for actions the signed-in role
+  lacks are hidden, but only as a convenience: the server checks the role,
+  organization and CSRF token on every request. Revoking a device asks for
+  confirmation. A new enrollment URL is shown once, in a read-only input,
+  and cleared on org switch and sign-out. Compliance rules are edited as
+  JSON, loaded on demand rather than polled, so a refresh never overwrites
+  an edit. Server error text (for example why a policy was rejected) is
+  shown as text, capped at 300 characters. Endpoint-controlled strings (hostnames, OS versions, check
   titles and details) are rendered only as text nodes, never parsed as
   HTML. The page's one link is the sign-on link to `/auth/login`. The
   token field is a CSS-masked text input, not `type="password"`, so
@@ -284,10 +294,30 @@ scoped to one organization reaching another.
   An injection bug therefore can't run script. It could still inject inert
   markup (for example a misleading link) in browsers without Trusted Types,
   which is why rendering stays text-only.
-- **Audit:** every mutation is logged as `audit: admin request` with who
-  (token or email), method, path and status; sign-ins, refused sign-ins
-  (with the reason, server-side only) and sign-outs are logged too. Error
-  pages shown to the browser are generic.
+- **Audit log.** Every authenticated mutation, allowed or refused (role,
+  CSRF, organization scope), is appended to the `audit` table: time, actor
+  (the admin's email, or `admin-token:` plus the first 12 hex digits of
+  the token's configured hash), organization, action (method and route
+  pattern), target id, HTTP status and a small detail object. Successful
+  sign-ins, sign-ins by verified accounts that aren't admins, and sign-outs
+  are recorded too; a sign-in that fails verification (anyone can send
+  one) is only logged. Details never carry
+  secrets: an enrollment token's id is recorded, never the token or its
+  URL, and nothing from request headers. Details over 4 KiB are replaced
+  by their size. The table is append-only: SQLite triggers abort any
+  `UPDATE` or `DELETE`. Each entry is hash-chained (SHA-256 over a domain
+  tag, the previous entry's hash, its sequence number and every field,
+  length-prefixed), and sequence numbers must be consecutive, so a change,
+  deletion, insertion or reorder by someone who bypasses the triggers
+  breaks the chain; so does deleting the newest entries, once anything is
+  appended after them. `samara-server verify-audit` checks the whole chain.
+  Each entry is also logged as `audit: recorded` with its sequence number
+  and hash, so a log shipped off the host anchors the chain. Entries are
+  readable at `/orgs/{org}/audit` (viewers, within their organizations)
+  and `/audit` (owners: includes sign-ins and new organizations), newest
+  first, at most 500 per page. Unauthenticated requests (anyone can send
+  them) and reads are not recorded. Error pages
+  shown to the browser are generic.
 - Policy input is validated. Unknown actions and severities are rejected,
   and the server assigns policy versions.
 - Posture, compliance and alert routes (`/agents/{id}/posture`,
@@ -350,8 +380,9 @@ Also `samara-e2e/tests/admin_api.rs` (including
 `admin_listener_refuses_non_loopback_without_tls`,
 `console_is_public_static_and_hardened`, `admin_api_sends_no_cors_grants`);
 `admin.rs` `console_tests` (no HTML sinks, eval, storage, navigation or
-cookie access in the console's code; one `fetch` call; every request a GET
-except the one sign-out POST; the token never sent with cookies; one link,
+cookie access in the console's code; one `fetch` call; the exact list of
+writes it can make, no DELETE or PATCH, one confirmation; the enrollment
+URL only ever placed in its read-only input; the token never sent with cookies; one link,
 to `/auth/login`; no inline or external code in its page; the CSP pinned
 exactly). These are string checks, a tripwire only: Trusted Types is the
 runtime guarantee. Also the CI `console` job, which runs
@@ -365,8 +396,29 @@ every endpoint-controlled field. The browser test checks:
 - Trusted Types blocks `innerHTML`;
 - there is no password field;
 - nothing is in storage or cookies;
-- sign-out clears the page and stops polling;
+- as owner, every admin action works through the UI (acknowledge, create
+  and revoke an enrollment URL, reject invalid JSON locally, show the
+  server's 422 text with a payload in it as text, save rules, revoke the
+  device, create an organization with a payload name) and each appears in
+  the audit table; no payload runs or becomes markup;
+- the enrollment URL is read-only, never page text, and forgotten on org
+  switch;
+- sign-out clears the page (including the URL and the rules editor) and
+  stops polling;
 - a response held in flight across sign-out is dropped.
+
+The audit log: `store.rs` (`audit_log_is_append_only_and_chained`;
+`audit_tampering_breaks_the_chain`: with the triggers dropped, changing
+each field, deleting the first or a middle entry, swapping two entries,
+and deleting the newest then appending are all detected;
+`version_1_databases_are_upgraded`); `samara-e2e/tests/audit.rs`
+(`every_mutation_is_recorded_without_secrets`: the exact entries for each
+route, the token's actor name, neither the enrollment token nor the admin
+token anywhere in the log; `refusals_and_sign_ins_are_recorded`: role and
+CSRF refusals, a non-admin sign-in, a forged sign-in not recorded;
+`audit_entries_are_visible_only_within_the_readers_orgs`: survives a
+restart, another org's log is 404, `/audit` is owners only, paging,
+unknown query parameters refused).
 
 Also
 `samara-e2e/tests/posture.rs` (`posture_is_org_scoped_and_unauthenticated_reports_fail`),
@@ -374,10 +426,18 @@ Also
 `compliance_and_alerts_are_org_scoped`).
 
 **Gaps (high priority, required before production use)**
-- The audit log is only structured tracing. Planned: an append-only,
-  tamper-evident audit table, exportable.
-- The console is read-only (apart from sign-out). Admin actions in the UI
-  need the CSRF header on every mutation, which the API already enforces.
+- **The audit chain is tamper-evident, not tamper-proof.** Anyone who can
+  write the database file can drop the triggers and rewrite the whole
+  chain consistently, or delete its newest entries with nothing appended
+  after. Only the `audit: recorded` log lines (seq and hash), if shipped
+  off the host, reveal that. Planned: signed checkpoints and export to a
+  SIEM.
+- **Recording is not transactional with the action.** The entry is
+  written after the handler ran; if that write fails, the action stands
+  and only an `audit: FAILED` error is logged.
+- Audit retention is unbounded (no trimming yet); entries are small, and
+  only authenticated admins can create them.
+- Reads are not audited, so who looked at which device isn't recorded.
 - Disabling an account at the provider doesn't end its Samara session
   until it idles out or expires (at most `session_hours`). Remove the
   person from `[[admins]]` and restart to end it at once.
@@ -700,7 +760,7 @@ un-revoke a device, or move a device to another organization.
   refused at startup (SQLite would otherwise silently open it read-only).
 - **Only a Samara database, never a newer one.** The file must carry
   Samara's `application_id` and a schema version from 1 up to the current
-  one, or be completely empty (no application id, no version, no tables). A schema version newer than the
+  one (2; version 1 databases get the audit table added on open), or be completely empty (no application id, no version, no tables). A schema version newer than the
   server knows is refused rather than downgraded. `PRAGMA quick_check` runs
   at startup.
 - **Hardened SQLite settings.** The file is opened without URI parsing or
@@ -730,7 +790,7 @@ un-revoke a device, or move a device to another organization.
 `refuses_foreign_and_newer_databases`, `failed_certificate_issue_consumes_nothing`,
 `admin_revocation_resolves_open_alerts`, `one_org_cannot_evict_another_orgs_events`,
 `heartbeats_coalesce_last_seen_writes`, `tokens_are_stored_only_as_hashes`,
-`stored_labels_are_mapped_to_known_values`);
+`stored_labels_are_mapped_to_known_values`, `version_1_databases_are_upgraded`);
 `lib.rs` (`config_database_is_where_state_lives`);
 `samara-e2e/tests/persistence.rs`
 (`enrolled_agents_and_revocations_survive_restart`: a real agent keeps its
