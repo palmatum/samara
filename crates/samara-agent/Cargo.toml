@@ -32,7 +32,7 @@ tower = { version = "0.5.3", features = ["util"] }
 sha2 = "0.11.0"
 hex = "0.4.3"
 x509-parser = "0.18.1"
-pem = "3"
+pem = "4"
 base64 = "0.23.1"
 serde_json = "1.0.154"
 
