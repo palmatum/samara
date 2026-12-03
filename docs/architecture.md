@@ -59,6 +59,8 @@ contract for the planned PostgreSQL store, where every multi-step check
    (boundary B4 gaps).
 3. **PostgreSQL store**, retention policies, encryption at rest.
 4. **Detection engine** on the server; alert routing (webhook, SIEM, email).
-5. **Web admin console**.
+5. **Web admin console**: read-only dashboard done (devices, checks,
+   alerts). Next: admin actions (enrollment URLs, compliance rules,
+   acknowledge, revoke), which need SSO first.
 6. **Signed trust bundles** for root rotation; signed releases; agent
    self-update with pinned signing keys.

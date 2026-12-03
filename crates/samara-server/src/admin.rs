@@ -4,7 +4,9 @@
 //! This is a primary security boundary. Rules:
 //!
 //! * Deny by default: every `/api` route sits behind [`require_admin`]; only
-//!   `/healthz` is public.
+//!   `/healthz` and the console's static files (no data) are public.
+//! * Every response carries a strict CSP and browser hardening headers
+//!   ([`security_headers`]); the console never builds HTML from API data.
 //! * Only SHA-256 hashes of admin tokens are configured; comparison is
 //!   constant-time.
 //! * The listener refuses non-loopback addresses until TLS + SSO land (see
@@ -61,8 +63,80 @@ pub fn router(state: AdminState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/", get(console_page))
+        .route("/console.js", get(console_script))
+        .route("/console.css", get(console_style))
         .nest("/api/v1", api)
+        .layer(middleware::map_response(security_headers))
         .with_state(state)
+}
+
+// The read-only web console. These are static files with no data in them,
+// so they need no auth. Everything they show comes from the authenticated
+// API, using a token the user types in and the page keeps in memory.
+const CONSOLE_HTML: &str = include_str!("console/index.html");
+const CONSOLE_JS: &str = include_str!("console/console.js");
+const CONSOLE_CSS: &str = include_str!("console/console.css");
+
+async fn console_page() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        CONSOLE_HTML,
+    )
+}
+
+async fn console_script() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        CONSOLE_JS,
+    )
+}
+
+async fn console_style() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        CONSOLE_CSS,
+    )
+}
+
+/// Content-Security-Policy for every admin response. Scripts and styles only
+/// from this origin (no inline code, no eval), fetches only to this origin,
+/// nothing may frame the console, and forms can't submit anywhere. Trusted
+/// Types with no policies makes every HTML/script sink (innerHTML, eval, ...)
+/// throw at runtime, so "never build HTML from strings" holds even for code
+/// the static tests below can't recognize.
+pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; \
+    frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+
+/// Browser hardening on every admin response, API and console alike.
+async fn security_headers(mut resp: Response) -> Response {
+    use axum::http::HeaderValue;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    // Admin data must not linger in browser or proxy caches.
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        "cross-origin-opener-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    resp
 }
 
 pub fn check_bind(addr: &SocketAddr) -> Result<()> {
@@ -465,4 +539,150 @@ async fn list_events(
     Ok(Json(
         s.store.events(&org, q.limit.unwrap_or(100).min(1_000)),
     ))
+}
+
+#[cfg(test)]
+mod console_tests {
+    use super::{CONSOLE_HTML, CONSOLE_JS, CSP};
+
+    /// The console's code, without `//` comments (which may name the very
+    /// things it must not use).
+    fn js_code() -> String {
+        CONSOLE_JS
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_ascii_lowercase()
+    }
+
+    #[test]
+    fn console_never_builds_html_from_strings() {
+        let js = js_code();
+        for sink in [
+            "inner",
+            "outerhtml",
+            "insertadjacent",
+            "document.write",
+            "createcontextualfragment",
+            "domparser",
+            "sethtml",
+            "parsehtml",
+            "eval(",
+            "function(",
+            "import(",
+            "setattribute",
+            "object.assign",
+            ".href",
+            ".src",
+            "srcdoc",
+            ".action",
+            "formaction",
+            ".style",
+            "location",
+            "window.open",
+            "open(",
+        ] {
+            assert!(!js.contains(sink), "console.js uses {sink}");
+        }
+        // Timers take functions, never strings of code.
+        for t in ["settimeout(\"", "settimeout('", "settimeout(`"] {
+            assert!(!js.contains(t), "console.js uses {t}");
+        }
+    }
+
+    #[test]
+    fn console_keeps_the_token_out_of_storage_and_urls() {
+        let js = js_code();
+        for leak in [
+            "storage",
+            "indexeddb",
+            "cookie",
+            "caches",
+            "token=",
+            "location",
+            "history",
+            "postmessage",
+            "broadcastchannel",
+            "sendbeacon",
+            "websocket",
+            "eventsource",
+            "xmlhttprequest",
+            "console.",
+        ] {
+            assert!(!js.contains(leak), "console.js uses {leak}");
+        }
+        assert!(js.contains("credentials: \"omit\""));
+        // Exactly one place talks to the network, and it is the GET-only api().
+        assert_eq!(js.matches("fetch(").count(), 1, "one fetch call only");
+    }
+
+    #[test]
+    fn console_is_read_only() {
+        let js = js_code();
+        let words: Vec<&str> = js.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        for m in ["post", "put", "patch", "delete"] {
+            assert!(!words.contains(&m), "console.js issues {m}");
+        }
+        assert_eq!(js.matches("method:").count(), 1);
+        assert!(js.contains("method: \"get\""));
+    }
+
+    #[test]
+    fn console_page_has_no_inline_code_or_external_resources() {
+        let html = CONSOLE_HTML.to_ascii_lowercase();
+        // Every <script> is external, from this origin (one leading slash).
+        for tag in html.split("<script").skip(1) {
+            let open = &tag[..tag.find('>').unwrap()];
+            assert!(
+                open.contains(" src=\"/") && !open.contains("src=\"//"),
+                "inline or foreign script: {open}"
+            );
+        }
+        // Attribute values only in double quotes, so the checks below see them.
+        assert!(!html.contains("='"), "single-quoted attribute");
+        // No inline handlers or styles (the CSP would block them anyway).
+        let words = html.replace(|c: char| c.is_whitespace() || c == '/', " ");
+        for word in words.split(' ') {
+            assert!(
+                !(word.starts_with("on") && word.contains('=')),
+                "inline handler: {word}"
+            );
+            assert!(!word.starts_with("style="), "inline style: {word}");
+        }
+        // Every src/href is a same-origin path.
+        for attr in ["src=", "href="] {
+            for rest in html.split(attr).skip(1) {
+                assert!(
+                    rest.starts_with("\"/") && !rest.starts_with("\"//"),
+                    "non-local {attr}{}",
+                    &rest[..rest.len().min(40)]
+                );
+            }
+        }
+        for tag in ["<iframe", "<object", "<embed", "<base", "<style", "<a "] {
+            assert!(!html.contains(tag), "console page has {tag}");
+        }
+    }
+
+    #[test]
+    fn csp_forbids_inline_and_foreign_code() {
+        // Pinned exactly: any added source or directive is a reviewed change.
+        let mut got: Vec<&str> = CSP.split(';').map(str::trim).collect();
+        got.sort_unstable();
+        let mut want = vec![
+            "default-src 'none'",
+            "script-src 'self'",
+            "style-src 'self'",
+            "connect-src 'self'",
+            "img-src 'self'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+            "require-trusted-types-for 'script'",
+            "trusted-types 'none'",
+        ];
+        want.sort_unstable();
+        assert_eq!(got, want);
+    }
 }

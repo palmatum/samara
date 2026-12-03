@@ -1,0 +1,75 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Samara console</title>
+<link rel="stylesheet" href="/console.css">
+<script src="/console.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Samara</h1>
+  <span id="org-picker" hidden>
+    <label for="org">Organization</label>
+    <select id="org"></select>
+  </span>
+  <span id="updated" class="muted"></span>
+  <button id="logout" type="button" hidden>Sign out</button>
+</header>
+
+<main>
+  <section id="login">
+    <h2>Sign in</h2>
+    <p class="muted">Enter an admin token. It is kept in this tab's memory only and
+      is forgotten when you close or reload the page.</p>
+    <form id="login-form" autocomplete="off">
+      <!-- type="text" (masked by CSS), not "password": browsers offer to save
+           password fields in their password manager, which may sync to the
+           cloud. The token must stay in this tab's memory. -->
+      <input id="token" class="secret" type="text" placeholder="Admin token"
+        required autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button type="submit">Sign in</button>
+    </form>
+    <p id="login-error" class="error" role="alert"></p>
+  </section>
+
+  <section id="dashboard" hidden>
+    <div id="tiles" class="tiles"></div>
+
+    <h2>Devices</h2>
+    <table id="agents">
+      <thead><tr>
+        <th>Host</th><th>Platform</th><th>OS</th><th>Agent</th>
+        <th>Last seen</th><th>Compliance</th><th>Checks</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+
+    <section id="detail" hidden>
+      <h2 id="detail-title"></h2>
+      <p id="detail-meta" class="muted"></p>
+      <table id="checks">
+        <thead><tr>
+          <th>Check</th><th>Result</th><th>Policy</th><th>Severity</th><th>Detail</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <h2>Open alerts</h2>
+    <table id="alerts">
+      <thead><tr>
+        <th>Opened</th><th>Host</th><th>Check</th><th>Severity</th><th>Detail</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+</main>
+
+<footer class="muted">Read-only console. Based on Samara
+  (https://github.com/palmatum/samara)</footer>
+</body>
+</html>

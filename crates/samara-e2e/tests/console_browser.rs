@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Fixture for the browser test of the web console (boundary B4):
+//! `scripts/console-browser-test.mjs` drives headless Chrome against it.
+//!
+//! Every endpoint-controlled string (hostname, OS version, check title and
+//! detail) is an XSS payload. Run with:
+//!
+//! ```sh
+//! SAMARA_CONSOLE_FIXTURE=/tmp/fixture.json \
+//!   cargo test -p samara-e2e --test console_browser -- --ignored &
+//! node scripts/console-browser-test.mjs /tmp/fixture.json
+//! ```
+
+use samara_e2e::{ADMIN_TOKEN, Agent, Server};
+use samara_proto::v1::{
+    CheckState, Event, HeartbeatRequest, HostInfo, Platform, PostureCheck, PostureReport, Severity,
+    event,
+};
+
+/// Each payload sets `window.__xss` if it ever runs.
+const PAYLOADS: [&str; 4] = [
+    "<img src=x onerror=\"window.__xss=1\">",
+    "<script>window.__xss=2</script>",
+    "\"><svg onload=window.__xss=3>",
+    "javascript:window.__xss=4",
+];
+
+#[tokio::test]
+#[ignore = "fixture for scripts/console-browser-test.mjs"]
+async fn console_browser_fixture() {
+    let Ok(out) = std::env::var("SAMARA_CONSOLE_FIXTURE") else {
+        panic!("set SAMARA_CONSOLE_FIXTURE to the path for the fixture description");
+    };
+    // Every payload goes into every field the console shows, so the browser
+    // test can check each place on its own. Check titles are capped at 100
+    // characters, so each check carries one payload instead.
+    let all = PAYLOADS.join(" ");
+    let server = Server::start().await;
+    let (org, url) = server.org_with_token(&all, None);
+    let agent = Agent::new();
+    agent.enroll(&url).await.unwrap();
+    let mut c = agent.connect(&server.target()).await.unwrap();
+    c.heartbeat(HeartbeatRequest {
+        host: Some(HostInfo {
+            hostname: all.clone(),
+            os_version: all.clone(),
+            platform: Platform::Windows as i32,
+            agent_version: all.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let checks = ["firewall", "disk_encryption", "screen_lock", "antivirus"]
+        .iter()
+        .zip(PAYLOADS)
+        .map(|(id, p)| PostureCheck {
+            id: (*id).into(),
+            title: p.into(),
+            state: CheckState::Fail as i32,
+            detail: p.into(),
+            severity: Severity::High as i32,
+            value: String::new(),
+        })
+        .collect();
+    c.report_events(tokio_stream::iter([Event {
+        id: "p".into(),
+        timestamp_ms: samara_common::now_ms(),
+        severity: Severity::Info as i32,
+        kind: Some(event::Kind::PostureReport(PostureReport { checks })),
+    }]))
+    .await
+    .unwrap();
+    std::fs::write(
+        &out,
+        serde_json::json!({
+            "url": format!("http://{}/", server.admin_addr),
+            "token": ADMIN_TOKEN,
+            "org": org.id,
+            "payloads": PAYLOADS,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Serve until the browser test is done (it deletes the file).
+    while std::path::Path::new(&out).exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
