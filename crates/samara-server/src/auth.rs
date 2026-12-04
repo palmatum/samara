@@ -107,6 +107,9 @@ pub fn required_role(method: &Method, route: &str) -> Option<Role> {
         "/audit" if read => Owner,
         // Static starter rulesets, the same for everyone.
         "/baselines" if read => Viewer,
+        // Where this org's enrollment URLs send devices.
+        "/orgs/{org}/settings" if read => Viewer,
+        "/orgs/{org}/settings" if method == Method::PUT => Owner,
         _ => return None,
     })
 }
@@ -644,6 +647,13 @@ mod tests {
         // Baselines are read-only: there is nothing to write.
         for m in [M::POST, M::PUT, M::DELETE, M::PATCH] {
             assert_eq!(required_role(&m, "/baselines"), None, "{m}");
+        }
+        // Where enrollment URLs point is the owner's call.
+        let settings = "/orgs/{org}/settings";
+        assert_eq!(required_role(&M::GET, settings), Some(Role::Viewer));
+        assert_eq!(required_role(&M::PUT, settings), Some(Role::Owner));
+        for m in [M::POST, M::DELETE, M::PATCH] {
+            assert_eq!(required_role(&m, settings), None, "{m}");
         }
     }
 }

@@ -132,6 +132,39 @@ impl App {
     }
 }
 
+/// Check an agent address an admin entered and return it normalized
+/// (`https://host[:port]`). It must be plain https with no user, path,
+/// query or fragment, and its host must be in the server certificate:
+/// agents check the name, so any other address can't enroll anything.
+pub fn normalize_agent_url(raw: &str, pki: &pki::Pki) -> std::result::Result<String, String> {
+    let raw = raw.trim();
+    if raw.len() > 255 {
+        return Err("agent address is too long".into());
+    }
+    let u = url::Url::parse(raw).map_err(|e| format!("not a valid URL: {e}"))?;
+    if u.scheme() != "https" {
+        return Err("agent address must start with https://".into());
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("agent address can't include a user name or password".into());
+    }
+    if u.path() != "/" || u.query().is_some() || u.fragment().is_some() {
+        return Err("agent address must be just https://host or https://host:port".into());
+    }
+    let host = u.host().ok_or("agent address needs a host")?;
+    // One spelling per host: the stored address is what agents compare.
+    if matches!(host, url::Host::Domain(d) if d.ends_with('.')) {
+        return Err("agent address can't end in a dot".into());
+    }
+    if !pki.server_covers(&host).map_err(|e| e.to_string())? {
+        return Err(format!(
+            "{host} is not in the server certificate, so agents would refuse it. \
+             Use one of its names, or reissue it with reissue-server-cert"
+        ));
+    }
+    Ok(u.origin().ascii_serialization())
+}
+
 /// TLS settings for the admin listener from a PEM chain and key.
 pub fn load_admin_tls(cert: &Path, key: &Path) -> Result<Arc<rustls::ServerConfig>> {
     use rustls::pki_types::pem::PemObject;
@@ -263,6 +296,51 @@ mod tests {
         assert!(tmp.path().join("state.db").exists());
         let again = App::from_config(&cfg).unwrap();
         assert_eq!(again.store.org(&org.id).unwrap().unwrap().name, "Kept");
+    }
+
+    #[test]
+    fn agent_addresses_are_checked_and_normalized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pki");
+        // A name the certificate covers that is too long as an address.
+        let long = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(60),
+        ]
+        .join(".");
+        pki::init_dev(&dir, &["agents.example.com".into(), long.clone()]).unwrap();
+        let pki = pki::Pki::load(&dir).unwrap();
+        assert!(
+            pki.server_covers(&url::Host::Domain(long.as_str()))
+                .unwrap()
+        );
+        assert!(
+            normalize_agent_url(&format!("https://{long}"), &pki)
+                .unwrap_err()
+                .contains("too long")
+        );
+        assert_eq!(
+            normalize_agent_url(" HTTPS://Agents.Example.COM:443/ ", &pki).unwrap(),
+            "https://agents.example.com"
+        );
+        assert_eq!(
+            normalize_agent_url("https://agents.example.com:8443", &pki).unwrap(),
+            "https://agents.example.com:8443"
+        );
+        for bad in [
+            "https://agents.example.com.",
+            "https://agents.example.com.:8443",
+            "http://agents.example.com",
+            "https://x@agents.example.com",
+            "https://agents.example.com/p",
+            "https://agents.example.com/?q",
+            "https://agents.example.com/#f",
+            "https://other.example.com",
+        ] {
+            assert!(normalize_agent_url(bad, &pki).is_err(), "{bad}");
+        }
     }
 
     #[test]

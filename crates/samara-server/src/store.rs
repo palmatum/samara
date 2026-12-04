@@ -217,7 +217,7 @@ pub enum AlertFilter {
 
 /// "SAMR": marks the file as a Samara database.
 const APPLICATION_ID: i64 = 0x5341_4d52;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE orgs (
@@ -382,6 +382,12 @@ CREATE TABLE agent_event_counts (
 ) STRICT;
 INSERT INTO agent_event_counts (agent_id, n)
     SELECT agent_id, count(*) FROM events GROUP BY agent_id;
+";
+
+/// Per-org agent address for enrollment URLs; NULL means the server's
+/// `agent_public_url`.
+const SCHEMA_V5: &str = "
+ALTER TABLE orgs ADD COLUMN agent_url TEXT;
 ";
 
 /// Longest stored audit detail (JSON text); longer details are replaced by
@@ -832,6 +838,9 @@ impl Store {
             if fresh || version < 4 {
                 tx.execute_batch(SCHEMA_V4)?;
             }
+            if fresh || version < 5 {
+                tx.execute_batch(SCHEMA_V5)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -918,6 +927,29 @@ impl Store {
                     })
                 })
                 .optional()?)
+        })
+    }
+
+    /// The org's agent address override, or `None` if it has none (outer
+    /// `None`: no such org).
+    pub fn org_agent_url(&self, id: &str) -> Result<Option<Option<String>>> {
+        self.read(|c| {
+            Ok(
+                c.prepare_cached("SELECT agent_url FROM orgs WHERE id = ?1")?
+                    .query_row([id], |r| r.get(0))
+                    .optional()?,
+            )
+        })
+    }
+
+    /// Set or clear the org's agent address. The caller validates it.
+    /// Returns false if the org doesn't exist.
+    pub fn set_org_agent_url(&self, id: &str, url: Option<&str>) -> Result<bool> {
+        self.write(|tx, _| {
+            Ok(tx.execute(
+                "UPDATE orgs SET agent_url = ?2 WHERE id = ?1",
+                params![id, url],
+            )? == 1)
         })
     }
 
@@ -2862,6 +2894,18 @@ mod tests {
         assert_eq!((a.hits, a.last_ms), (1, 77));
         assert_eq!(s.journal_head().unwrap(), 0);
         assert_eq!(s.detection("o1").unwrap(), DetectionPolicy::default());
+        // v5: existing orgs get no agent address of their own.
+        assert_eq!(s.org_agent_url("o1").unwrap(), Some(None));
+        assert_eq!(s.org_agent_url("nope").unwrap(), None);
+        assert!(
+            s.set_org_agent_url("o1", Some("https://a.example"))
+                .unwrap()
+        );
+        assert!(!s.set_org_agent_url("nope", None).unwrap());
+        assert_eq!(
+            s.org_agent_url("o1").unwrap(),
+            Some(Some("https://a.example".into()))
+        );
     }
 
     #[test]

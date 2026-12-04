@@ -78,8 +78,14 @@ reason. Files over 1 MiB are refused.
 
 ## Deployment
 
-Admins create an enrollment URL on the backend
-(`POST /api/v1/orgs/{org}/enrollment-tokens`) and deploy the agent with it:
+Admins create an enrollment URL in the console's Enrollment tab (or
+`POST /api/v1/orgs/{org}/enrollment-tokens`), which also shows these steps,
+and deploy the agent with it. The URL names the server's agent address:
+`agent_public_url`, or the organization's own, which an owner sets in
+Settings (it must be a name in the server certificate; see
+[pki.md](security/pki.md#reissuing-the-server-certificate)). It can differ
+from the console's address, which may sit behind a TLS proxy: the agent port
+must not, because agents pin Samara's own CA.
 
 ```sh
 # Preferred: keep the token out of the process list

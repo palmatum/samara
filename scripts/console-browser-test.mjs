@@ -47,7 +47,9 @@ const failures = [];
 // Tags the console itself creates. Anything else in the page is injected markup.
 const ALLOWED_TAGS = ["header", "strong", "span", "label", "select", "option", "button", "main",
   "section", "h1", "h2", "p", "form", "input", "div", "table", "thead", "tbody", "tr", "th",
-  "td", "footer", "small", "script", "a", "textarea", "code", "nav", "fieldset", "legend", "h3"];
+  "td", "footer", "small", "script", "a", "textarea", "code", "nav", "fieldset", "legend", "h3",
+  // The static enrollment instructions.
+  "h4", "ol", "li"];
 const check = (ok, what) => { if (!ok) failures.push(what); console.log((ok ? "ok   " : "FAIL ") + what); };
 try {
   const wsUrl = await new Promise((resolve, reject) => {
@@ -209,6 +211,34 @@ try {
   await sleep(1500);
   check(await text("action-status") === "Enrollment token revoked." &&
     await evaluate(`(${newRow})?.children[3].textContent === "Revoked"`), "new token revoked");
+
+  // Enrollment says where devices connect, with steps to follow.
+  const port = new URL(enrollUrl).port;
+  check(await text("enroll-address") === "https://localhost:" + port &&
+    (await text("enroll-result")).includes("enroll -"), "enrollment shows the agent address and steps");
+
+  // Settings: the agent address, limited to names the certificate covers.
+  await tabTo("settings");
+  check(await text("set-default") === "https://localhost:" + port && await text("set-names") === "localhost" &&
+    await evaluate(`document.getElementById("set-agent-url").placeholder`) === "https://localhost:" + port,
+    "settings show the server's address and certificate names");
+  const setValueS = (id, v) => evaluate(`document.getElementById(${JSON.stringify(id)}).value = ${JSON.stringify(v)}; true`);
+  for (const bad of ["https://agents.example.com", "http://localhost:" + port, fx.payloads[0]]) {
+    await setValueS("set-agent-url", bad);
+    await click("#set-save");
+    await sleep(1000);
+    check((await text("action-status")).startsWith("Failed: HTTP 422"), "agent address refused: " + bad.slice(0, 40));
+  }
+  await setValueS("set-agent-url", "HTTPS://LOCALHOST:" + port + "/");
+  await click("#set-save");
+  await sleep(1500);
+  check(await text("set-msg") === "Saved. New enrollment URLs use https://localhost:" + port + "." &&
+    await evaluate(`document.getElementById("set-agent-url").value`) === "https://localhost:" + port &&
+    await text("enroll-address") === "https://localhost:" + port, "agent address saved, normalized");
+  await setValueS("set-agent-url", "");
+  await click("#set-save");
+  await sleep(1500);
+  check(await text("set-msg") === "Saved. New enrollment URLs use the server's address.", "agent address cleared");
 
   // Policies: forms for normal use, JSON for experts. Both send the same PUTs.
   await tabTo("policies");
@@ -443,7 +473,7 @@ try {
   for (const a of ["POST /orgs/{org}/alerts/{id}/acknowledge", "POST /orgs/{org}/enrollment-tokens",
     "POST /orgs/{org}/enrollment-tokens/{id}/revoke", "PUT /orgs/{org}/compliance",
     "POST /orgs/{org}/agents/{id}/revoke", "POST /orgs/{org}/alerts/{id}/resolve",
-    "PUT /orgs/{org}/detections"]) {
+    "PUT /orgs/{org}/detections", "PUT /orgs/{org}/settings"]) {
     check(actions.includes(a), "audit log shows " + a);
   }
   check(await evaluate(`document.getElementById("enroll-url").value === ""
@@ -470,6 +500,9 @@ try {
     && document.querySelectorAll("#det-builtin tr td, #det-rules tr td, #comp-checks tr td, #fw-reqs tr td, #baseline option").length === 0
     && ["det-title", "det-p-executable", "comp-lock", "comp-min-windows"].every((id) => document.getElementById(id).value === "")
     && document.getElementById("alerts-count").textContent === ""
+    && ["set-agent-url"].every((id) => document.getElementById(id).value === "")
+    && ["set-names", "set-default", "set-msg", "enroll-address"].every((id) => document.getElementById(id).textContent === "")
+    && document.getElementById("set-save").hidden
     && document.getElementById("tabbtn-policies").hidden`), "sign out clears the dashboard");
   const before = events.filter((e) => e.method === "Network.requestWillBeSent").length;
   await sleep(6000);

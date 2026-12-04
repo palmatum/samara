@@ -76,6 +76,10 @@ pub fn router(state: AdminState) -> Router {
         .route("/orgs/{org}/audit", get(org_audit))
         .route("/audit", get(all_audit))
         .route("/baselines", get(list_baselines))
+        .route(
+            "/orgs/{org}/settings",
+            get(get_org_settings).put(put_org_settings),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let tls = state.admin_tls.is_some();
     let mut r = Router::new()
@@ -837,15 +841,22 @@ async fn create_token(
 ) -> Result<Response, ApiError> {
     let ttl_hours = i64::from(b.ttl_hours.unwrap_or(24).clamp(1, 24 * 30));
     let expires_at_ms = samara_common::now_ms() + ttl_hours * 3_600_000;
+    // Before the token: a refused request leaves nothing behind.
+    let base = match s.store.org_agent_url(&org)?.flatten() {
+        // Checked again: the certificate may have been reissued since.
+        Some(u) => crate::normalize_agent_url(&u, &s.pki).map_err(|e| {
+            (
+                StatusCode::CONFLICT,
+                format!("this organization's agent address can't be used: {e}"),
+            )
+        })?,
+        None => s.agent_public_url.trim_end_matches('/').to_string(),
+    };
     let (id, token) = s
         .store
         .create_token(&org, expires_at_ms, b.max_uses)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    let enrollment_url = format!(
-        "{}/enroll/{token}?ca={}",
-        s.agent_public_url.trim_end_matches('/'),
-        s.pki.root_pin
-    );
+    let enrollment_url = format!("{base}/enroll/{token}?ca={}", s.pki.root_pin);
     // The token and URL are secrets: never in the audit detail.
     let detail = serde_json::json!({
         "token_id": id, "ttl_hours": ttl_hours, "max_uses": b.max_uses,
@@ -863,6 +874,63 @@ async fn create_token(
             .into_response(),
         None,
         detail,
+    ))
+}
+
+#[derive(Serialize)]
+struct OrgSettings {
+    /// This org's agent address, if it has its own.
+    agent_url: Option<String>,
+    /// The server's, used when the org has none.
+    default_agent_url: String,
+    /// What the server certificate covers: the hosts an address may use.
+    server_names: Vec<String>,
+}
+
+async fn get_org_settings(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+) -> ApiResult<OrgSettings> {
+    let agent_url = s
+        .store
+        .org_agent_url(&org)?
+        .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
+    Ok(Json(OrgSettings {
+        agent_url,
+        default_agent_url: s.agent_public_url.trim_end_matches('/').to_string(),
+        server_names: s.pki.server_names().map_err(|e| {
+            error!(error = %e, "reading server certificate names");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutOrgSettings {
+    /// Empty or null: use the server's address.
+    agent_url: Option<String>,
+}
+
+async fn put_org_settings(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+    Json(b): Json<PutOrgSettings>,
+) -> Result<Response, ApiError> {
+    let url = match b.agent_url.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => Some(
+            crate::normalize_agent_url(raw, &s.pki)
+                .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?,
+        ),
+    };
+    if !s.store.set_org_agent_url(&org, url.as_deref())? {
+        return Err((StatusCode::NOT_FOUND, "no such organization".to_string()).into());
+    }
+    Ok(with_audit(
+        Json(serde_json::json!({ "agent_url": url })).into_response(),
+        None,
+        serde_json::json!({ "agent_url": url }),
     ))
 }
 
@@ -1364,6 +1432,7 @@ mod console_tests {
                 "\"post\", \"/orgs/\" + enc(o) + \"/enrollment-tokens/\" + enc(t.id) + \"/revoke\")",
                 "\"put\", \"/orgs/\" + enc(o) + \"/compliance\", policy)",
                 "\"put\", \"/orgs/\" + enc(o) + \"/detections\", rules)",
+                "\"put\", \"/orgs/\" + enc(o) + \"/settings\", settings)",
             ]
         );
         // In session mode every write carries the CSRF token (the server
