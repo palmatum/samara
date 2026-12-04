@@ -42,12 +42,14 @@ The first stage is visibility (audit). Warning and blocking come later.
 Only data leaving the device is scanned; there is no discovery of data at
 rest.
 
-- [ ] **Engine** (`samara-dlp`):
+- [x] **Engine** (`samara-dlp`, #24):
   - classifiers for PHI/PII (HIPAA), secrets (HIPAA and SOC 2), financial
     (SOC 2) and the organization's own;
   - findings with counts and masked samples;
   - text from Office files, zips and UTF-16;
   - see [dlp.md](dlp.md).
+  - Follow-up: text from PDFs, RTF and OpenDocument (now scanned raw), and
+    a fuzz target for `extract::text`.
 - [ ] **Server and console:**
   - DLP policy, including custom classifiers, in the Policies tab;
   - findings stored with masked samples and full file paths (organizations

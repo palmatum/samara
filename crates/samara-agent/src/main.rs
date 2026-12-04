@@ -70,14 +70,39 @@ async fn main() -> Result<()> {
         Command::Run => service::run(store).await,
         Command::Status => status::print(&store),
         Command::Scan { path } => {
-            let data =
-                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            let detectors: Vec<_> = samara_dlp::DETECTORS.iter().collect();
-            let matches = samara_dlp::scan(&data, &detectors);
-            for m in &matches {
-                println!("{:>8}  {:<16} {}", m.offset, m.detector, m.redacted);
+            use std::io::Read;
+            // Larger files are scanned in part, and said so.
+            const MAX_FILE: u64 = 256 << 20;
+            let mut data = vec![];
+            std::fs::File::open(&path)
+                .and_then(|f| f.take(MAX_FILE + 1).read_to_end(&mut data))
+                .with_context(|| format!("reading {}", path.display()))?;
+            let cut = data.len() as u64 > MAX_FILE;
+            data.truncate(MAX_FILE as usize);
+            let x = samara_dlp::extract::text(&data, samara_dlp::extract::Limits::default());
+            let findings = samara_dlp::Engine::all().scan(&x.text);
+            println!(
+                "{:?}, {} bytes of text{}{}",
+                x.kind,
+                x.text.len(),
+                if cut || x.truncated {
+                    ", cut off at a limit"
+                } else {
+                    ""
+                },
+                if x.skipped > 0 {
+                    format!(", {} part(s) unreadable", x.skipped)
+                } else {
+                    String::new()
+                },
+            );
+            for f in &findings {
+                println!("{:<24} {:<9} {:>6}", f.detector, f.category.id(), f.count);
+                for s in &f.samples {
+                    println!("    {s}");
+                }
             }
-            println!("{} match(es)", matches.len());
+            println!("{} classifier(s) matched", findings.len());
             Ok(())
         }
     }
