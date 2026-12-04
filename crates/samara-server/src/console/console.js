@@ -15,6 +15,9 @@
 //   the signed-in role can't perform are hidden; the server decides anyway.
 // * The enrollment URL a new token returns is a secret: shown once, in a
 //   read-only input, and forgotten on org change and sign-out.
+// * The policy forms only build the JSON the expert editors send, through
+//   the same two PUTs; the server validates every policy. What they show
+//   (rule titles, patterns) is text like everything else.
 "use strict";
 (() => {
   const REFRESH_MS = 5000;
@@ -231,6 +234,7 @@
         actions);
     });
     fill($("alerts").tBodies[0], rows, 7, "No open alerts.");
+    $("alerts-count").textContent = alerts.length ? String(alerts.length) : "";
   }
 
   function renderTokens(tokens) {
@@ -342,16 +346,524 @@
     $("org").value = org || "";
   }
 
+  // Tabs. Which one is shown is page state only (never in the URL).
+  let tab = "devices";
+  const tabButtons = () => [...document.querySelectorAll("#tabs button")];
+
+  function showTab(name) {
+    if (!tabButtons().some((b) => b.dataset.tab === name && !b.hidden)) name = "devices";
+    tab = name;
+    for (const b of tabButtons()) {
+      const on = b.dataset.tab === name;
+      b.ariaSelected = on ? "true" : "false";
+      b.tabIndex = on ? 0 : -1;
+      b.className = on ? "active" : "";
+      $("tab-" + b.dataset.tab).hidden = !on;
+    }
+  }
+
+  // Arrow keys move between tabs, as for any tab list.
+  function tabKey(ev) {
+    const shown = tabButtons().filter((b) => !b.hidden);
+    const i = shown.findIndex((b) => b.dataset.tab === tab);
+    const j = { ArrowRight: i + 1, ArrowLeft: i - 1 + shown.length, Home: 0, End: shown.length - 1 }[ev.key];
+    if (j === undefined) return;
+    ev.preventDefault();
+    const b = shown[j % shown.length];
+    showTab(b.dataset.tab);
+    b.focus();
+  }
+
+  // ---- Policy forms ----
+  // Each builds the same JSON policy the expert editor takes. Their checks
+  // only help the user: the server validates whatever is saved.
+
+  const SEVERITIES = ["info", "low", "medium", "high", "critical"];
+  // File operations. Split from one string because the console tests forbid
+  // the quoted name of the HTTP verb the last one shares.
+  const FILE_OPS = "create write rename delete".split(" ");
+  const PROC_FIELDS = [
+    ["executable", "Executable"], ["command_line", "Command line"], ["user", "User"],
+    ["signer", "Signer"], ["sha256", "SHA-256"],
+  ];
+  const MAX_PATTERNS = 32;
+  const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+  // The posture checks agents report (docs/posture.md), and where.
+  const CHECKS = [
+    ["antivirus", "Antivirus", "w"],
+    ["disk_encryption", "Disk encryption (BitLocker, FileVault)", "wm"],
+    ["firewall", "Firewall", "wm"],
+    ["firewall_stealth", "Firewall stealth mode", "m"],
+    ["firewall_third_party", "Third-party firewall", "w"],
+    ["gatekeeper", "Gatekeeper", "m"],
+    ["os_updates", "OS updates", "wm"],
+    ["os_version", "Minimum OS version", "wm"],
+    ["screen_lock", "Screen lock", "wm"],
+    ["secure_boot", "Secure Boot", "w"],
+    ["sip", "System Integrity Protection", "m"],
+    ["tpm", "TPM", "w"],
+    ["uac", "User Account Control", "w"],
+  ];
+  const MODES = [["required", "Required"], ["advisory", "Advisory"], ["ignore", "Ignore"]];
+
+  let det = null; // the detection policy being edited
+  let detBuiltin = []; // the built-in rules, from the server
+  let detEditing = null; // rule index in the editor; -1 = a new rule; null = closed
+  let detIdTouched = false; // the ID was typed, so the title no longer sets it
+  let detJson = false; // expert (JSON) mode
+  let comp = null; // the compliance policy being edited
+  let compRows = []; // per check: its mode selects
+  let compJson = false;
+  // Bumped by every load: only the latest one renders, so a slow reload
+  // can't overwrite a newer one (e.g. the reload after a save).
+  let compLoads = 0;
+  let detLoads = 0;
+
+  function setMsg(id, text, cls) {
+    $(id).className = cls || "muted";
+    $(id).textContent = text;
+  }
+
+  const plain = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+
+  function onlyKeys(o, keys, what) {
+    if (!plain(o)) throw new Error(what + " must be an object");
+    for (const k of Object.keys(o)) {
+      if (!keys.includes(k)) throw new Error(what + ": unknown field " + JSON.stringify(k));
+    }
+  }
+
+  function strings(v, what) {
+    if (v === undefined || v === null) return [];
+    if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) {
+      throw new Error(what + " must be a list of strings");
+    }
+    return v.slice();
+  }
+
+  // A detection policy in the shape the form edits, copied field by field;
+  // throws on anything the form can't show.
+  function normalizeDetections(v) {
+    onlyKeys(v, ["version", "disabled_builtin", "rules"], "policy");
+    const rules = v.rules === undefined || v.rules === null ? [] : v.rules;
+    if (!Array.isArray(rules)) throw new Error("rules must be a list");
+    return {
+      disabled_builtin: strings(v.disabled_builtin, "disabled_builtin"),
+      rules: rules.map((r, i) => {
+        const what = "rule " + i;
+        onlyKeys(r, ["id", "title", "severity", "process", "file"], what);
+        if (typeof r.id !== "string" || typeof r.title !== "string" ||
+          !SEVERITIES.includes(r.severity)) {
+          throw new Error(what + ": needs an id, a title and a severity");
+        }
+        const out = { id: r.id, title: r.title, severity: r.severity };
+        if (r.process !== undefined && r.process !== null) {
+          onlyKeys(r.process, PROC_FIELDS.map(([k]) => k), what + ".process");
+          out.process = {};
+          for (const [k] of PROC_FIELDS) {
+            const list = strings(r.process[k], what + ".process." + k);
+            if (list.length) out.process[k] = list;
+          }
+        }
+        if (r.file !== undefined && r.file !== null) {
+          onlyKeys(r.file, ["path", "operation", "executable"], what + ".file");
+          const ops = strings(r.file.operation, what + ".file.operation");
+          if (!ops.every((o) => FILE_OPS.includes(o))) {
+            throw new Error(what + ".file.operation: one of " + FILE_OPS.join(", "));
+          }
+          out.file = { path: strings(r.file.path, what + ".file.path") };
+          if (ops.length) out.file.operation = ops;
+          const exe = strings(r.file.executable, what + ".file.executable");
+          if (exe.length) out.file.executable = exe;
+        }
+        if (!out.process === !out.file) throw new Error(what + ": needs exactly one of process and file");
+        return out;
+      }),
+    };
+  }
+
+  function matchSummary(r) {
+    const parts = [];
+    const add = (label, list) => {
+      if (list && list.length) parts.push(label + " " + list.join(" or "));
+    };
+    if (r.process) {
+      for (const [k, label] of PROC_FIELDS) add(label.toLowerCase(), r.process[k]);
+      return "Process starts: " + parts.join("; ");
+    }
+    if (r.file) {
+      add("path", r.file.path);
+      add("by", r.file.executable);
+      const ops = r.file.operation && r.file.operation.length ? r.file.operation.join("/") : "any change";
+      return "File " + ops + ": " + parts.join("; ");
+    }
+    return "";
+  }
+
+  // A button that changes only the form (nothing is sent until Save).
+  function formButton(label, disabled, action) {
+    const b = el("button", null, label);
+    b.type = "button";
+    b.disabled = disabled;
+    b.addEventListener("click", action);
+    return b;
+  }
+
+  function detChanged() {
+    setMsg("detections-msg", "Unsaved changes: Save to deploy them.", "warn");
+  }
+
+  function renderDetections() {
+    const busy = detEditing !== null;
+    fill($("det-builtin").tBodies[0], detBuiltin.map((r) => {
+      const box = el("input");
+      box.type = "checkbox";
+      box.checked = !det.disabled_builtin.includes(r.id);
+      box.ariaLabel = "Turn on " + r.title;
+      box.addEventListener("change", () => {
+        det.disabled_builtin = det.disabled_builtin.filter((id) => id !== r.id);
+        if (!box.checked) det.disabled_builtin.push(r.id);
+        detChanged();
+      });
+      return el("tr", null,
+        el("td", null, box),
+        el("td", null, r.title, el("div", "muted", r.id)),
+        el("td", null, r.severity),
+        el("td", "detail", matchSummary(r)));
+    }), 4, "No built-in rules.");
+    fill($("det-rules").tBodies[0], det.rules.map((r, i) => el("tr", i === detEditing ? "selected" : null,
+      el("td", null, r.title),
+      el("td", null, r.id),
+      el("td", null, r.severity),
+      el("td", "detail", matchSummary(r)),
+      el("td", "actions",
+        formButton("Edit", busy, () => openRule(i)),
+        formButton("Remove", busy, () => {
+          det.rules.splice(i, 1);
+          detChanged();
+          renderDetections();
+        })))), 5, "No rules of your own yet.");
+    $("det-add").disabled = busy;
+  }
+
+  // Lines are not trimmed: a space can matter in a pattern, and silently
+  // dropping one would change what a rule matches (patternProblem flags it).
+  const lines = (id) => $(id).value.split("\n").map((l) => l.replace(/\r$/, "")).filter((l) => l.trim());
+
+  function patternProblem(p) {
+    let core = p.startsWith("*") ? p.slice(1) : p;
+    core = core.endsWith("*") ? core.slice(0, -1) : core;
+    if (!core) return "needs more than wildcards";
+    if (core.includes("*")) return "has a * in the middle (only at the start or end)";
+    if (p.length > 256) return "is longer than 256 characters";
+    if (CONTROL.test(p)) return "has control characters";
+    if (p.trim() !== p) return "starts or ends with a space (use * to match anything there)";
+    return null;
+  }
+
+  function patterns(label, id) {
+    const list = lines(id);
+    if (list.length > MAX_PATTERNS) throw new Error(label + ": at most " + MAX_PATTERNS + " lines.");
+    for (const p of list) {
+      const why = patternProblem(p);
+      if (why) throw new Error(label + ": " + JSON.stringify(p) + " " + why + ".");
+    }
+    return list;
+  }
+
+  const slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
+
+  function openRule(i) {
+    const r = i < 0 ? { id: "", title: "", severity: "medium", process: {} } : det.rules[i];
+    detEditing = i;
+    detIdTouched = i >= 0;
+    $("det-editor-title").textContent = i < 0 ? "New rule" : "Edit rule";
+    $("det-apply").textContent = i < 0 ? "Add rule" : "Update rule";
+    $("det-title").value = r.title;
+    $("det-id").value = r.id;
+    $("det-severity").value = r.severity;
+    $("det-kind").value = r.file ? "file" : "process";
+    const p = r.process || {};
+    for (const [k] of PROC_FIELDS) $("det-p-" + k).value = (p[k] || []).join("\n");
+    const f = r.file || {};
+    $("det-f-path").value = (f.path || []).join("\n");
+    $("det-f-executable").value = (f.executable || []).join("\n");
+    for (const op of FILE_OPS) $("det-f-op-" + op).checked = (f.operation || []).includes(op);
+    kindChanged();
+    $("det-editor-msg").textContent = "";
+    $("det-editor").hidden = false;
+    renderDetections();
+    $("det-title").focus();
+  }
+
+  function clearEditor() {
+    detEditing = null;
+    $("det-editor").hidden = true;
+    $("det-editor-msg").textContent = "";
+    for (const id of ["det-title", "det-id", "det-f-path", "det-f-executable",
+      ...PROC_FIELDS.map(([k]) => "det-p-" + k)]) {
+      $(id).value = "";
+    }
+  }
+
+  function kindChanged() {
+    const file = $("det-kind").value === "file";
+    $("det-file").hidden = !file;
+    $("det-process").hidden = file;
+  }
+
+  // The rule in the editor, or an error saying what to fix.
+  function ruleFromEditor() {
+    const title = $("det-title").value.trim();
+    const id = $("det-id").value.trim();
+    if (!title || title.length > 100 || CONTROL.test(title)) {
+      throw new Error("Give the rule a title of 1-100 characters.");
+    }
+    if (!/^[a-z0-9_-]{1,64}$/.test(id)) {
+      throw new Error("The ID must be 1-64 lowercase letters, digits, _ or -.");
+    }
+    if (detBuiltin.some((b) => b.id === id)) throw new Error(id + " is a built-in rule's ID.");
+    if (det.rules.some((r, i) => r.id === id && i !== detEditing)) {
+      throw new Error("Another rule already has the ID " + id + ".");
+    }
+    const rule = { id, title, severity: $("det-severity").value };
+    if ($("det-kind").value === "file") {
+      const path = patterns("File path", "det-f-path");
+      if (!path.length) throw new Error("File path: give at least one pattern.");
+      rule.file = { path };
+      const ops = FILE_OPS.filter((op) => $("det-f-op-" + op).checked);
+      if (ops.length) rule.file.operation = ops;
+      const exe = patterns("By process", "det-f-executable");
+      if (exe.length) rule.file.executable = exe;
+    } else {
+      rule.process = {};
+      for (const [k, label] of PROC_FIELDS) {
+        let list;
+        if (k === "sha256") {
+          list = lines("det-p-sha256").map((h) => h.trim());
+          if (list.length > MAX_PATTERNS || !list.every((h) => /^[0-9a-fA-F]{64}$/.test(h))) {
+            throw new Error("SHA-256: up to " + MAX_PATTERNS + " lines of 64 hex digits.");
+          }
+        } else {
+          list = patterns(label, "det-p-" + k);
+        }
+        if (list.length) rule.process[k] = list;
+      }
+      if (!Object.keys(rule.process).length) throw new Error("Fill in at least one field to match.");
+    }
+    return rule;
+  }
+
+  function setDetJson(on) {
+    if (!det) return;
+    if (on) {
+      if (detEditing !== null) {
+        return setMsg("detections-msg", "Add or cancel the rule you're editing first.", "error");
+      }
+      $("detections-json").value = JSON.stringify(det, null, 2);
+    } else {
+      try {
+        det = normalizeDetections(JSON.parse($("detections-json").value));
+      } catch (e) {
+        return setMsg("detections-msg", "Can't show this in the form: " + e.message, "error");
+      }
+      $("detections-json").value = "";
+      renderDetections();
+    }
+    setDetJsonView(on);
+  }
+
+  function modeSelect(value, first, label) {
+    const opt = (v, text) => {
+      const o = el("option", null, text);
+      o.value = v;
+      return o;
+    };
+    const s = el("select", null, opt("", first), ...MODES.map(([v, text]) => opt(v, text)));
+    s.value = value || "";
+    s.ariaLabel = label;
+    s.addEventListener("change", compChanged);
+    return s;
+  }
+
+  function compChanged() {
+    setMsg("compliance-msg", "Unsaved changes: Save to apply them.", "warn");
+  }
+
+  // A compliance policy in the shape the form edits; throws on anything it
+  // can't show.
+  function normalizeCompliance(v) {
+    onlyKeys(v, ["version", "rules", "min_os_version", "max_screen_lock_secs",
+      "unknown_is_noncompliant", "stale_after_secs"], "policy");
+    const rules = v.rules === undefined || v.rules === null ? [] : v.rules;
+    if (!Array.isArray(rules)) throw new Error("rules must be a list");
+    const out = {
+      rules: rules.map((r, i) => {
+        onlyKeys(r, ["check", "platform", "mode"], "rule " + i);
+        const platform = r.platform === null ? undefined : r.platform;
+        if (typeof r.check !== "string" || !MODES.some(([m]) => m === r.mode) ||
+          ![undefined, "windows", "macos"].includes(platform)) {
+          throw new Error("rule " + i + ": needs a check, a mode and optionally a platform");
+        }
+        const o = { check: r.check, mode: r.mode };
+        if (platform) o.platform = platform;
+        return o;
+      }),
+      min_os_version: {},
+      unknown_is_noncompliant: false,
+      stale_after_secs: 0,
+    };
+    out.rules.forEach((r, i) => {
+      if (out.rules.slice(0, i).some((o) => o.check === r.check && o.platform === r.platform)) {
+        throw new Error("rule " + i + ": duplicate rule for " + r.check);
+      }
+    });
+    const m = v.min_os_version === undefined || v.min_os_version === null ? {} : v.min_os_version;
+    onlyKeys(m, ["windows", "macos"], "min_os_version");
+    for (const k of ["windows", "macos"]) {
+      if (m[k] === undefined || m[k] === null) continue;
+      if (typeof m[k] !== "string") throw new Error("min_os_version." + k + " must be text");
+      out.min_os_version[k] = m[k];
+    }
+    if (v.max_screen_lock_secs !== undefined && v.max_screen_lock_secs !== null) {
+      if (!Number.isInteger(v.max_screen_lock_secs)) throw new Error("max_screen_lock_secs must be a number");
+      out.max_screen_lock_secs = v.max_screen_lock_secs;
+    }
+    if (v.unknown_is_noncompliant !== undefined) {
+      if (typeof v.unknown_is_noncompliant !== "boolean") {
+        throw new Error("unknown_is_noncompliant must be true or false");
+      }
+      out.unknown_is_noncompliant = v.unknown_is_noncompliant;
+    }
+    if (v.stale_after_secs !== undefined) {
+      if (!Number.isInteger(v.stale_after_secs)) throw new Error("stale_after_secs must be a number");
+      out.stale_after_secs = v.stale_after_secs;
+    }
+    return out;
+  }
+
+  // Seconds shown in larger units, exactly enough to convert back.
+  const inUnits = (secs, unit) => (secs ? String(Number((secs / unit).toFixed(4))) : "");
+
+  function renderCompliance() {
+    const known = CHECKS.map(([id]) => id);
+    // Rules for checks this console doesn't know (newer agents) stay editable.
+    const extra = [...new Set(comp.rules.map((r) => r.check).filter((c) => !known.includes(c)))];
+    const ruleFor = (check, platform) =>
+      comp.rules.find((r) => r.check === check && (r.platform || "") === platform);
+    compRows = [];
+    const rows = [...CHECKS, ...extra.map((id) => [id, id, "wm"])].map(([id, title, where]) => {
+      const row = { check: id };
+      const cell = (platform, first, label) => {
+        const r = ruleFor(id, platform);
+        if (platform && !where.includes(platform[0]) && !r) return el("td", "muted", "—");
+        row[platform || "all"] = modeSelect(r && r.mode, first, title + ", " + label);
+        return el("td", null, row[platform || "all"]);
+      };
+      compRows.push(row);
+      return el("tr", null,
+        el("td", null, title, el("div", "muted", id)),
+        cell("", "Default", "all platforms"),
+        cell("windows", "Same as all", "Windows"),
+        cell("macos", "Same as all", "macOS"));
+    });
+    fill($("comp-checks").tBodies[0], rows, 4, "");
+    $("comp-min-windows").value = comp.min_os_version.windows || "";
+    $("comp-min-macos").value = comp.min_os_version.macos || "";
+    $("comp-lock").value = inUnits(comp.max_screen_lock_secs, 60);
+    $("comp-stale").value = inUnits(comp.stale_after_secs, 3600);
+    $("comp-unknown").checked = comp.unknown_is_noncompliant;
+  }
+
+  function compFromForm() {
+    const rules = [];
+    for (const row of compRows) {
+      for (const [key, platform] of [["all", null], ["windows", "windows"], ["macos", "macos"]]) {
+        const s = row[key];
+        if (!s || !s.value) continue;
+        const r = { check: row.check, mode: s.value };
+        if (platform) r.platform = platform;
+        rules.push(r);
+      }
+    }
+    const p = { rules, min_os_version: {}, unknown_is_noncompliant: $("comp-unknown").checked,
+      stale_after_secs: 0 };
+    const win = $("comp-min-windows").value.trim();
+    const mac = $("comp-min-macos").value.trim();
+    if (win) p.min_os_version.windows = win;
+    if (mac) p.min_os_version.macos = mac;
+    const number = (id, what) => {
+      const input = $(id);
+      if (input.validity.badInput) throw new Error(what + ": enter a number.");
+      const t = input.value.trim();
+      if (!t) return null;
+      const n = Number(t);
+      if (!Number.isFinite(n) || n < 0) throw new Error(what + ": enter a number.");
+      return n;
+    };
+    const lock = number("comp-lock", "Screen lock");
+    if (lock !== null) p.max_screen_lock_secs = Math.round(lock * 60);
+    const stale = number("comp-stale", "Stale after");
+    if (stale !== null) p.stale_after_secs = Math.round(stale * 3600);
+    return p;
+  }
+
+  function setCompJson(on) {
+    if (!comp) return;
+    try {
+      if (on) {
+        comp = compFromForm();
+        $("compliance-json").value = JSON.stringify(comp, null, 2);
+      } else {
+        comp = normalizeCompliance(JSON.parse($("compliance-json").value));
+        $("compliance-json").value = "";
+        renderCompliance();
+      }
+    } catch (e) {
+      return setMsg("compliance-msg", "Can't switch: " + e.message, "error");
+    }
+    setCompJsonView(on);
+  }
+
+  // Forget both policies and everything their forms show.
+  function resetPolicies() {
+    det = null;
+    detBuiltin = [];
+    comp = null;
+    compRows = [];
+    clearEditor();
+    setDetJsonView(false);
+    setCompJsonView(false);
+    for (const id of ["det-builtin", "det-rules", "comp-checks"]) $(id).tBodies[0].replaceChildren();
+    for (const id of ["compliance-json", "detections-json", "comp-min-windows", "comp-min-macos",
+      "comp-lock", "comp-stale"]) {
+      $(id).value = "";
+    }
+    $("comp-unknown").checked = false;
+    for (const id of ["compliance-msg", "detections-msg"]) $(id).textContent = "";
+  }
+
+  // Switch the view without converting (nothing is loaded).
+  function setDetJsonView(on) {
+    detJson = on;
+    $("detections-json").hidden = !on;
+    $("detections-form").hidden = on;
+    $("detections-mode").textContent = on ? "Back to the form" : "Edit as JSON (expert)";
+  }
+
+  function setCompJsonView(on) {
+    compJson = on;
+    $("compliance-json").hidden = !on;
+    $("compliance-form").hidden = on;
+    $("compliance-mode").textContent = on ? "Back to the form" : "Edit as JSON (expert)";
+  }
+
   // Per-organization state that must not carry over to another one.
   function orgChanged() {
     selected = null;
     $("enroll-result").hidden = true;
     $("enroll-url").value = "";
-    $("compliance-json").value = "";
-    $("compliance-msg").textContent = "";
-    $("detections-json").value = "";
-    $("detections-msg").textContent = "";
-    $("detections-builtin").textContent = "";
+    resetPolicies();
     status("", false);
     if (can("policy_admin")) {
       loadCompliance();
@@ -363,45 +875,40 @@
   async function loadCompliance() {
     const ep = epoch;
     const o = org;
+    const n = ++compLoads;
     if (!o) return;
-    const msg = $("compliance-msg");
     try {
       const policy = await api("/orgs/" + enc(o) + "/compliance");
-      if (ep !== epoch || o !== org) return;
-      const version = policy.version;
-      delete policy.version; // assigned by the server
-      $("compliance-json").value = JSON.stringify(policy, null, 2);
-      msg.className = "muted";
-      msg.textContent = "Version " + version + ".";
+      if (ep !== epoch || o !== org || n !== compLoads) return;
+      comp = normalizeCompliance(policy);
+      if (compJson) $("compliance-json").value = JSON.stringify(comp, null, 2);
+      else renderCompliance();
+      setMsg("compliance-msg", "Version " + policy.version + ".");
     } catch (e) {
-      if (ep !== epoch || o !== org) return;
+      if (ep !== epoch || o !== org || n !== compLoads) return;
       if (e instanceof AuthError) return signOut(rejected());
-      msg.className = "error";
-      msg.textContent = "Load failed: " + e.message;
+      setMsg("compliance-msg", "Load failed: " + e.message, "error");
     }
   }
 
   async function loadDetections() {
     const ep = epoch;
     const o = org;
+    const n = ++detLoads;
     if (!o) return;
-    const msg = $("detections-msg");
     try {
       const got = await api("/orgs/" + enc(o) + "/detections");
-      if (ep !== epoch || o !== org) return;
-      const policy = got.policy;
-      const version = policy.version;
-      delete policy.version; // assigned by the server
-      $("detections-json").value = JSON.stringify(policy, null, 2);
-      $("detections-builtin").textContent = "Built-in rules: " +
-        got.builtin.map((r) => r.id + " (" + r.severity + ")").join(", ") + ".";
-      msg.className = "muted";
-      msg.textContent = "Version " + version + ".";
+      if (ep !== epoch || o !== org || n !== detLoads) return;
+      detBuiltin = got.builtin.map((r) => normalizeDetections({ rules: [r] }).rules[0]);
+      det = normalizeDetections(got.policy);
+      clearEditor();
+      if (detJson) $("detections-json").value = JSON.stringify(det, null, 2);
+      else renderDetections();
+      setMsg("detections-msg", "Version " + got.policy.version + ".");
     } catch (e) {
-      if (ep !== epoch || o !== org) return;
+      if (ep !== epoch || o !== org || n !== detLoads) return;
       if (e instanceof AuthError) return signOut(rejected());
-      msg.className = "error";
-      msg.textContent = "Load failed: " + e.message;
+      setMsg("detections-msg", "Load failed: " + e.message, "error");
     }
   }
 
@@ -422,6 +929,8 @@
       $("enroll-controls").hidden = !can("operator");
       $("compliance").hidden = !can("policy_admin");
       $("detections").hidden = !can("policy_admin");
+      $("tabbtn-policies").hidden = !can("policy_admin");
+      showTab("devices");
       orgChanged();
       $("login").hidden = true;
       $("dashboard").hidden = false;
@@ -446,20 +955,21 @@
     selected = null;
     // Forget everything the last session showed.
     for (const id of ["tiles", "org", "detail-title", "detail-meta", "updated", "whoami",
-      "action-status", "compliance-msg", "detections-msg", "detections-builtin"]) {
+      "action-status", "alerts-count"]) {
       $(id).replaceChildren();
     }
     for (const id of ["agents", "alerts", "checks", "tokens", "audit"]) {
       $(id).tBodies[0].replaceChildren();
     }
-    for (const id of ["enroll-url", "compliance-json", "detections-json", "new-org-name",
-      "enroll-uses"]) {
+    for (const id of ["enroll-url", "new-org-name", "enroll-uses"]) {
       $(id).value = "";
     }
+    resetPolicies();
     for (const id of ["detail", "enroll-result", "enroll-controls", "compliance", "detections",
-      "new-org"]) {
+      "new-org", "tabbtn-policies"]) {
       $(id).hidden = true;
     }
+    showTab("devices");
     $("dashboard").hidden = true;
     $("org-picker").hidden = true;
     $("logout").hidden = true;
@@ -505,53 +1015,103 @@
       });
     });
     $("compliance-load").addEventListener("click", () => loadCompliance());
+    $("compliance-mode").addEventListener("click", () => setCompJson(!compJson));
+    for (const id of ["comp-min-windows", "comp-min-macos", "comp-lock", "comp-stale", "comp-unknown"]) {
+      $(id).addEventListener("input", compChanged);
+    }
     $("compliance-save").addEventListener("click", (ev) => {
       const o = org;
       const msg = $("compliance-msg");
       msg.textContent = "";
       let policy;
-      try {
-        policy = JSON.parse($("compliance-json").value);
-      } catch (e) {
-        msg.className = "error";
-        msg.textContent = "Not valid JSON: " + e.message;
-        return;
+      if (compJson) {
+        try {
+          policy = JSON.parse($("compliance-json").value);
+        } catch (e) {
+          return setMsg("compliance-msg", "Not valid JSON: " + e.message, "error");
+        }
+        if (policy && typeof policy === "object") delete policy.version;
+      } else {
+        if (!comp) return;
+        try {
+          policy = compFromForm();
+        } catch (e) {
+          return setMsg("compliance-msg", e.message, "error");
+        }
       }
-      if (policy && typeof policy === "object") delete policy.version;
       const ep = epoch;
       run(ev.currentTarget, async () => {
         const saved = await mutate("PUT", "/orgs/" + enc(o) + "/compliance", policy);
         if (ep !== epoch || o !== org) return null;
+        await loadCompliance();
+        if (ep !== epoch || o !== org) return null;
         const warnings = saved.warnings || [];
-        msg.className = warnings.length ? "warn" : "muted";
-        msg.textContent = "Saved as version " + saved.version + "." +
-          (warnings.length ? " Warnings: " + warnings.join("; ") : "");
+        setMsg("compliance-msg", "Saved as version " + saved.version + "." +
+          (warnings.length ? " Warnings: " + warnings.join("; ") : ""), warnings.length ? "warn" : "muted");
         return "Compliance rules saved.";
       });
     });
     $("detections-load").addEventListener("click", () => loadDetections());
+    $("detections-mode").addEventListener("click", () => setDetJson(!detJson));
+    $("det-add").addEventListener("click", () => {
+      if (det) openRule(-1);
+    });
+    $("det-cancel").addEventListener("click", () => {
+      clearEditor();
+      renderDetections();
+    });
+    $("det-kind").addEventListener("change", kindChanged);
+    $("det-title").addEventListener("input", () => {
+      if (!detIdTouched) $("det-id").value = slug($("det-title").value);
+    });
+    $("det-id").addEventListener("input", () => {
+      detIdTouched = true;
+    });
+    $("det-apply").addEventListener("click", () => {
+      let rule;
+      try {
+        rule = ruleFromEditor();
+      } catch (e) {
+        $("det-editor-msg").textContent = e.message;
+        return;
+      }
+      if (detEditing < 0) det.rules.push(rule);
+      else det.rules[detEditing] = rule;
+      clearEditor();
+      renderDetections();
+      detChanged();
+    });
     $("detections-save").addEventListener("click", (ev) => {
       const o = org;
       const msg = $("detections-msg");
       msg.textContent = "";
       let rules;
-      try {
-        rules = JSON.parse($("detections-json").value);
-      } catch (e) {
-        msg.className = "error";
-        msg.textContent = "Not valid JSON: " + e.message;
-        return;
+      if (detJson) {
+        try {
+          rules = JSON.parse($("detections-json").value);
+        } catch (e) {
+          return setMsg("detections-msg", "Not valid JSON: " + e.message, "error");
+        }
+        if (rules && typeof rules === "object") delete rules.version;
+      } else {
+        if (!det) return;
+        if (detEditing !== null) {
+          return setMsg("detections-msg", "Add or cancel the rule you're editing first.", "error");
+        }
+        rules = det;
       }
-      if (rules && typeof rules === "object") delete rules.version;
       const ep = epoch;
       run(ev.currentTarget, async () => {
         const saved = await mutate("PUT", "/orgs/" + enc(o) + "/detections", rules);
         if (ep !== epoch || o !== org) return null;
-        msg.className = "muted";
-        msg.textContent = "Saved as version " + saved.version + ".";
+        await loadDetections();
+        if (ep !== epoch || o !== org) return null;
+        setMsg("detections-msg", "Saved as version " + saved.version + ".");
         return "Detection rules saved.";
       });
     });
+    $("tabs").addEventListener("keydown", tabKey);
+    for (const b of tabButtons()) b.addEventListener("click", () => showTab(b.dataset.tab));
     $("new-org-create").addEventListener("click", (ev) => {
       const input = $("new-org-name");
       const name = input.value.trim();

@@ -44,98 +44,219 @@
   </section>
 
   <section id="dashboard" hidden>
-    <div id="tiles" class="tiles"></div>
     <p id="action-status" role="status"></p>
+    <nav id="tabs" role="tablist" aria-label="Console sections">
+      <button id="tabbtn-devices" type="button" role="tab" data-tab="devices"
+        aria-controls="tab-devices">Devices</button>
+      <button id="tabbtn-alerts" type="button" role="tab" data-tab="alerts"
+        aria-controls="tab-alerts">Alerts<span id="alerts-count" class="count"></span></button>
+      <button id="tabbtn-enrollment" type="button" role="tab" data-tab="enrollment"
+        aria-controls="tab-enrollment">Enrollment</button>
+      <button id="tabbtn-policies" type="button" role="tab" data-tab="policies"
+        aria-controls="tab-policies" hidden>Policies</button>
+      <button id="tabbtn-audit" type="button" role="tab" data-tab="audit"
+        aria-controls="tab-audit">Audit log</button>
+    </nav>
 
-    <h2>Devices</h2>
-    <table id="agents">
-      <thead><tr>
-        <th>Host</th><th>Platform</th><th>OS</th><th>Agent</th>
-        <th>Last seen</th><th>Compliance</th><th>Checks</th>
-      </tr></thead>
-      <tbody></tbody>
-    </table>
-
-    <section id="detail" hidden>
-      <h2 id="detail-title"></h2>
-      <p id="detail-meta" class="muted"></p>
-      <p><button id="revoke-agent" type="button" class="danger" hidden>Revoke this device</button></p>
-      <table id="checks">
+    <div id="tab-devices" role="tabpanel" aria-labelledby="tabbtn-devices">
+      <div id="tiles" class="tiles"></div>
+      <h2>Devices</h2>
+      <table id="agents">
         <thead><tr>
-          <th>Check</th><th>Result</th><th>Policy</th><th>Severity</th><th>Detail</th>
+          <th>Host</th><th>Platform</th><th>OS</th><th>Agent</th>
+          <th>Last seen</th><th>Compliance</th><th>Checks</th>
         </tr></thead>
         <tbody></tbody>
       </table>
-    </section>
 
-    <h2>Open alerts</h2>
-    <table id="alerts">
-      <thead><tr>
-        <th>Opened</th><th>Host</th><th>Kind</th><th>Alert</th><th>Severity</th><th>Detail</th><th></th>
-      </tr></thead>
-      <tbody></tbody>
-    </table>
-
-    <h2>Enrollment</h2>
-    <div id="enroll-controls" class="controls" hidden>
-      <label for="enroll-ttl">Valid for</label>
-      <select id="enroll-ttl">
-        <option value="1">1 hour</option>
-        <option value="24" selected>1 day</option>
-        <option value="168">7 days</option>
-      </select>
-      <label for="enroll-uses">Uses</label>
-      <input id="enroll-uses" type="number" min="1" max="10000" placeholder="unlimited">
-      <button id="enroll-create" type="button">New enrollment URL</button>
+      <section id="detail" hidden>
+        <h2 id="detail-title"></h2>
+        <p id="detail-meta" class="muted"></p>
+        <p><button id="revoke-agent" type="button" class="danger" hidden>Revoke this device</button></p>
+        <table id="checks">
+          <thead><tr>
+            <th>Check</th><th>Result</th><th>Policy</th><th>Severity</th><th>Detail</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </section>
     </div>
-    <div id="enroll-result" hidden>
-      <p class="muted">Shown once. Anyone with this URL can enroll a device into this
-        organization until it expires or is revoked.</p>
-      <input id="enroll-url" class="url" type="text" readonly autocomplete="off"
-        spellcheck="false" aria-label="Enrollment URL">
+
+    <div id="tab-alerts" role="tabpanel" aria-labelledby="tabbtn-alerts" hidden>
+      <h2>Open alerts</h2>
+      <table id="alerts">
+        <thead><tr>
+          <th>Opened</th><th>Host</th><th>Kind</th><th>Alert</th><th>Severity</th><th>Detail</th><th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
     </div>
-    <table id="tokens">
-      <thead><tr>
-        <th>Token</th><th>Expires</th><th>Uses</th><th>State</th><th></th>
-      </tr></thead>
-      <tbody></tbody>
-    </table>
 
-    <section id="compliance" hidden>
-      <h2>Compliance rules</h2>
-      <p class="muted">The organization's compliance policy as JSON. Saving re-evaluates
-        every device.</p>
-      <textarea id="compliance-json" rows="14" spellcheck="false" autocomplete="off"
-        aria-label="Compliance policy JSON"></textarea>
-      <p class="controls">
-        <button id="compliance-load" type="button">Reload</button>
-        <button id="compliance-save" type="button">Save</button>
-      </p>
-      <p id="compliance-msg" role="status"></p>
-    </section>
+    <div id="tab-enrollment" role="tabpanel" aria-labelledby="tabbtn-enrollment" hidden>
+      <h2>Enrollment</h2>
+      <div id="enroll-controls" class="controls" hidden>
+        <label for="enroll-ttl">Valid for</label>
+        <select id="enroll-ttl">
+          <option value="1">1 hour</option>
+          <option value="24" selected>1 day</option>
+          <option value="168">7 days</option>
+        </select>
+        <label for="enroll-uses">Uses</label>
+        <input id="enroll-uses" type="number" min="1" max="10000" placeholder="unlimited">
+        <button id="enroll-create" type="button">New enrollment URL</button>
+      </div>
+      <div id="enroll-result" hidden>
+        <p class="muted">Shown once. Anyone with this URL can enroll a device into this
+          organization until it expires or is revoked.</p>
+        <input id="enroll-url" class="url" type="text" readonly autocomplete="off"
+          spellcheck="false" aria-label="Enrollment URL">
+      </div>
+      <table id="tokens">
+        <thead><tr>
+          <th>Token</th><th>Expires</th><th>Uses</th><th>State</th><th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
 
-    <section id="detections" hidden>
-      <h2>Detection rules</h2>
-      <p class="muted">The organization's own rules, and built-in rules to turn off, as
-        JSON. Patterns match whole values: <code>abc</code> exactly, <code>abc*</code>,
-        <code>*abc</code> or <code>*abc*</code>; case-insensitive.</p>
-      <p id="detections-builtin" class="muted"></p>
-      <textarea id="detections-json" rows="14" spellcheck="false" autocomplete="off"
-        aria-label="Detection rules JSON"></textarea>
-      <p class="controls">
-        <button id="detections-load" type="button">Reload</button>
-        <button id="detections-save" type="button">Save</button>
-      </p>
-      <p id="detections-msg" role="status"></p>
-    </section>
+    <div id="tab-policies" role="tabpanel" aria-labelledby="tabbtn-policies" hidden>
+      <section id="compliance" hidden>
+        <h2>Compliance rules</h2>
+        <p class="muted">Which posture checks a device must pass. Saving re-evaluates every
+          device.</p>
+        <p class="controls">
+          <button id="compliance-mode" type="button">Edit as JSON (expert)</button>
+        </p>
+        <div id="compliance-form">
+          <table id="comp-checks">
+            <thead><tr>
+              <th>Check</th><th>All platforms</th><th>Windows</th><th>macOS</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="muted">Required: a failure makes the device non-compliant and opens an
+            alert. Advisory: shown, but never affects compliance. Ignore: not evaluated.
+            Default: checks of medium severity or above are required, the rest advisory.</p>
+          <div class="grid-form">
+            <label for="comp-min-windows">Minimum Windows version</label>
+            <input id="comp-min-windows" type="text" maxlength="40" placeholder="e.g. 10.0.22631"
+              autocomplete="off" spellcheck="false">
+            <label for="comp-min-macos">Minimum macOS version</label>
+            <input id="comp-min-macos" type="text" maxlength="40" placeholder="e.g. 14.6"
+              autocomplete="off" spellcheck="false">
+            <label for="comp-lock">Screen locks within (minutes)</label>
+            <input id="comp-lock" type="number" min="0" step="any" placeholder="15 (default)">
+            <label for="comp-stale">Device is stale after (hours)</label>
+            <input id="comp-stale" type="number" min="0" step="any" placeholder="24 (default)">
+            <label for="comp-unknown">Undetermined required checks fail</label>
+            <input id="comp-unknown" type="checkbox">
+          </div>
+        </div>
+        <textarea id="compliance-json" rows="14" spellcheck="false" autocomplete="off"
+          aria-label="Compliance policy JSON" hidden></textarea>
+        <p class="controls">
+          <button id="compliance-load" type="button">Reload</button>
+          <button id="compliance-save" type="button">Save</button>
+        </p>
+        <p id="compliance-msg" role="status"></p>
+      </section>
 
-    <h2>Audit log</h2>
-    <table id="audit">
-      <thead><tr>
-        <th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Result</th>
-      </tr></thead>
-      <tbody></tbody>
-    </table>
+      <section id="detections" hidden>
+        <h2>Detection rules</h2>
+        <p class="muted">Alerts when a device starts a matching process or changes matching
+          files. Changes take effect when you save.</p>
+        <p class="controls">
+          <button id="detections-mode" type="button">Edit as JSON (expert)</button>
+        </p>
+        <div id="detections-form">
+          <h3>Built-in rules</h3>
+          <table id="det-builtin">
+            <thead><tr><th>On</th><th>Rule</th><th>Severity</th><th>Matches</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <h3>Your rules</h3>
+          <table id="det-rules">
+            <thead><tr><th>Rule</th><th>ID</th><th>Severity</th><th>Matches</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="controls"><button id="det-add" type="button">Add rule</button></p>
+          <fieldset id="det-editor" hidden>
+            <legend id="det-editor-title">New rule</legend>
+            <div class="grid-form">
+              <label for="det-title">Title</label>
+              <input id="det-title" type="text" maxlength="100" autocomplete="off">
+              <label for="det-id">ID</label>
+              <input id="det-id" type="text" maxlength="64" autocomplete="off" spellcheck="false"
+                placeholder="made from the title">
+              <label for="det-severity">Severity</label>
+              <select id="det-severity">
+                <option value="info">Info</option>
+                <option value="low">Low</option>
+                <option value="medium" selected>Medium</option>
+                <option value="high">High</option>
+                <option value="critical">Critical</option>
+              </select>
+              <label for="det-kind">Match</label>
+              <select id="det-kind">
+                <option value="process">A process starting</option>
+                <option value="file">File activity</option>
+              </select>
+            </div>
+            <p class="muted">One pattern per line, matching the whole value, ignoring case. Put
+              <code>*</code> only at the start or end: <code>*\powershell.exe</code> ends with,
+              <code>/usr/bin/*</code> starts with, <code>*-urlcache*</code> contains. Every field
+              you fill in must match; within a field, any line may.</p>
+            <div id="det-process" class="grid-form">
+              <label for="det-p-executable">Executable path</label>
+              <textarea id="det-p-executable" rows="2" spellcheck="false" autocomplete="off"></textarea>
+              <label for="det-p-command_line">Command line</label>
+              <textarea id="det-p-command_line" rows="2" spellcheck="false" autocomplete="off"></textarea>
+              <label for="det-p-user">User</label>
+              <textarea id="det-p-user" rows="1" spellcheck="false" autocomplete="off"></textarea>
+              <label for="det-p-signer">Code signer</label>
+              <textarea id="det-p-signer" rows="1" spellcheck="false" autocomplete="off"></textarea>
+              <label for="det-p-sha256">SHA-256 (exact)</label>
+              <textarea id="det-p-sha256" rows="1" spellcheck="false" autocomplete="off"></textarea>
+            </div>
+            <div id="det-file" class="grid-form" hidden>
+              <label for="det-f-path">File path (required)</label>
+              <textarea id="det-f-path" rows="2" spellcheck="false" autocomplete="off"></textarea>
+              <span>Operations (none = any)</span>
+              <span class="ops">
+                <label><input id="det-f-op-create" type="checkbox"> Create</label>
+                <label><input id="det-f-op-write" type="checkbox"> Write</label>
+                <label><input id="det-f-op-rename" type="checkbox"> Rename</label>
+                <label><input id="det-f-op-delete" type="checkbox"> Delete</label>
+              </span>
+              <label for="det-f-executable">By process (optional)</label>
+              <textarea id="det-f-executable" rows="1" spellcheck="false" autocomplete="off"></textarea>
+            </div>
+            <p class="controls">
+              <button id="det-apply" type="button">Add rule</button>
+              <button id="det-cancel" type="button">Cancel</button>
+            </p>
+            <p id="det-editor-msg" class="error" role="alert"></p>
+          </fieldset>
+        </div>
+        <textarea id="detections-json" rows="14" spellcheck="false" autocomplete="off"
+          aria-label="Detection rules JSON" hidden></textarea>
+        <p class="controls">
+          <button id="detections-load" type="button">Reload</button>
+          <button id="detections-save" type="button">Save</button>
+        </p>
+        <p id="detections-msg" role="status"></p>
+      </section>
+    </div>
+
+    <div id="tab-audit" role="tabpanel" aria-labelledby="tabbtn-audit" hidden>
+      <h2>Audit log</h2>
+      <table id="audit">
+        <thead><tr>
+          <th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Result</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
   </section>
 </main>
 

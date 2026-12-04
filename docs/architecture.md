@@ -72,7 +72,7 @@ process.
    and notifications to webhooks, Slack and Splunk done (boundary B11).
    Next: sequence and threshold rules, email, sensor coverage.
 5. **Web admin console**: dashboard and role-aware admin actions done
-   (enrollment URLs, compliance rules, acknowledge, revoke, organizations,
-   audit log). Next: agent policy editing, global audit view.
+   in tabs (enrollment URLs, compliance and detection rules in forms or
+   JSON, acknowledge, revoke, organizations, audit log). Next: agent policy editing, global audit view.
 6. **Signed trust bundles** for root rotation; signed releases; agent
    self-update with pinned signing keys.
