@@ -74,22 +74,30 @@ pub struct Record {
 }
 
 /// Parse `wevtutil /f:xml` output: one `<Event>` element after another.
-/// Each is parsed on its own, so one that is malformed or cut off by the
-/// output cap is skipped (it is read again next time, as it's newer than
-/// the last record parsed).
+/// Each is parsed on its own. One cut off by the output cap has no end
+/// tag yet, so it is read again next time; see [`parse_counted`] for
+/// ones that are complete but unreadable.
 pub fn parse(output: &str) -> Vec<Record> {
+    parse_counted(output).0
+}
+
+/// [`parse`], and how many complete events couldn't be read (skipped).
+pub fn parse_counted(output: &str) -> (Vec<Record>, usize) {
     let mut out = Vec::new();
+    let mut unreadable = 0;
     let mut rest = output;
     while let Some(end) = rest.find("</Event>") {
         let (chunk, tail) = rest.split_at(end + "</Event>".len());
         rest = tail;
-        if let Some(start) = chunk.find("<Event")
-            && let Some(r) = record(&chunk[start..])
+        match chunk
+            .find("<Event")
+            .and_then(|start| record(&chunk[start..]))
         {
-            out.push(r);
+            Some(r) => out.push(r),
+            None => unreadable += 1,
         }
     }
-    out
+    (out, unreadable)
 }
 
 fn record(xml: &str) -> Option<Record> {
@@ -247,10 +255,13 @@ fn sign_in(event_id: u32, d: &Data) -> Option<SessionEvent> {
                 2 | 11 => "console",
                 7 if source.is_empty() => "console",
                 7 | 10 => "remote_desktop",
-                3 if by_sshd => "ssh",
+                3 | 8 if by_sshd => "ssh",
                 3 | 8 => "network",
-                // Batch and service logons: a misconfigured task, not a person.
-                4 | 5 => return None,
+                // Batch and service logons started by the service manager
+                // or task scheduler: a misconfigured service, not a person.
+                // Any user can ask for one for another account, though,
+                // so other callers' failures count (password guessing).
+                4 | 5 if by_system(d) => return None,
                 _ => "other",
             };
             let status = match d.get("SubStatus") {
@@ -266,6 +277,19 @@ fn sign_in(event_id: u32, d: &Data) -> Option<SessionEvent> {
         }),
         _ => None,
     }
+}
+
+/// Whether the system itself (the service manager or a service host, as
+/// LocalSystem) asked for the logon.
+fn by_system(d: &Data) -> bool {
+    let process = d.get("ProcessName").to_ascii_lowercase();
+    d.get("SubjectUserSid") == "S-1-5-18"
+        && [
+            r"\windows\system32\services.exe",
+            r"\windows\system32\svchost.exe",
+        ]
+        .iter()
+        .any(|p| process.ends_with(p))
 }
 
 /// `DOMAIN\user` for a person's account; `None` for system, virtual and
@@ -360,9 +384,11 @@ pub async fn follow(
     use tracing::{info, warn};
     // Start from now: what happened before the agent started was either
     // reported by its last run or predates it.
+    // An empty log (or unreadable output) gives no record: try again
+    // rather than read the whole log from the start.
     let mut after = loop {
-        if let Some(out) = read(latest_args()).await {
-            break parse(&out).last().map_or(0, |r| r.record_id);
+        if let Some(n) = latest(&mut read).await {
+            break n;
         }
         if sink.is_closed() {
             return;
@@ -381,12 +407,20 @@ pub async fn follow(
             let Some(out) = read(query_args(after)).await else {
                 break;
             };
-            let records = parse(&out);
+            let (records, unreadable) = parse_counted(&out);
+            if unreadable > 0 {
+                warn!(
+                    unreadable,
+                    after, "skipped Security log events that couldn't be read"
+                );
+            }
             for r in &records {
                 after = after.max(r.record_id);
                 if let Some(mut s) = r.sign_in.clone() {
-                    // A name that didn't survive the output's code page.
-                    if s.user.contains('\u{fffd}') && !r.sid.is_empty() {
+                    // A name that didn't survive the output's code page:
+                    // the account's SID names it (not the NULL SID of a
+                    // failure, whose typed name is kept).
+                    if s.user.contains('\u{fffd}') && r.sid.starts_with("S-1-5-21-") {
                         s.user = names.name(&r.sid);
                     }
                     if !emitter.emit_session(s) {
@@ -395,29 +429,34 @@ pub async fn follow(
                 }
             }
             quiet = if records.is_empty() { quiet + 1 } else { 0 };
-            if records.len() < BATCH as usize {
+            if records.len() + unreadable < BATCH as usize {
                 break;
             }
         }
         // A cleared log starts numbering again: notice within a minute.
         if quiet >= 6 {
             quiet = 0;
-            if let Some(out) = read(latest_args()).await {
-                let n = parse(&out).last().map_or(0, |r| r.record_id);
-                if n < after {
-                    warn!(
-                        was = after,
-                        now = n,
-                        "the Security log was cleared; reading from its start"
-                    );
-                    after = 0;
-                }
+            if let Some(n) = latest(&mut read).await
+                && n < after
+            {
+                warn!(
+                    was = after,
+                    now = n,
+                    "the Security log was cleared; reading from its start"
+                );
+                after = 0;
             }
         }
         if emitter.is_closed() {
             return;
         }
     }
+}
+
+/// The newest record number, if the query worked and returned one.
+async fn latest(read: &mut impl AsyncFnMut(Vec<String>) -> Option<String>) -> Option<u64> {
+    let out = read(latest_args()).await?;
+    parse(&out).last().map(|r| r.record_id)
 }
 
 #[cfg(test)]
@@ -679,9 +718,60 @@ mod tests {
         // An unknown name typed at the prompt still counts.
         let anon = by(&[("TargetUserName", ""), ("TargetDomainName", "")]);
         assert_eq!(anon.user, "S-1-0-0");
-        // A misconfigured service retrying isn't a person.
-        assert!(one(&failed(&[("LogonType", "5")])).is_none());
-        assert!(one(&failed(&[("LogonType", "4")])).is_none());
+        // A misconfigured service retrying isn't a person...
+        let services = [
+            ("SubjectUserSid", "S-1-5-18"),
+            ("ProcessName", r"C:\Windows\System32\services.exe"),
+        ];
+        let tasks = [
+            ("SubjectUserSid", "S-1-5-18"),
+            ("ProcessName", r"C:\Windows\System32\svchost.exe"),
+        ];
+        assert!(one(&failed(&[&services[..], &[("LogonType", "5")]].concat())).is_none());
+        assert!(one(&failed(&[&tasks[..], &[("LogonType", "4")]].concat())).is_none());
+        // ...but any user can ask for such a logon for another account
+        // (LogonUser with a batch or service type) to guess its password.
+        for t in ["4", "5"] {
+            let guess = by(&[
+                ("LogonType", t),
+                ("SubjectUserSid", USER_SID),
+                ("ProcessName", r"C:\Users\mallory\guess.exe"),
+                ("IpAddress", "-"),
+            ]);
+            assert_eq!(
+                (kind(&guess), guess.method.as_str()),
+                (Kind::LogonFailed, "other")
+            );
+            assert_eq!(guess.detail, "wrong password");
+            // Not even by naming itself like a system program.
+            let lookalike = by(&[
+                ("LogonType", t),
+                ("SubjectUserSid", USER_SID),
+                ("ProcessName", r"C:\Windows\System32\services.exe"),
+            ]);
+            assert_eq!(kind(&lookalike), Kind::LogonFailed);
+            let elsewhere = by(&[
+                ("LogonType", t),
+                ("SubjectUserSid", "S-1-5-18"),
+                ("ProcessName", r"C:\Temp\services.exe"),
+            ]);
+            assert_eq!(kind(&elsewhere), Kind::LogonFailed);
+            let inside = by(&[
+                ("LogonType", t),
+                ("SubjectUserSid", "S-1-5-18"),
+                (
+                    "ProcessName",
+                    r"C:\Windows\System32\svchost.exe.d\guess.exe",
+                ),
+            ]);
+            assert_eq!(kind(&inside), Kind::LogonFailed);
+        }
+        // OpenSSH password failures, either logon type.
+        let ssh = [("ProcessName", r"C:\Windows\System32\OpenSSH\sshd.exe")];
+        assert_eq!(
+            by(&[&ssh[..], &[("LogonType", "8")]].concat()).method,
+            "ssh"
+        );
     }
 
     #[test]
@@ -777,11 +867,14 @@ mod tests {
         assert_eq!(legal("a&#65;&amp;&#x42;"), "a&#65;&amp;&#x42;");
         // No DTDs (entity expansion), and each event stands alone: a broken
         // or cut-off one is skipped, the rest are read.
-        let bomb = "<!DOCTYPE Event [<!ENTITY a 'aaaa'>]><Event><System><EventRecordID>5</EventRecordID></System></Event>";
+        let bomb = format!(
+            "<!DOCTYPE Event [<!ENTITY a 'evil'>]>{}",
+            logon(5, &[("LogonType", "2"), ("TargetUserName", "&a;")])
+        );
         let cut = logon(9, &[]);
         let input = [
             logon(6, &[("LogonType", "2")]),
-            bomb.to_string(),
+            bomb,
             "<Event><System><EventID>4624</EventID></System></Event>".into(),
             "<Event><<<</Event>".into(),
             logon(7, &[("LogonType", "2")]),
@@ -884,10 +977,11 @@ mod tests {
             "{queries:?}"
         );
         // Cleared: numbering starts again, and is noticed.
-        *log.lock().unwrap() = vec![];
+        // A cleared log starts again with its "log cleared" event, 1102.
+        *log.lock().unwrap() = vec![event(1102, 1, &[])];
         tokio::time::sleep(POLL * 8).await;
         log.lock().unwrap().push(logon(
-            1,
+            2,
             &[("LogonType", "2"), ("TargetUserName", "after-clear")],
         ));
         tokio::time::sleep(POLL * 2).await;
@@ -902,5 +996,60 @@ mod tests {
         rx.close();
         tokio::time::sleep(POLL * 2).await;
         assert!(task.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_glitch_never_replays_the_log() {
+        use std::sync::{Arc, Mutex};
+        // Three old sign-ins; the newest-record query first returns nothing
+        // usable, and later (during the cleared-log check) does again.
+        let old: String = (1..=3).map(|i| logon(i, &[("LogonType", "2")])).collect();
+        let glitch = Arc::new(Mutex::new(true));
+        let fresh = Arc::new(Mutex::new(String::new()));
+        let (g, f) = (glitch.clone(), fresh.clone());
+        let read = async move |args: Vec<String>| {
+            if args == latest_args() {
+                return Some(if *g.lock().unwrap() {
+                    "<Event><<</Event>".to_string()
+                } else {
+                    logon(3, &[])
+                });
+            }
+            let after: u64 = args[2]
+                .split("EventRecordID>")
+                .nth(1)
+                .map(|n| n.trim_end_matches("]]").parse().unwrap())
+                .unwrap();
+            let all = format!("{old}{}", f.lock().unwrap());
+            Some(
+                parse(&all)
+                    .iter()
+                    .zip(all.split_inclusive("</Event>"))
+                    .filter(|(r, _)| r.record_id > after)
+                    .map(|(_, x)| x.to_string())
+                    .collect(),
+            )
+        };
+        let (tx, mut rx) = crate::collectors::queue(100);
+        let _task = tokio::spawn(follow(read, tx, sensor::SensorStatus::default()));
+        tokio::time::sleep(POLL * 3).await;
+        *glitch.lock().unwrap() = false;
+        // A failure typed with a control character: the NULL SID can't
+        // name it, so the typed name is kept.
+        *fresh.lock().unwrap() = failed(&[("TargetUserName", "adm\u{1}in")])
+            .replace("<EventRecordID>9<", "<EventRecordID>4<");
+        tokio::time::sleep(POLL * 8).await;
+        *glitch.lock().unwrap() = true;
+        tokio::time::sleep(POLL * 8).await;
+        let mut got = vec![];
+        while let Some(ev) = rx.try_recv() {
+            if let Some(samara_proto::v1::event::Kind::Session(s)) = ev.kind {
+                got.push((kind(&s), s.user));
+            }
+        }
+        assert_eq!(
+            got,
+            [(Kind::LogonFailed, "HOST\\adm\u{fffd}in".to_string())]
+        );
     }
 }

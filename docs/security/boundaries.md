@@ -732,16 +732,24 @@ alters its state, or silences it.
   query is constant except for the last record number, an integer the
   agent parsed. No `unsafe` and no Win32 calls. The output is untrusted
   XML: each `<Event>` is parsed on its own with `roxmltree` (no DTDs, so
-  no entity expansion; at most 1,000 nodes), so a malformed or cut-off
-  one is skipped and read again next time. Characters XML forbids (a
+  no entity expansion; at most 1,000 nodes). One cut off by the output
+  cap has no end tag yet and is read again next time; a complete one that
+  won't parse is skipped and logged as a warning. Characters XML forbids (a
   control character in a typed user name, raw or as `&#..;`) become
   U+FFFD first, so they can't make a failed sign-in unparseable. Only
   events from the `Microsoft-Windows-Security-Auditing` provider count
   (only the system can write to the Security log anyway). Fields are
   `display_safe` and capped like process fields. A name mangled by the
-  output's code page is resolved from the SID for local accounts. System,
-  virtual and machine accounts are skipped, and the elevated twin of a
-  linked logon is dropped, so one sign-in is reported once. Tests:
+  output's code page is resolved from the SID, for local and domain
+  account SIDs (`S-1-5-21-*`) only; a failed sign-in's typed name (NULL
+  SID) is kept as typed. System, virtual and machine accounts are skipped,
+  and the elevated twin of a linked logon is dropped, so one sign-in is
+  reported once. Failed batch and service logons (types 4 and 5) count,
+  because any user can ask for one to guess another account's password;
+  only those the system made (SYSTEM via `services.exe` or `svchost.exe`
+  in System32, a misconfigured service or task retrying) are skipped. If
+  the newest record can't be read, the agent waits rather than reading
+  the log from its start, so a glitch never replays old sign-ins. Tests:
   `seclog::tests` (captured Windows 11 samples, hostile and broken
   input, the follow loop with a fake log, a cleared log).
 - **Event floods** (`sensor::Emitter`, `service.rs`). Sensors never block.

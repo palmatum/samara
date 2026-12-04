@@ -57,9 +57,15 @@ Each sign-in also appears in the event log as one line.
 
   "Logon" auditing (success and failure) is on by default and is
   required. Network logons to file shares aren't reported (there are too
-  many), nor are failures of services and scheduled tasks. Sign-ins from
-  before the agent started aren't read. A domain account shows as
-  `DOMAIN\user`, a Microsoft account as `MicrosoftAccount\name`.
+  many), nor are failures of services and scheduled tasks started by the
+  system. Sign-ins from before the agent started aren't read. A domain
+  account shows as `DOMAIN\user`, a Microsoft account as
+  `MicrosoftAccount\name`.
+
+A failed sign-in records the user name as it was typed. A
+user who types their password into the name field leaves it in the
+record, as the operating system's own log does; treat sign-in records as
+sensitive.
 
 ## Alerts
 
