@@ -37,7 +37,7 @@ pub const MAX_MATCHES: usize = 16;
 /// Longest sample kept. Agents send at most 160 characters.
 pub const MAX_SAMPLE: usize = 200;
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
             .bytes()
@@ -203,7 +203,7 @@ pub fn validate(p: &Policy) -> Result<(), String> {
     Ok(())
 }
 
-fn check_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
     let n = name.chars().count();
     if n == 0 || n > MAX_NAME || name.trim() != name {
         return Err(format!(

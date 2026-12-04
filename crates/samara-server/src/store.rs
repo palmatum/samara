@@ -1587,19 +1587,36 @@ impl Store {
     }
 
     /// Replace an org's policy; the server assigns the next version.
-    pub fn set_policy(&self, org_id: &str, mut policy: Policy) -> Result<Option<u64>> {
+    pub fn set_policy(&self, org_id: &str, policy: Policy) -> Result<Option<u64>> {
+        self.update_policy(org_id, |_| policy)
+    }
+
+    /// Replace the organization's policy with `change(current)`, in one
+    /// transaction, so that two admins saving different parts of it (the
+    /// DLP rules and the browser rules) don't undo each other.
+    pub fn update_policy(
+        &self,
+        org_id: &str,
+        change: impl FnOnce(Policy) -> Policy,
+    ) -> Result<Option<u64>> {
         self.write(|tx, _| {
             if !org_exists(tx, org_id)? {
                 return Ok(None);
             }
-            let current: Option<i64> = tx
+            let current: Option<(i64, Vec<u8>)> = tx
                 .query_row(
-                    "SELECT version FROM policies WHERE org_id = ?1",
+                    "SELECT version, body FROM policies WHERE org_id = ?1",
                     [org_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let next = current.map_or(1, |v| v.saturating_add(1));
+            let before = match &current {
+                Some((_, body)) => Policy::decode(body.as_slice())
+                    .map_err(|e| StoreError(format!("policy for org {org_id}: {e}")))?,
+                None => Policy::default(),
+            };
+            let mut policy = change(before);
+            let next = current.map_or(1, |(v, _)| v.saturating_add(1));
             policy.version = u64::try_from(next).unwrap_or(1);
             tx.execute(
                 "INSERT INTO policies (org_id, version, body) VALUES (?1, ?2, ?3)

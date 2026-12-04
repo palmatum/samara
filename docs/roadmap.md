@@ -82,10 +82,14 @@ rest.
     the device is out of compliance. For example, the EMR opens only on a
     compliant device. The extension asks the agent for the device's
     compliance through native messaging, so a page can't fake it.
+  - [x] URL rules (domain, prefix, regex; always or while not compliant)
+    validated by the server and edited in a **Browser** tab, see
+    [browser.md](browser.md) (#29).
   - A block page that says why in both cases: the rule's name, and for a
     compliance block, which checks are failing and how to fix them.
   - A **Browser** tab in the console to configure all of this per
-    organization: DLP channels, URL rules and the compliance condition.
+    organization: DLP channels, URL rules and the compliance condition
+    (URL rules done, #29).
   - Installation that can't be removed: the agent force-installs the
     extension through browser policy (`ExtensionInstallForcelist` on
     Windows, managed preferences on macOS). It puts the policy back if it is

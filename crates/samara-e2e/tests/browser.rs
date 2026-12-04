@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The browser extension's URL rules: B4/B7 (validated before agents get
+//! them, written only by policy admins, org-scoped), and saving the DLP
+//! rules or the browser rules never drops the other. See
+//! docs/security/boundaries.md and docs/browser.md.
+
+use axum::http::StatusCode;
+use samara_e2e::{ADMIN_TOKEN, Agent, Server, admin_call};
+use samara_proto::v1::GetPolicyRequest;
+use samara_proto::v1::url_rule::{Match, When};
+use serde_json::{Value, json};
+
+async fn call(
+    server: &Server,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    admin_call(
+        server,
+        method,
+        uri,
+        Some(&format!("Bearer {ADMIN_TOKEN}")),
+        body,
+    )
+    .await
+}
+
+fn rules() -> Value {
+    json!({"url_rules": [
+        {"id": "emr", "name": "EMR on compliant devices only", "match": "prefix",
+         "pattern": "https://EMR.example.com", "when": "not_compliant",
+         "message": "The EMR opens only on a compliant device."},
+        {"id": "paste", "name": "Paste sites", "match": "domain", "pattern": "Paste.Example"},
+        {"id": "admin", "name": "Admin pages", "match": "regex",
+         "pattern": "^https://[a-z]+\\.example\\.com/admin"}
+    ]})
+}
+
+#[tokio::test]
+async fn url_rules_are_validated_normalized_and_reach_agents() {
+    let server = Server::start().await;
+    let (org, url) = server.org_with_token("Acme", None);
+    let org = org.id;
+    let uri = format!("/api/v1/orgs/{org}/browser");
+    let with = |f: &dyn Fn(&mut Value)| {
+        let mut b = rules();
+        f(&mut b);
+        b
+    };
+    let bad = [
+        with(&|b| b["url_rules"][0]["pattern"] = json!("javascript:alert(1)")),
+        with(&|b| b["url_rules"][0]["pattern"] = json!("https://example.com/*")),
+        with(&|b| b["url_rules"][1]["pattern"] = json!("*.paste.example")),
+        with(&|b| b["url_rules"][2]["pattern"] = json!("(")),
+        with(&|b| b["url_rules"][0]["when"] = json!("sometimes")),
+        with(&|b| b["url_rules"][0]["match"] = json!("glob")),
+        with(&|b| b["url_rules"][0]["message"] = json!("hi\u{202e}")),
+        with(&|b| b["url_rules"][1]["id"] = json!("emr")),
+        // A misspelt field is refused, not dropped.
+        with(&|b| b["url_rules"][0]["pattrn"] = json!("x")),
+        with(&|b| b["rules"] = json!([])),
+    ];
+    for b in bad {
+        let (s, body) = call(&server, "PUT", &uri, Some(b.clone())).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b} -> {body}");
+        // Through the whole-policy route too.
+        let (s, body) = call(
+            &server,
+            "PUT",
+            &format!("/api/v1/orgs/{org}/policy"),
+            Some(json!({"browser": b})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{b} -> {body}");
+    }
+    let (_, got) = call(&server, "GET", &uri, None).await;
+    assert_eq!(
+        got,
+        json!({"url_rules": []}),
+        "a rejected rule set must not be stored"
+    );
+
+    let (s, _) = call(&server, "PUT", &uri, Some(rules())).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, got) = call(&server, "GET", &uri, None).await;
+    assert_eq!(got["url_rules"][0]["pattern"], "https://emr.example.com/");
+    assert_eq!(got["url_rules"][0]["when"], "not_compliant");
+    assert_eq!(got["url_rules"][1]["pattern"], "paste.example");
+    assert_eq!(got["url_rules"][1]["when"], "always");
+
+    // The agent gets them with the policy, in the form the browser matches.
+    let agent = Agent::new();
+    agent.enroll(&url).await.unwrap();
+    let mut c = agent.connect(&server.target()).await.unwrap();
+    let p = c
+        .get_policy(GetPolicyRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let b = p.browser.unwrap();
+    assert_eq!(b.url_rules.len(), 3);
+    assert_eq!(b.url_rules[0].r#match(), Match::Prefix);
+    assert_eq!(b.url_rules[0].when(), When::NotCompliant);
+    assert_eq!(
+        b.url_rules[0].message,
+        "The EMR opens only on a compliant device."
+    );
+    assert_eq!(b.url_rules[2].r#match(), Match::Regex);
+
+    // Another organization's are its own.
+    let other = server.app.store.create_org("Other".into()).unwrap().id;
+    let (_, theirs) = call(
+        &server,
+        "GET",
+        &format!("/api/v1/orgs/{other}/browser"),
+        None,
+    )
+    .await;
+    assert_eq!(theirs, json!({"url_rules": []}));
+}
+
+#[tokio::test]
+async fn saving_dlp_rules_keeps_browser_rules_and_back() {
+    let server = Server::start().await;
+    let org = server.app.store.create_org("Acme".into()).unwrap().id;
+    let policy = format!("/api/v1/orgs/{org}/policy");
+    let browser = format!("/api/v1/orgs/{org}/browser");
+    let dlp = json!({"dlp_rules": [{"id": "ssn", "name": "SSNs", "detectors": ["us_ssn"],
+                                    "action": "alert", "severity": "high"}]});
+
+    let (s, _) = call(&server, "PUT", &browser, Some(rules())).await;
+    assert_eq!(s, StatusCode::OK);
+    // A DLP editor that doesn't send the browser section keeps it.
+    let (s, _) = call(&server, "PUT", &policy, Some(dlp.clone())).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, p) = call(&server, "GET", &policy, None).await;
+    assert_eq!(p["dlp_rules"][0]["id"], "ssn");
+    assert_eq!(p["browser"]["url_rules"].as_array().unwrap().len(), 3);
+    // Saving the browser rules keeps the DLP rules.
+    let (s, _) = call(
+        &server,
+        "PUT",
+        &browser,
+        Some(json!({"url_rules": [rules()["url_rules"][1]]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, p) = call(&server, "GET", &policy, None).await;
+    assert_eq!(p["dlp_rules"][0]["id"], "ssn");
+    assert_eq!(p["browser"]["url_rules"].as_array().unwrap().len(), 1);
+    // A policy that does send it replaces it.
+    let mut both = dlp;
+    both["browser"] = json!({"url_rules": []});
+    let (s, _) = call(&server, "PUT", &policy, Some(both)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, b) = call(&server, "GET", &browser, None).await;
+    assert_eq!(b, json!({"url_rules": []}));
+}

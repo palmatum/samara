@@ -201,6 +201,40 @@ message Policy {
   uint32 posture_interval_secs = 4;
   // The organization's own classifiers, usable in dlp_rules by id.
   repeated DlpClassifier dlp_classifiers = 5;
+  // What the browser extension enforces (docs/browser.md).
+  BrowserPolicy browser = 6;
+}
+
+// Rules for the browser extension.
+message BrowserPolicy {
+  repeated UrlRule url_rules = 1;
+}
+
+// Pages the browser doesn't open, always or while the device isn't
+// compliant. The extension shows a page saying why instead.
+message UrlRule {
+  enum Match {
+    MATCH_UNSPECIFIED = 0;
+    // `pattern` is a host name; it and every name under it match.
+    MATCH_DOMAIN = 1;
+    // The page's URL starts with `pattern`, an http(s) URL.
+    MATCH_PREFIX = 2;
+    // `pattern` is an RE2 regular expression matched against the URL.
+    MATCH_REGEX = 3;
+  }
+  enum When {
+    WHEN_UNSPECIFIED = 0;
+    WHEN_ALWAYS = 1;
+    // Only while the server says the device isn't compliant.
+    WHEN_NOT_COMPLIANT = 2;
+  }
+  string id = 1;
+  string name = 2;
+  Match match = 3;
+  string pattern = 4;
+  When when = 5;
+  // Shown on the block page, with the rule's name.
+  string message = 6;
 }
 
 message ProcessInfo {

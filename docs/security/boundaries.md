@@ -299,8 +299,8 @@ scoped to one organization reaching another.
   keeps the CSRF token in the closure, sent on every write. Writes go
   through one helper, to a fixed list of existing POST/PUT admin routes
   (acknowledge or resolve an alert, revoke a device, create and revoke
-  enrollment tokens, save compliance or detection rules, create an
-  organization) plus the sign-out
+  enrollment tokens, save compliance, detection, data loss or browser
+  rules, create an organization) plus the sign-out
   POST; never DELETE or PATCH. Buttons for actions the signed-in role
   lacks are hidden, but only as a convenience: the server checks the role,
   organization and CSRF token on every request. Revoking a device asks for
@@ -407,8 +407,31 @@ scoped to one organization reaching another.
   unknown platforms, invalid or duplicate rules, and out-of-range thresholds
   are rejected with 422. Rules naming a check no agent reports are accepted
   but returned as `warnings`, so a typo'd check id is visible.
+- **Browser URL rules are validated and normalized before agents get them**
+  (`browser.rs`, `PUT /orgs/{org}/browser` or the `browser` section of
+  `PUT /orgs/{org}/policy`, policy admin to write, viewer to read). Input
+  is strict (`deny_unknown_fields`); ids and names are checked as for DLP
+  rules, messages are at most 500 characters with no control or invisible
+  characters, and there are at most 500 rules, 50 of them regular
+  expressions. The extension turns each into a browser blocking rule, so
+  a pattern that would mean something else there is refused, never passed
+  on:
+  - a domain is a host name (punycode, lower case, IPv4 allowed), with no
+    scheme, port, path or wildcard;
+  - a prefix is an `http(s)` URL with no credentials or fragment, and none
+    of the filter syntax `*`, `^` or `|`, which can't be escaped. It is
+    stored normalized, and refused if normalizing makes it longer than
+    1,000 bytes;
+  - a regular expression compiles (Rust's regex syntax is RE2's) within a
+    64 KiB program and is at most 1,000 bytes.
+- **Saving one part of the policy never drops another.** The browser rules
+  and the DLP rules are saved from different tabs; each save is a
+  read-modify-write in one store transaction (`update_policy`), and a
+  policy saved without a `browser` section keeps the current one. The
+  console's DLP form leaves the section out.
 
-**Code:** `crates/samara-server/src/admin.rs`, `auth.rs`, `oidc.rs`.
+**Code:** `crates/samara-server/src/admin.rs`, `auth.rs`, `oidc.rs`,
+`browser.rs`.
 
 **Tests:** `samara-e2e/tests/sign_ins.rs` (`sign_ins_are_recorded_and_listed_per_device`:
 limits clamped, a negative one refused; `sign_ins_are_org_scoped`: read-only, and

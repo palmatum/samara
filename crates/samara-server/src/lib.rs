@@ -10,6 +10,7 @@
 pub mod admin;
 pub mod auth;
 pub mod baselines;
+pub mod browser;
 pub mod compliance;
 pub mod detect;
 pub mod dlp;

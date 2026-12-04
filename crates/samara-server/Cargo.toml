@@ -35,6 +35,9 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 ring = "0.17.14"
 base64 = "0.22.1"
 url = "2.5.9"
+# Checks browser URL rules' regular expressions (already in the tree via
+# samara-dlp).
+regex = "1.13.2"
 # Server only: the OIDC client verifies the identity provider against
 # Mozilla's roots. The agent must never use public roots (deny.toml).
 webpki-roots = "1.0.12"

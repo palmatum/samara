@@ -78,6 +78,7 @@ pub fn router(state: AdminState) -> Router {
             get(get_detections).put(put_detections),
         )
         .route("/orgs/{org}/policy", get(get_policy).put(put_policy))
+        .route("/orgs/{org}/browser", get(get_browser).put(put_browser))
         .route("/orgs/{org}/events", get(list_events))
         .route("/orgs/{org}/dlp/findings", get(list_dlp_findings))
         .route("/dlp/classifiers", get(list_dlp_classifiers))
@@ -1393,6 +1394,10 @@ struct PolicyDoc {
     /// clamps to [60, 86400].
     #[serde(default)]
     posture_interval_secs: u32,
+    /// The browser extension's rules. Left out, the current ones are kept,
+    /// so a DLP editor that doesn't know them can't drop them.
+    #[serde(default)]
+    browser: Option<crate::browser::BrowserDoc>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1410,6 +1415,7 @@ async fn get_policy(State(s): State<AdminState>, Path(org): Path<String>) -> Api
     let p = s.store.policy(&org)?;
     Ok(Json(PolicyDoc {
         version: p.version,
+        browser: Some(crate::browser::BrowserDoc::from_policy(p.browser)),
         collectors: p.collectors,
         posture_interval_secs: p.posture_interval_secs,
         dlp_rules: p
@@ -1441,8 +1447,14 @@ async fn put_policy(
         .map(crate::dlp::RuleDoc::into_rule)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    let policy = Policy {
+    let browser = doc
+        .browser
+        .map(crate::browser::BrowserDoc::into_policy)
+        .transpose()
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let mut policy = Policy {
         version: 0,
+        browser: None,
         dlp_rules: rules,
         collectors: doc.collectors,
         posture_interval_secs: doc.posture_interval_secs,
@@ -1460,12 +1472,49 @@ async fn put_policy(
     crate::dlp::validate(&policy).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let version = s
         .store
-        .set_policy(&org, policy)?
+        .update_policy(&org, |current| {
+            policy.browser = browser.or(current.browser);
+            policy
+        })?
         .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
     Ok(with_audit(
         Json(serde_json::json!({ "version": version })).into_response(),
         None,
         serde_json::json!({ "version": version }),
+    ))
+}
+
+/// The browser extension's rules alone: the Browser tab edits these, and
+/// saving them leaves the rest of the policy as it is.
+async fn get_browser(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+) -> ApiResult<crate::browser::BrowserDoc> {
+    require_org(&s, &org)?;
+    let p = s.store.policy(&org)?;
+    Ok(Json(crate::browser::BrowserDoc::from_policy(p.browser)))
+}
+
+async fn put_browser(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+    Json(doc): Json<crate::browser::BrowserDoc>,
+) -> Result<Response, ApiError> {
+    let browser = doc
+        .into_policy()
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let rules = browser.url_rules.len();
+    let version = s
+        .store
+        .update_policy(&org, |mut current| {
+            current.browser = Some(browser);
+            current
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
+    Ok(with_audit(
+        Json(serde_json::json!({ "version": version })).into_response(),
+        None,
+        serde_json::json!({ "version": version, "url_rules": rules }),
     ))
 }
 

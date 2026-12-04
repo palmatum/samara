@@ -13,9 +13,9 @@
 
 use samara_e2e::{ADMIN_TOKEN, Agent, Server};
 use samara_proto::v1::{
-    Action, CheckState, DlpClassifier, DlpMatch, DlpRule, DlpViolation, Event, HeartbeatRequest,
-    HostInfo, Platform, Policy, PostureCheck, PostureReport, ProcessInfo, ProcessStart,
-    SessionEvent, Severity, event, session_event,
+    Action, BrowserPolicy, CheckState, DlpClassifier, DlpMatch, DlpRule, DlpViolation, Event,
+    HeartbeatRequest, HostInfo, Platform, Policy, PostureCheck, PostureReport, ProcessInfo,
+    ProcessStart, SessionEvent, Severity, UrlRule, event, session_event, url_rule,
 };
 
 /// Each payload sets `window.__xss` if it ever runs.
@@ -106,6 +106,17 @@ async fn console_browser_fixture() {
                     severity: Severity::High as i32,
                     channels: vec!["usb".into()],
                 }],
+                // Browser rules too: the DLP form's save must keep them.
+                browser: Some(BrowserPolicy {
+                    url_rules: vec![UrlRule {
+                        id: "emr".into(),
+                        name: PAYLOADS[3].into(),
+                        r#match: url_rule::Match::Regex as i32,
+                        pattern: PAYLOADS[1].into(),
+                        when: url_rule::When::NotCompliant as i32,
+                        message: PAYLOADS[0].into(),
+                    }],
+                }),
                 ..Default::default()
             },
         )

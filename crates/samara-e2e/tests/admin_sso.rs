@@ -406,6 +406,13 @@ async fn roles_gate_every_mutation() {
         ),
         (
             "PUT",
+            format!("/api/v1/orgs/{o}/browser"),
+            Some(json!({"url_rules": []})),
+            Role::PolicyAdmin,
+            200,
+        ),
+        (
+            "PUT",
             format!("/api/v1/orgs/{o}/compliance"),
             Some(json!({"rules": []})),
             Role::PolicyAdmin,

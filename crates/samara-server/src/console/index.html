@@ -61,6 +61,8 @@
         aria-controls="tab-enrollment">Enrollment</button>
       <button id="tabbtn-policies" type="button" role="tab" data-tab="policies"
         aria-controls="tab-policies" hidden>Policies</button>
+      <button id="tabbtn-browser" type="button" role="tab" data-tab="browser"
+        aria-controls="tab-browser" hidden>Browser</button>
       <button id="tabbtn-audit" type="button" role="tab" data-tab="audit"
         aria-controls="tab-audit">Audit log</button>
       <button id="tabbtn-settings" type="button" role="tab" data-tab="settings"
@@ -466,6 +468,56 @@
         </p>
         <p id="detections-msg" role="status"></p>
       </section>
+    </div>
+
+    <div id="tab-browser" role="tabpanel" aria-labelledby="tabbtn-browser" hidden>
+      <h2>Blocked pages</h2>
+      <p class="muted">Pages the Samara browser extension doesn't open, always or only while the
+        device isn't compliant: for example, the EMR opens only on a compliant device. Instead the
+        browser shows a page with the rule's name and your message, and for a compliance block,
+        which checks are failing. Changes take effect when you save.</p>
+      <table id="url-rules">
+        <thead><tr><th>Rule</th><th>Matches</th><th>Blocks</th><th>Message</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="controls"><button id="url-rule-add" type="button">Add rule</button></p>
+      <fieldset id="url-rule-editor" hidden>
+        <legend id="url-rule-title">New rule</legend>
+        <div class="grid-form">
+          <label for="url-r-name">Name</label>
+          <input id="url-r-name" type="text" maxlength="100" autocomplete="off">
+          <label for="url-r-id">ID</label>
+          <input id="url-r-id" type="text" maxlength="64" autocomplete="off" spellcheck="false"
+            placeholder="made from the name">
+          <label for="url-r-match">Match</label>
+          <select id="url-r-match">
+            <option value="domain">A site and its subdomains</option>
+            <option value="prefix">Addresses starting with</option>
+            <option value="regex">A regular expression (expert)</option>
+          </select>
+          <label for="url-r-pattern">Pattern</label>
+          <input id="url-r-pattern" type="text" maxlength="1000" autocomplete="off" spellcheck="false">
+          <label for="url-r-when">Blocks</label>
+          <select id="url-r-when">
+            <option value="always">Always</option>
+            <option value="not_compliant">Only while the device isn't compliant</option>
+          </select>
+          <label for="url-r-message">Message</label>
+          <input id="url-r-message" type="text" maxlength="500" autocomplete="off"
+            placeholder="optional, shown on the block page">
+        </div>
+        <p id="url-r-hint" class="muted"></p>
+        <p class="controls">
+          <button id="url-rule-apply" type="button">Add rule</button>
+          <button id="url-rule-cancel" type="button">Cancel</button>
+        </p>
+        <p id="url-rule-msg" class="error" role="alert"></p>
+      </fieldset>
+      <p class="controls">
+        <button id="url-load" type="button">Reload</button>
+        <button id="url-save" type="button">Save</button>
+      </p>
+      <p id="url-msg" role="status"></p>
     </div>
 
     <div id="tab-settings" role="tabpanel" aria-labelledby="tabbtn-settings" hidden>
