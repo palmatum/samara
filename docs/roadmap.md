@@ -92,3 +92,12 @@ Blind spots found while mapping the frameworks, to close after DLP core:
 - [ ] Kernel-level sensors: a Windows minifilter and WFP, and a macOS
   Network Extension. The current sensors run in user mode.
 - [ ] Browser activity monitoring beyond DLP (pinned)
+- [ ] **Polished installers for both platforms:**
+  - Windows: a signed MSI that installs the agent service and tray and
+    takes the enrollment URL, so it can be deployed silently through
+    Intune or Group Policy.
+  - macOS: a signed, notarized `.pkg` with the launch daemon, tray and the
+    system permissions the agent needs (an MDM profile for Full Disk Access
+    and Endpoint Security).
+  - Both: clean uninstall and upgrade in place. Today there are only the
+    tray's launch files in `deploy/`.
