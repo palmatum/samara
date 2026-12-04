@@ -92,12 +92,19 @@ Blind spots found while mapping the frameworks, to close after DLP core:
 - [ ] Kernel-level sensors: a Windows minifilter and WFP, and a macOS
   Network Extension. The current sensors run in user mode.
 - [ ] Browser activity monitoring beyond DLP (pinned)
-- [ ] **Polished installers for both platforms:**
-  - Windows: a signed MSI that installs the agent service and tray and
-    takes the enrollment URL, so it can be deployed silently through
-    Intune or Group Policy.
-  - macOS: a signed, notarized `.pkg` with the launch daemon, tray and the
-    system permissions the agent needs (an MDM profile for Full Disk Access
-    and Endpoint Security).
+- [ ] **Polished installers for both platforms** that just work, with no
+  terminal needed:
+  - The enrollment token is taken on the command line for MDM installs
+    (Intune, Group Policy, Jamf, Kandji), or asked for in the installer's
+    own window when someone installs by hand.
+  - Windows: a signed MSI that installs the agent service and tray.
+  - macOS: a signed, notarized `.pkg` with the launch daemon and tray,
+    plus an MDM profile for the permissions the agent needs (Full Disk
+    Access, Endpoint Security).
   - Both: clean uninstall and upgrade in place. Today there are only the
     tray's launch files in `deploy/`.
+- [ ] **Reporting engine:** compliance reports against any framework (SOC 2,
+  HIPAA, and those added later), as polished PDF and XLSX. Each report
+  covers requirement-by-requirement status with the checks and rules
+  behind it, per-device compliance, exceptions and their reasons, alerts,
+  and DLP findings over a chosen period, ready to hand to an auditor.
