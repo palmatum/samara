@@ -68,6 +68,8 @@ pub async fn run(store: Store) -> Result<()> {
     // the file keeps the last rules received, so the extension still has
     // them while the server can't be reached.
     let mut browser_saved = 0;
+    // The policy version the DLP scanner has.
+    let mut scanner_version = 0;
 
     loop {
         status.last_attempt_ms = Some(samara_common::now_ms());
@@ -79,23 +81,26 @@ pub async fn run(store: Store) -> Result<()> {
                 client = Some(transport::connect_anchored(&target, &roots, &identity).await?);
             }
             let c = client.as_mut().expect("connected above");
-            let version = policy.version;
             let rotated = sync_once(&store, c, &mut policy, &mut rx, &outbox, &mut status).await?;
-            if policy.version != version {
-                scanner.send_replace(Arc::new(dlp::Scanner::new(&policy)));
-            }
-            save_browser_rules(&store, &policy, &mut browser_saved);
-            posture_interval.send_if_modified(|v| {
-                let changed = *v != policy.posture_interval_secs;
-                *v = policy.posture_interval_secs;
-                changed
-            });
             if rotated {
                 client = None; // reconnect with the new identity
             }
             anyhow::Ok(())
         }
         .await;
+        // Apply a new policy even when a later step of the sync failed (a
+        // posture upload, say): it was received, and the next sync won't
+        // fetch it again.
+        if scanner_version != policy.version {
+            scanner.send_replace(Arc::new(dlp::Scanner::new(&policy)));
+            scanner_version = policy.version;
+        }
+        save_browser_rules(&store, &policy, &mut browser_saved);
+        posture_interval.send_if_modified(|v| {
+            let changed = *v != policy.posture_interval_secs;
+            *v = policy.posture_interval_secs;
+            changed
+        });
 
         match result {
             Ok(()) => {

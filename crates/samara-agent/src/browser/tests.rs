@@ -244,13 +244,17 @@ fn rules_the_agent_doesnt_understand_are_left_out() {
     ]));
     assert_eq!(r.policy_version, 7);
     let ids: Vec<_> = r.url_rules.iter().map(|r| r.id.as_str()).collect();
-    assert_eq!(ids, ["ok", "n"]);
-    assert_eq!(r.url_rules[1].kind, "prefix");
-    assert_eq!(r.url_rules[1].when, "not_compliant");
-    assert_eq!(r.url_rules[1].name, "EMR\u{fffd}evil");
-    assert_eq!(r.url_rules[1].message, "a\u{fffd}b");
-    assert_eq!(r.url_rules[0].kind, "regex");
+    assert_eq!(ids, ["v", "w", "ok", "n"]);
+    // A condition the agent doesn't know blocks always.
     assert_eq!(r.url_rules[0].when, "always");
+    assert_eq!(r.url_rules[1].when, "always");
+    let (ok, n) = (&r.url_rules[2], &r.url_rules[3]);
+    assert_eq!(n.kind, "prefix");
+    assert_eq!(n.when, "not_compliant");
+    assert_eq!(n.name, "EMR\u{fffd}evil");
+    assert_eq!(n.message, "a\u{fffd}b");
+    assert_eq!(ok.kind, "regex");
+    assert_eq!(ok.when, "always");
 
     let many = (0..MAX_URL_RULES + 5)
         .map(|i| rule(&i.to_string(), Match::Domain, When::Always, "a.example"))

@@ -105,6 +105,11 @@ What it reports is the agent's view. A local administrator can change
 that, so a compliance rule keeps ordinary users off a site from a
 non-compliant device; it isn't proof of compliance.
 
+The extension must show rule names, messages and check details as text,
+never as HTML. When a page of rules carries a different `policy_version`
+from the first, it starts again from 0. A rule condition the agent doesn't
+know (from a newer server) blocks always.
+
 Still to come in this part: registering the host with Chrome and Edge for
 the whole machine, and the browser policy that ignores per-user hosts, so a
 user can't put a host of their own in its place.

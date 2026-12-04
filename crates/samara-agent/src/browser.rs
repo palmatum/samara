@@ -63,10 +63,10 @@ pub struct UrlRule {
 }
 
 impl BrowserRules {
-    /// The rules in a policy. A rule the agent doesn't understand (an
-    /// unknown match kind or condition, or a pattern over the limit) is
-    /// left out rather than guessed at, and names and messages are made
-    /// safe to show.
+    /// The rules in a policy. A rule whose match kind the agent doesn't
+    /// know, or whose pattern is over the limit, is left out rather than
+    /// guessed at; one with an unknown condition always blocks. Names and
+    /// messages are made safe to show.
     pub fn from_policy(p: &Policy) -> Self {
         let rules = p.browser.as_ref().map_or(&[][..], |b| &b.url_rules[..]);
         let url_rules = rules
@@ -76,12 +76,18 @@ impl BrowserRules {
                     Match::Domain => "domain",
                     Match::Prefix => "prefix",
                     Match::Regex => "regex",
-                    Match::Unspecified => return None,
+                    // A kind from a newer server: what it would match
+                    // can't be guessed.
+                    Match::Unspecified => {
+                        tracing::warn!(rule = %display_safe(&r.id, MAX_ID), "URL rule of an unknown kind left out");
+                        return None;
+                    }
                 };
+                // A condition from a newer server blocks always: failing
+                // closed.
                 let when = match r.when() {
-                    When::Always => "always",
                     When::NotCompliant => "not_compliant",
-                    When::Unspecified => return None,
+                    When::Always | When::Unspecified => "always",
                 };
                 if r.pattern.is_empty()
                     || r.pattern.len() > MAX_PATTERN

@@ -726,8 +726,11 @@ alters its state, or silences it.
   get an error. The agent checks the server's rules again before writing
   them: unknown match kinds or conditions and over-long or control-
   character patterns are dropped, and names and messages are made
-  `display_safe`. The rules file may be up to 4 MiB
-  (`MAX_BROWSER_FILE`); every other state file stays at 1 MiB.
+  `display_safe`. A condition the agent doesn't know blocks always; a
+  match kind it doesn't know is left out and logged. The rules file may be
+  up to 4 MiB (`MAX_BROWSER_FILE`); every other state file stays at 1 MiB.
+  A last sync more than a minute in the future (the clock went back) isn't
+  "in sync".
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
   `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
   driver, no entitlement, no `unsafe` in the sensors (ETW goes through
@@ -841,7 +844,11 @@ alters its state, or silences it.
   rules, through `samara-browser-host`. That is a guard against ordinary
   users, not conditional access. A local administrator can rewrite
   `status.toml`, stop the agent, remove the extension or use another
-  browser. A user can use a browser the extension isn't in. On Windows
+  browser. A user can use a browser the extension isn't in, or start one
+  with an injected library or a debugger on the host, which runs as them.
+  The verdict is the server's last one: after a user turns off something a
+  check counts (the screen lock, say), the device stays "compliant" until
+  the next posture report is judged, about one posture interval. On Windows
   the files aren't owner-checked yet (below), so any user can fake them.
   Access to a sensitive app should also be gated where the app is: the
   identity provider asking the server (planned).
