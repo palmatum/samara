@@ -12,7 +12,7 @@
 //! | Capability       | Windows                                  | macOS                                         |
 //! |------------------|------------------------------------------|-----------------------------------------------|
 //! | Process exec     | ETW kernel process events ✔             | Endpoint Security exec via `eslogger` ✔       |
-//! | Sign-ins         | Security event log (planned)             | ES session/SSH/sudo/su/auth via `eslogger` ✔  |
+//! | Sign-ins         | Security event log via `wevtutil` ✔     | ES session/SSH/sudo/su/auth via `eslogger` ✔  |
 //! | File activity    | Filesystem minifilter driver             | Endpoint Security `NOTIFY_WRITE/RENAME/...`   |
 //! | Block (DLP/EDR)  | Minifilter pre-op callbacks              | Endpoint Security `AUTH_OPEN` / `AUTH_EXEC`   |
 //! | Network          | WFP callout driver                       | Network Extension (content filter)            |
@@ -27,6 +27,7 @@ pub mod eslogger;
 #[cfg(windows)]
 pub mod etw;
 pub mod process;
+pub mod seclog;
 pub mod sensor;
 pub mod wintext;
 

@@ -37,6 +37,9 @@ pub async fn run(store: Store) -> Result<()> {
     // TODO: start/stop collectors according to `Policy.collectors`.
     let sensor_status = collectors::sensor::SensorStatus::default();
     tokio::spawn(collectors::sensor::run(tx.clone(), sensor_status.clone()));
+    // On macOS sign-ins come from the process sensor's eslogger.
+    #[cfg(windows)]
+    tokio::spawn(collectors::seclog::run(tx.clone(), sensor_status.clone()));
     let (posture_interval, posture_interval_rx) = watch::channel(0u32);
     let outbox = posture::Outbox::default();
     tokio::spawn(posture::run(

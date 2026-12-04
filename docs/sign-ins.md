@@ -43,8 +43,23 @@ Each sign-in also appears in the event log as one line.
   refused SSH key isn't counted as a failure: clients offer keys in turn,
   so a key that doesn't fit is normal. A failed `sudo` counts once,
   however many of its three tries were wrong.
-- **Windows:** not yet. Planned from the Security event log, which needs
-  the "Audit Logon" and "Other Logon/Logoff Events" audit policies on.
+- **Windows:** from the Security event log, read every 10 seconds with
+  `wevtutil` (the agent runs as SYSTEM). Console, remote desktop and
+  OpenSSH sign-ins, unlocks, failed sign-ins (with the reason, such as
+  "wrong password" or "account locked out") and sign-outs are recorded.
+  Windows logs one sign-in several times (one per token); Samara reports
+  it once. Locks need the "Other Logon/Logoff Events" audit policy, which
+  is off by default:
+
+  ```
+  auditpol /set /subcategory:"Other Logon/Logoff Events" /success:enable
+  ```
+
+  "Logon" auditing (success and failure) is on by default and is
+  required. Network logons to file shares aren't reported (there are too
+  many), nor are failures of services and scheduled tasks. Sign-ins from
+  before the agent started aren't read. A domain account shows as
+  `DOMAIN\user`, a Microsoft account as `MicrosoftAccount\name`.
 
 ## Alerts
 

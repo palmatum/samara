@@ -137,7 +137,7 @@ only).
 | Capability | Windows | macOS |
 |---|---|---|
 | Process exec | ETW kernel process events ✔ | Endpoint Security exec via `eslogger` ✔ |
-| Sign-ins | Security event log (planned) | Endpoint Security session, SSH, screen sharing, `su`/`sudo` and authentication events via `eslogger` ✔ |
+| Sign-ins | Security event log via `wevtutil` ✔ | Endpoint Security session, SSH, screen sharing, `su`/`sudo` and authentication events via `eslogger` ✔ |
 | File activity | Minifilter driver | Endpoint Security file events |
 | Blocking | Minifilter pre-op | ES `AUTH_*` events |
 | Network | WFP callout | Network Extension |
@@ -174,7 +174,9 @@ Process sensor  polling (native sensor unavailable: eslogger exited: ERR_NOT_PER
 On macOS the same `eslogger` also reports sign-ins: signing in and out
 at the login window, locking and unlocking, SSH and screen sharing
 sessions, `su` and `sudo`, and failed password checks. It subscribes only
-to the events that macOS version offers. See [sign-ins.md](sign-ins.md).
+to the events that macOS version offers. On Windows the agent reads
+sign-ins from the Security event log every 10 seconds. See
+[sign-ins.md](sign-ins.md).
 
 Arguments are capped (128 per process, 32 KiB in total, 4,096 characters
 each). A command line cut by the caps ends with a `[samara: truncated]`
