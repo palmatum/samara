@@ -43,7 +43,7 @@ your fleet.**
 | `samara-common` | Shared types |
 | `samara-e2e` | End-to-end and adversarial security tests |
 
-See [docs/architecture.md](docs/architecture.md) and [docs/agent.md](docs/agent.md).
+See [docs/architecture.md](docs/architecture.md) and [docs/agent.md](docs/agent.md). Where the project is headed: [docs/roadmap.md](docs/roadmap.md).
 
 ## Quick start (development)
 
