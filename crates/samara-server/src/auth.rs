@@ -98,6 +98,8 @@ pub fn required_role(method: &Method, route: &str) -> Option<Role> {
         // Accepting a failing check changes compliance, like the policy.
         "/orgs/{org}/exceptions" if method == Method::POST => PolicyAdmin,
         "/orgs/{org}/exceptions/{id}/revoke" if method == Method::POST => PolicyAdmin,
+        // Who signed in to the org's devices (not to this console).
+        "/orgs/{org}/sign-ins" if read => Viewer,
         "/orgs/{org}/alerts" if read => Viewer,
         "/orgs/{org}/alerts/{id}/acknowledge" if method == Method::POST => Operator,
         "/orgs/{org}/alerts/{id}/resolve" if method == Method::POST => Operator,
@@ -661,6 +663,12 @@ mod tests {
         assert_eq!(required_role(&M::GET, rv), None);
         for m in [M::PUT, M::DELETE, M::PATCH] {
             assert_eq!(required_role(&m, ex), None, "{m}");
+        }
+        // Device sign-in history is read-only.
+        let si = "/orgs/{org}/sign-ins";
+        assert_eq!(required_role(&M::GET, si), Some(Role::Viewer));
+        for m in [M::POST, M::PUT, M::DELETE, M::PATCH] {
+            assert_eq!(required_role(&m, si), None, "{m}");
         }
         // Where enrollment URLs point is the owner's call.
         let settings = "/orgs/{org}/settings";

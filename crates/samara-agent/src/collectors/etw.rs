@@ -276,7 +276,7 @@ mod tests {
         if std::env::var("SAMARA_NATIVE_SENSOR_TEST").as_deref() != Ok("1") {
             return;
         }
-        let (tx, mut rx) = tokio::sync::mpsc::channel(10_000);
+        let (tx, mut rx) = crate::collectors::queue(10_000);
         let status = SensorStatus::default();
         let task = tokio::spawn(run(tx, status.clone()));
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -319,7 +319,7 @@ mod tests {
         let _ = task.await;
         // Starts again cleanly (the old session was stopped on drop, or is
         // taken over).
-        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let (tx, _rx) = crate::collectors::queue(10);
         let status = SensorStatus::default();
         let again = tokio::spawn(run(tx, status.clone()));
         tokio::time::sleep(Duration::from_secs(3)).await;

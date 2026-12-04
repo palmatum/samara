@@ -217,7 +217,7 @@ pub enum AlertFilter {
 
 /// "SAMR": marks the file as a Samara database.
 const APPLICATION_ID: i64 = 0x5341_4d52;
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE orgs (
@@ -409,6 +409,69 @@ CREATE TABLE check_exceptions (
 CREATE INDEX check_exceptions_agent ON check_exceptions(agent_id, check_id);
 CREATE INDEX check_exceptions_org ON check_exceptions(org_id, created_ms);
 ";
+
+/// Sign-in activity reported by agents (see `signin.rs`), kept structured
+/// for the device's sign-in history and for threshold detections.
+/// Bounded per device and per org; the oldest go first.
+const SCHEMA_V7: &str = "
+CREATE TABLE sign_ins (
+    seq          INTEGER PRIMARY KEY,
+    org_id       TEXT NOT NULL REFERENCES orgs(id),
+    agent_id     TEXT NOT NULL REFERENCES agents(id),
+    timestamp_ms INTEGER NOT NULL,
+    received_ms  INTEGER NOT NULL,
+    kind         TEXT NOT NULL,
+    user         TEXT NOT NULL,
+    method       TEXT NOT NULL,
+    source       TEXT NOT NULL,
+    detail       TEXT NOT NULL,
+    session_id   TEXT NOT NULL
+) STRICT;
+CREATE INDEX sign_ins_agent ON sign_ins(agent_id, seq);
+CREATE INDEX sign_ins_agent_time ON sign_ins(agent_id, timestamp_ms);
+CREATE INDEX sign_ins_org ON sign_ins(org_id, seq);
+";
+
+/// Sign-in events kept per device and per org.
+pub const MAX_SIGN_INS_PER_AGENT: usize = 5_000;
+pub const MAX_SIGN_INS_PER_ORG: usize = 100_000;
+
+/// A stored sign-in event, with where it came from.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StoredSignIn {
+    pub seq: i64,
+    pub agent_id: String,
+    #[serde(flatten)]
+    pub sign_in: crate::signin::SignIn,
+}
+
+const SIGN_IN_COLS: &str =
+    "seq, agent_id, timestamp_ms, received_ms, kind, user, method, source, detail, session_id";
+
+fn sign_in_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSignIn> {
+    let kind: String = r.get(4)?;
+    Ok(StoredSignIn {
+        seq: r.get(0)?,
+        agent_id: r.get(1)?,
+        sign_in: crate::signin::SignIn {
+            // Only known kinds are ever written.
+            kind: crate::signin::Kind::from_label(&kind).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    format!("unknown sign-in kind {kind:?}").into(),
+                )
+            })?,
+            timestamp_ms: r.get(2)?,
+            received_ms: r.get(3)?,
+            user: r.get(5)?,
+            method: r.get(6)?,
+            source: r.get(7)?,
+            detail: r.get(8)?,
+            session_id: r.get(9)?,
+        },
+    })
+}
 
 /// Most exceptions in force at once on one device.
 pub const MAX_ACTIVE_EXCEPTIONS: usize = 64;
@@ -918,6 +981,9 @@ impl Store {
             }
             if fresh || version < 6 {
                 tx.execute_batch(SCHEMA_V6)?;
+            }
+            if fresh || version < 7 {
+                tx.execute_batch(SCHEMA_V7)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -2254,6 +2320,107 @@ pub fn check_db_path(path: &Path) -> anyhow::Result<std::path::PathBuf> {
     Ok(path.clone())
 }
 
+impl Store {
+    /// Store an agent's sign-in events, keeping the newest
+    /// [`MAX_SIGN_INS_PER_AGENT`] per device and [`MAX_SIGN_INS_PER_ORG`]
+    /// per org. Returns the first new row's `seq` (rows from it on are this
+    /// batch's), or `None` if nothing was stored (none given, or the agent
+    /// is unknown, revoked or moved).
+    pub fn add_sign_ins(
+        &self,
+        agent: &Agent,
+        rows: &[crate::signin::SignIn],
+    ) -> Result<Option<i64>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        self.write(|tx, _| {
+            let active =
+                get_agent(tx, &agent.id)?.is_some_and(|a| !a.revoked && a.org_id == agent.org_id);
+            if !active {
+                return Ok(None);
+            }
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO sign_ins (org_id, agent_id, timestamp_ms, received_ms, kind, user,
+                     method, source, detail, session_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            let mut first = None;
+            for s in rows {
+                insert.execute(params![
+                    agent.org_id,
+                    agent.id,
+                    s.timestamp_ms,
+                    s.received_ms,
+                    s.kind.label(),
+                    s.user,
+                    s.method,
+                    s.source,
+                    s.detail,
+                    s.session_id
+                ])?;
+                first.get_or_insert(tx.last_insert_rowid());
+            }
+            for (col, id, cap) in [
+                ("agent_id", &agent.id, MAX_SIGN_INS_PER_AGENT),
+                ("org_id", &agent.org_id, MAX_SIGN_INS_PER_ORG),
+            ] {
+                let n: i64 = tx
+                    .prepare_cached(&format!("SELECT count(*) FROM sign_ins WHERE {col} = ?1"))?
+                    .query_row([id], |r| r.get(0))?;
+                let over = n - to_i64(cap);
+                if over > 0 {
+                    tx.prepare_cached(&format!(
+                        "DELETE FROM sign_ins WHERE seq IN (
+                             SELECT seq FROM sign_ins WHERE {col} = ?1 ORDER BY seq LIMIT ?2)"
+                    ))?
+                    .execute(params![id, over])?;
+                }
+            }
+            Ok(first)
+        })
+    }
+
+    /// An org's sign-in events, or one device's, newest first.
+    pub fn sign_ins(
+        &self,
+        org_id: &str,
+        agent_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<StoredSignIn>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(&format!(
+                "SELECT {SIGN_IN_COLS} FROM sign_ins WHERE org_id = ?1
+                 AND (?2 IS NULL OR agent_id = ?2)
+                 ORDER BY seq DESC LIMIT ?3"
+            ))?
+            .query_map(params![org_id, agent_id, to_i64(limit)], sign_in_row)?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// One device's sign-in events that happened between two times
+    /// (inclusive), for threshold detections.
+    pub fn sign_ins_between(
+        &self,
+        agent_id: &str,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Vec<StoredSignIn>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(&format!(
+                "SELECT {SIGN_IN_COLS} FROM sign_ins WHERE agent_id = ?1
+                 AND timestamp_ms BETWEEN ?2 AND ?3 ORDER BY seq LIMIT ?4"
+            ))?
+            .query_map(
+                params![agent_id, from_ms, to_ms, to_i64(MAX_SIGN_INS_PER_AGENT)],
+                sign_in_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3131,6 +3298,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(s.active_exceptions("o1", "ag", 2).unwrap().len(), 1);
+        // v7: and their sign-ins kept.
+        let ag = s.active_agent("ag").unwrap().unwrap();
+        assert!(s.add_sign_ins(&ag, &[sign_in(5)]).unwrap().is_some());
+        assert_eq!(s.sign_ins("o1", Some("ag"), 10).unwrap().len(), 1);
     }
 
     #[test]
@@ -3199,6 +3370,93 @@ mod tests {
             mk(&org.id, &b.id, "tpm", 140, None),
             Err(ExceptionError::NoDevice)
         );
+    }
+
+    fn sign_in(t: i64) -> crate::signin::SignIn {
+        crate::signin::SignIn {
+            kind: crate::signin::Kind::LogonFailed,
+            timestamp_ms: t,
+            received_ms: t,
+            user: "alice".into(),
+            method: "ssh".into(),
+            source: "10.0.0.5".into(),
+            detail: String::new(),
+            session_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn sign_ins_are_per_device_bounded_and_org_scoped() {
+        let s = Store::default();
+        let org = s.create_org("Acme".into()).unwrap();
+        let other = s.create_org("Other".into()).unwrap();
+        let a = enroll_one(&s, &org);
+        let b = enroll_one(&s, &org);
+        let x = enroll_one(&s, &other);
+        assert_eq!(s.add_sign_ins(&a, &[]).unwrap(), None);
+        let first = s
+            .add_sign_ins(&a, &[sign_in(1), sign_in(2)])
+            .unwrap()
+            .unwrap();
+        let rows = s.sign_ins(&org.id, Some(&a.id), 10).unwrap();
+        // Newest first, from the returned row on.
+        assert_eq!(
+            rows.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            [first + 1, first]
+        );
+        assert_eq!(rows[0].sign_in, sign_in(2));
+        assert_eq!(rows[0].agent_id, a.id);
+        s.add_sign_ins(&b, &[sign_in(3)]).unwrap().unwrap();
+        s.add_sign_ins(&x, &[sign_in(4)]).unwrap().unwrap();
+        assert_eq!(s.sign_ins(&org.id, None, 10).unwrap().len(), 3);
+        assert_eq!(s.sign_ins(&org.id, None, 1).unwrap()[0].agent_id, b.id);
+        // Another org's devices can't be read through this one.
+        assert!(s.sign_ins(&org.id, Some(&x.id), 10).unwrap().is_empty());
+        assert_eq!(s.sign_ins(&other.id, None, 10).unwrap().len(), 1);
+        // By time, one device only.
+        let t: Vec<i64> = s
+            .sign_ins_between(&a.id, 2, 10)
+            .unwrap()
+            .iter()
+            .map(|r| r.sign_in.timestamp_ms)
+            .collect();
+        assert_eq!(t, [2]);
+        // An agent moved to another org, or revoked, adds nothing.
+        let mut moved = a.clone();
+        moved.org_id = other.id.clone();
+        assert_eq!(s.add_sign_ins(&moved, &[sign_in(9)]).unwrap(), None);
+        assert!(s.revoke_agent(&org.id, &b.id).unwrap());
+        assert_eq!(s.add_sign_ins(&b, &[sign_in(9)]).unwrap(), None);
+        assert_eq!(s.sign_ins(&org.id, None, 10).unwrap().len(), 3);
+        assert_eq!(s.sign_ins(&other.id, None, 10).unwrap().len(), 1);
+
+        // Each device keeps its newest MAX_SIGN_INS_PER_AGENT.
+        let many: Vec<_> = (0..MAX_SIGN_INS_PER_AGENT + 10)
+            .map(|i| sign_in(100 + i as i64))
+            .collect();
+        s.add_sign_ins(&a, &many).unwrap().unwrap();
+        let kept = s.sign_ins(&org.id, Some(&a.id), usize::MAX).unwrap();
+        assert_eq!(kept.len(), MAX_SIGN_INS_PER_AGENT);
+        assert_eq!(kept.last().unwrap().sign_in.timestamp_ms, 110);
+        // ... without touching the other devices'.
+        assert_eq!(s.sign_ins(&org.id, Some(&b.id), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sign_ins_are_bounded_per_org() {
+        let s = Store::default();
+        let org = s.create_org("Acme".into()).unwrap();
+        let per = MAX_SIGN_INS_PER_AGENT;
+        let devices = MAX_SIGN_INS_PER_ORG / per + 1;
+        for d in 0..devices {
+            let a = enroll_one(&s, &org);
+            let rows: Vec<_> = (0..per).map(|i| sign_in((d * per + i) as i64)).collect();
+            s.add_sign_ins(&a, &rows).unwrap().unwrap();
+        }
+        let all = s.sign_ins(&org.id, None, usize::MAX).unwrap();
+        assert_eq!(all.len(), MAX_SIGN_INS_PER_ORG);
+        // The oldest went.
+        assert_eq!(all.last().unwrap().sign_in.timestamp_ms, per as i64);
     }
 
     #[test]

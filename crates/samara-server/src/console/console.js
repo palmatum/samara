@@ -28,12 +28,17 @@
     unknown: "warn", warn: "warn", not_evaluated: "idle",
     not_applicable: "idle", ignored: "idle", revoked: "idle",
     excepted: "idle", active: "warn", expired: "idle",
+    logon: "idle", logoff: "idle", lock: "idle", unlock: "idle",
+    logon_failed: "bad", elevation: "warn", elevation_failed: "bad",
   };
   const LABEL = {
     compliant: "Compliant", noncompliant: "Not compliant", unknown: "Unknown",
     stale: "Stale", not_evaluated: "Not evaluated", pass: "Pass", fail: "Fail",
     warn: "Warn", not_applicable: "N/A", ignored: "Ignored", revoked: "Revoked",
     excepted: "Accepted", active: "In force", expired: "Expired",
+    logon: "Signed in", logoff: "Signed out", lock: "Locked", unlock: "Unlocked",
+    logon_failed: "Failed sign-in", elevation: "Switched user",
+    elevation_failed: "Failed switch",
   };
 
   const RANK = { viewer: 1, operator: 2, policy_admin: 3, owner: 4 };
@@ -285,9 +290,10 @@
       return;
     }
     const o = org;
-    const [ev, exceptions] = await Promise.all([
+    const [ev, exceptions, signIns] = await Promise.all([
       api("/orgs/" + enc(o) + "/agents/" + enc(a.id) + "/compliance", background),
       api("/orgs/" + enc(o) + "/exceptions?agent=" + enc(a.id), background),
+      api("/orgs/" + enc(o) + "/sign-ins?limit=50&agent=" + enc(a.id), background),
     ]);
     if (g !== gen) return;
     $("detail-title").textContent = a.hostname || a.id;
@@ -304,6 +310,13 @@
       el("td", "detail", c.reason ? c.detail + " (" + c.reason + ")" : c.detail)));
     fill($("checks").tBodies[0], rows, 5, "No posture report yet.");
     renderExceptions(o, a, ev, exceptions);
+    fill($("sign-ins").tBodies[0], signIns.map((x) => el("tr", null,
+      el("td", null, new Date(x.timestamp_ms).toLocaleString()),
+      el("td", null, badge(x.kind)),
+      el("td", null, x.user),
+      el("td", null, x.method),
+      el("td", null, x.source),
+      el("td", "detail", x.detail))), 6, "No sign-ins reported.");
     $("revoke-agent").hidden = a.revoked || !can("operator");
     $("detail").hidden = false;
   }
@@ -346,6 +359,7 @@
 
   function resetExceptions() {
     $("exceptions").tBodies[0].replaceChildren();
+    $("sign-ins").tBodies[0].replaceChildren();
     $("ex-check").replaceChildren();
     delete $("ex-check").dataset.ids;
     $("ex-reason").value = "";
@@ -437,6 +451,7 @@
   // File operations. Split from one string because the console tests forbid
   // the quoted name of the HTTP verb the last one shares.
   const FILE_OPS = "create write rename delete".split(" ");
+  const SIGN_IN_KINDS = "logon logoff lock unlock logon_failed elevation elevation_failed".split(" ");
   const PROC_FIELDS = [
     ["executable", "Executable"], ["command_line", "Command line"], ["user", "User"],
     ["signer", "Signer"], ["sha256", "SHA-256"],
@@ -517,7 +532,7 @@
       disabled_builtin: strings(v.disabled_builtin, "disabled_builtin"),
       rules: rules.map((r, i) => {
         const what = "rule " + i;
-        onlyKeys(r, ["id", "title", "severity", "process", "file"], what);
+        onlyKeys(r, ["id", "title", "severity", "process", "file", "sign_in"], what);
         if (typeof r.id !== "string" || typeof r.title !== "string" ||
           !SEVERITIES.includes(r.severity)) {
           throw new Error(what + ": needs an id, a title and a severity");
@@ -542,7 +557,28 @@
           const exe = strings(r.file.executable, what + ".file.executable");
           if (exe.length) out.file.executable = exe;
         }
-        if (!out.process === !out.file) throw new Error(what + ": needs exactly one of process and file");
+        if (r.sign_in !== undefined && r.sign_in !== null) {
+          const m = r.sign_in;
+          onlyKeys(m, ["kind", "user", "method", "source", "at_least", "within_minutes"], what + ".sign_in");
+          out.sign_in = {};
+          const kinds = strings(m.kind, what + ".sign_in.kind");
+          if (!kinds.every((k) => SIGN_IN_KINDS.includes(k))) {
+            throw new Error(what + ".sign_in.kind: one of " + SIGN_IN_KINDS.join(", "));
+          }
+          if (kinds.length) out.sign_in.kind = kinds;
+          for (const k of ["user", "method", "source"]) {
+            const list = strings(m[k], what + ".sign_in." + k);
+            if (list.length) out.sign_in[k] = list;
+          }
+          for (const k of ["at_least", "within_minutes"]) {
+            if (m[k] === undefined || m[k] === null) continue;
+            if (!Number.isInteger(m[k])) throw new Error(what + ".sign_in." + k + " must be a whole number");
+            out.sign_in[k] = m[k];
+          }
+        }
+        if ([out.process, out.file, out.sign_in].filter((x) => x).length !== 1) {
+          throw new Error(what + ": needs exactly one of process, file and sign_in");
+        }
         return out;
       }),
     };
@@ -562,6 +598,16 @@
       add("by", r.file.executable);
       const ops = r.file.operation && r.file.operation.length ? r.file.operation.join("/") : "any change";
       return "File " + ops + ": " + parts.join("; ");
+    }
+    if (r.sign_in) {
+      const m = r.sign_in;
+      add("", (m.kind || []).map((k) => LABEL[k] || k));
+      add("user", m.user);
+      add("via", m.method);
+      add("from", m.source);
+      let s = "Sign-ins: " + parts.map((p) => p.trim()).join("; ");
+      if (m.at_least) s += "; " + m.at_least + " within " + m.within_minutes + " minutes on one device";
+      return s;
     }
     return "";
   }
@@ -650,13 +696,18 @@
     $("det-title").value = r.title;
     $("det-id").value = r.id;
     $("det-severity").value = r.severity;
-    $("det-kind").value = r.file ? "file" : "process";
+    $("det-kind").value = r.file ? "file" : r.sign_in ? "sign_in" : "process";
     const p = r.process || {};
     for (const [k] of PROC_FIELDS) $("det-p-" + k).value = (p[k] || []).join("\n");
     const f = r.file || {};
     $("det-f-path").value = (f.path || []).join("\n");
     $("det-f-executable").value = (f.executable || []).join("\n");
     for (const op of FILE_OPS) $("det-f-op-" + op).checked = (f.operation || []).includes(op);
+    const m = r.sign_in || {};
+    for (const k of SIGN_IN_KINDS) $("det-s-kind-" + k).checked = (m.kind || []).includes(k);
+    for (const k of ["user", "method", "source"]) $("det-s-" + k).value = (m[k] || []).join("\n");
+    $("det-s-at-least").value = m.at_least || "";
+    $("det-s-within").value = m.within_minutes || "";
     kindChanged();
     $("det-editor-msg").textContent = "";
     $("det-editor").hidden = false;
@@ -669,15 +720,17 @@
     $("det-editor").hidden = true;
     $("det-editor-msg").textContent = "";
     for (const id of ["det-title", "det-id", "det-f-path", "det-f-executable",
+      "det-s-user", "det-s-method", "det-s-source", "det-s-at-least", "det-s-within",
       ...PROC_FIELDS.map(([k]) => "det-p-" + k)]) {
       $(id).value = "";
     }
   }
 
   function kindChanged() {
-    const file = $("det-kind").value === "file";
-    $("det-file").hidden = !file;
-    $("det-process").hidden = file;
+    const kind = $("det-kind").value;
+    $("det-file").hidden = kind !== "file";
+    $("det-sign-in").hidden = kind !== "sign_in";
+    $("det-process").hidden = kind !== "process";
   }
 
   // The rule in the editor, or an error saying what to fix.
@@ -703,6 +756,26 @@
       if (ops.length) rule.file.operation = ops;
       const exe = patterns("By process", "det-f-executable");
       if (exe.length) rule.file.executable = exe;
+    } else if ($("det-kind").value === "sign_in") {
+      rule.sign_in = {};
+      const kinds = SIGN_IN_KINDS.filter((k) => $("det-s-kind-" + k).checked);
+      if (kinds.length) rule.sign_in.kind = kinds;
+      for (const [k, label] of [["user", "User"], ["method", "How"], ["source", "From"]]) {
+        const list = patterns(label, "det-s-" + k);
+        if (list.length) rule.sign_in[k] = list;
+      }
+      if (!Object.keys(rule.sign_in).length) throw new Error("Fill in at least one field to match.");
+      const n = $("det-s-at-least").value.trim();
+      const w = $("det-s-within").value.trim();
+      if (n || w) {
+        const ni = Number(n);
+        const wi = Number(w);
+        if (!Number.isInteger(ni) || ni < 2 || ni > 1000 || !Number.isInteger(wi) || wi < 1 || wi > 1440) {
+          throw new Error("Give both a count (2-1000) and a window (1-1440 minutes), or neither.");
+        }
+        rule.sign_in.at_least = ni;
+        rule.sign_in.within_minutes = wi;
+      }
     } else {
       rule.process = {};
       for (const [k, label] of PROC_FIELDS) {

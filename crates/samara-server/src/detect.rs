@@ -17,6 +17,8 @@ use std::sync::LazyLock;
 use samara_proto::v1::{DlpViolation, FileActivity, ProcessStart, event, file_activity};
 use serde::{Deserialize, Serialize};
 
+use crate::signin::{self, SignIn};
+
 pub const MAX_RULES: usize = 200;
 pub const MAX_PATTERNS: usize = 32;
 pub const MAX_PATTERN_LEN: usize = 256;
@@ -127,6 +129,35 @@ pub struct FileMatch {
     pub executable: Vec<String>,
 }
 
+/// Matches sign-in activity (see [`crate::signin`]). With `at_least`, the
+/// rule fires only when that many matching events happen on one device
+/// within `within_minutes` (e.g. repeated failed sign-ins), by the events'
+/// own times.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignInMatch {
+    /// Empty = any kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kind: Vec<signin::Kind>,
+    /// The account signing in or switched to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user: Vec<String>,
+    /// `console`, `ssh`, `remote_desktop`, ... (see `signin::METHODS`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method: Vec<String>,
+    /// The remote address or host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within_minutes: Option<u32>,
+}
+
+/// Bounds on `at_least` and `within_minutes`.
+pub const MAX_AT_LEAST: u32 = 1000;
+pub const MAX_WITHIN_MINUTES: u32 = 24 * 60;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -135,11 +166,13 @@ pub struct Rule {
     pub id: String,
     pub title: String,
     pub severity: Level,
-    /// Exactly one of `process` and `file`.
+    /// Exactly one of `process`, `file` and `sign_in`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessMatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<FileMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignInMatch>,
 }
 
 /// An organization's detection settings.
@@ -187,7 +220,10 @@ const BUILTIN_JSON: &str = r#"[
   {"id": "macos_gatekeeper_disabled", "title": "Gatekeeper disabled",
    "severity": "high",
    "process": {"executable": ["*/spctl"],
-               "command_line": ["*--master-disable*", "*--global-disable*", "* --disable*"]}}
+               "command_line": ["*--master-disable*", "*--global-disable*", "* --disable*"]}},
+  {"id": "failed_sign_ins", "title": "Repeated failed sign-ins",
+   "severity": "medium",
+   "sign_in": {"kind": ["logon_failed", "elevation_failed"], "at_least": 5, "within_minutes": 10}}
 ]"#;
 
 pub static BUILTIN: LazyLock<Vec<Rule>> = LazyLock::new(|| {
@@ -233,8 +269,8 @@ impl Rule {
         if !samara_common::valid_name(&self.title) || self.title.chars().count() > MAX_TITLE {
             return Err("title must be 1-100 characters with no control characters".into());
         }
-        match (&self.process, &self.file) {
-            (Some(p), None) => {
+        match (&self.process, &self.file, &self.sign_in) {
+            (Some(p), None, None) => {
                 check_patterns("process.executable", &p.executable)?;
                 check_patterns("process.command_line", &p.command_line)?;
                 check_patterns("process.user", &p.user)?;
@@ -258,7 +294,7 @@ impl Rule {
                     return Err("process: match on at least one field".into());
                 }
             }
-            (None, Some(f)) => {
+            (None, Some(f), None) => {
                 if f.path.is_empty() {
                     return Err("file.path: at least one pattern".into());
                 }
@@ -268,7 +304,34 @@ impl Rule {
                     return Err("file.operation: at most 4".into());
                 }
             }
-            _ => return Err("exactly one of process and file".into()),
+            (None, None, Some(m)) => {
+                check_patterns("sign_in.user", &m.user)?;
+                check_patterns("sign_in.method", &m.method)?;
+                check_patterns("sign_in.source", &m.source)?;
+                if m.kind.len() > signin::Kind::ALL.len() {
+                    return Err("sign_in.kind: too many entries".into());
+                }
+                if m.kind.is_empty()
+                    && m.user.is_empty()
+                    && m.method.is_empty()
+                    && m.source.is_empty()
+                {
+                    return Err("sign_in: match on at least one field".into());
+                }
+                match (m.at_least, m.within_minutes) {
+                    (None, None) => {}
+                    (Some(n), Some(w))
+                        if (2..=MAX_AT_LEAST).contains(&n)
+                            && (1..=MAX_WITHIN_MINUTES).contains(&w) => {}
+                    _ => {
+                        return Err(format!(
+                            "sign_in: at_least (2-{MAX_AT_LEAST}) and within_minutes \
+                             (1-{MAX_WITHIN_MINUTES}) go together"
+                        ));
+                    }
+                }
+            }
+            _ => return Err("exactly one of process, file and sign_in".into()),
         }
         Ok(())
     }
@@ -370,6 +433,26 @@ enum Matcher {
         operation: Vec<FileOp>,
         executable: Vec<Pat>,
     },
+    SignIn(SignInMatcher),
+}
+
+#[derive(Debug)]
+struct SignInMatcher {
+    kind: Vec<signin::Kind>,
+    user: Vec<Pat>,
+    method: Vec<Pat>,
+    source: Vec<Pat>,
+    /// (count, window in ms)
+    threshold: Option<(usize, i64)>,
+}
+
+impl SignInMatcher {
+    fn matches(&self, s: &SignIn) -> bool {
+        (self.kind.is_empty() || self.kind.contains(&s.kind))
+            && any(&self.user, &norm(&s.user, MAX_FIELD))
+            && any(&self.method, &norm(&s.method, MAX_FIELD))
+            && any(&self.source, &norm(&s.source, MAX_FIELD))
+    }
 }
 
 #[derive(Debug)]
@@ -402,21 +485,31 @@ impl Engine {
                 key: format!("rule:{}", r.id),
                 title: r.title.clone(),
                 severity: r.severity.label(),
-                matcher: match (&r.process, &r.file) {
-                    (Some(p), _) => Matcher::Process {
+                matcher: match (&r.process, &r.file, &r.sign_in) {
+                    (Some(p), _, _) => Matcher::Process {
                         executable: compile(&p.executable),
                         command_line: compile(&p.command_line),
                         user: compile(&p.user),
                         signer: compile(&p.signer),
                         sha256: p.sha256.iter().map(|h| h.to_ascii_lowercase()).collect(),
                     },
-                    (None, Some(f)) => Matcher::File {
+                    (None, Some(f), _) => Matcher::File {
                         path: compile(&f.path),
                         operation: f.operation.clone(),
                         executable: compile(&f.executable),
                     },
+                    (None, None, Some(m)) => Matcher::SignIn(SignInMatcher {
+                        kind: m.kind.clone(),
+                        user: compile(&m.user),
+                        method: compile(&m.method),
+                        source: compile(&m.source),
+                        threshold: m
+                            .at_least
+                            .zip(m.within_minutes)
+                            .map(|(n, w)| (n as usize, i64::from(w) * 60_000)),
+                    }),
                     // Excluded by validation; matches nothing if stored anyway.
-                    (None, None) => Matcher::File {
+                    (None, None, None) => Matcher::File {
                         path: vec![Pat::Exact(String::new())],
                         operation: vec![],
                         executable: vec![],
@@ -432,8 +525,85 @@ impl Engine {
             event::Kind::ProcessStart(p) => self.process(p),
             event::Kind::FileActivity(f) => self.file(f),
             event::Kind::DlpViolation(d) => dlp(d),
-            event::Kind::PostureReport(_) => vec![],
+            // Sign-ins are matched once validated: see `sign_in`.
+            event::Kind::PostureReport(_) | event::Kind::Session(_) => vec![],
         }
+    }
+
+    /// Match a (validated) sign-in event. Rules without a threshold give
+    /// their hits at once; for threshold rules the indexes of those that
+    /// matched are returned, to be counted over the device's recent
+    /// sign-ins with [`Engine::threshold`] once the events are stored.
+    pub fn sign_in(&self, s: &SignIn) -> (Vec<Hit>, Vec<usize>) {
+        let mut hits = vec![];
+        let mut pending = vec![];
+        for (i, r) in self.rules.iter().enumerate() {
+            let Matcher::SignIn(m) = &r.matcher else {
+                continue;
+            };
+            if !m.matches(s) {
+                continue;
+            }
+            if m.threshold.is_some() {
+                pending.push(i);
+            } else {
+                hits.push(Hit {
+                    kind: "detection",
+                    key: r.key.clone(),
+                    title: r.title.clone(),
+                    severity: r.severity,
+                    detail: samara_common::display_safe(&s.summary(), MAX_DETAIL),
+                });
+            }
+        }
+        (hits, pending)
+    }
+
+    /// The window a threshold rule needs looked at: how far before the
+    /// earliest new event matching rows can count.
+    pub fn window_ms(&self, rule: usize) -> Option<i64> {
+        match &self.rules.get(rule)?.matcher {
+            Matcher::SignIn(SignInMatcher {
+                threshold: Some((_, w)),
+                ..
+            }) => Some(*w),
+            _ => None,
+        }
+    }
+
+    /// Whether threshold rule `rule` fires over a device's sign-ins
+    /// (any order): at least its count of matching events within its
+    /// window of each other, at least one of them new (row `first_new` or later).
+    pub fn threshold(&self, rule: usize, recent: &[(i64, SignIn)], first_new: i64) -> Option<Hit> {
+        let r = self.rules.get(rule)?;
+        let Matcher::SignIn(m) = &r.matcher else {
+            return None;
+        };
+        let (count, window) = m.threshold?;
+        let mut hits: Vec<(i64, &SignIn)> = recent
+            .iter()
+            .filter(|(_, s)| m.matches(s))
+            .map(|(q, s)| (*q, s))
+            .collect();
+        hits.sort_by_key(|(q, s)| (s.timestamp_ms, *q));
+        // The first window of `count` events, with a new one in it.
+        let mut start = 0;
+        for end in 0..hits.len() {
+            while hits[end].1.timestamp_ms - hits[start].1.timestamp_ms >= window {
+                start += 1;
+            }
+            let run = &hits[start..=end];
+            if run.len() >= count && run.iter().any(|(q, _)| *q >= first_new) {
+                return Some(Hit {
+                    kind: "detection",
+                    key: r.key.clone(),
+                    title: r.title.clone(),
+                    severity: r.severity,
+                    detail: samara_common::display_safe(&describe(run, window), MAX_DETAIL),
+                });
+            }
+        }
+        None
     }
 
     fn process(&self, ev: &ProcessStart) -> Vec<Hit> {
@@ -521,6 +691,46 @@ impl Engine {
         }
         hits
     }
+}
+
+/// "6 in 10 minutes: alice, root via ssh from 10.0.0.5".
+fn describe(run: &[(i64, &SignIn)], window: i64) -> String {
+    fn few<'a>(it: impl Iterator<Item = &'a str>) -> String {
+        let mut v: Vec<&str> = vec![];
+        let mut more = false;
+        for x in it.filter(|x| !x.is_empty()) {
+            if !v.contains(&x) {
+                if v.len() == 5 {
+                    more = true;
+                    break;
+                }
+                v.push(x);
+            }
+        }
+        let mut s = v
+            .iter()
+            .map(|x| samara_common::display_safe(x, 64))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if more {
+            s.push_str(", ...");
+        }
+        s
+    }
+    let mut s = format!("{} in {} minutes", run.len(), window / 60_000);
+    let users = few(run.iter().map(|(_, x)| x.user.as_str()));
+    if !users.is_empty() {
+        s.push_str(&format!(": {users}"));
+    }
+    s.push_str(&format!(
+        " via {}",
+        few(run.iter().map(|(_, x)| x.method.as_str()))
+    ));
+    let sources = few(run.iter().map(|(_, x)| x.source.as_str()));
+    if !sources.is_empty() {
+        s.push_str(&format!(" from {sources}"));
+    }
+    s
 }
 
 /// Agent-side DLP findings become alerts as reported. Redacted samples are
@@ -925,5 +1135,173 @@ mod tests {
             ..Default::default()
         };
         assert!(many.validate().is_err());
+    }
+
+    fn sign_in(kind: signin::Kind, user: &str, method: &str, t: i64) -> SignIn {
+        SignIn {
+            kind,
+            timestamp_ms: t,
+            received_ms: t,
+            user: user.into(),
+            method: method.into(),
+            source: "10.0.0.5".into(),
+            detail: String::new(),
+            session_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn sign_in_rules_match_at_once() {
+        use signin::Kind as K;
+        let policy = DetectionPolicy {
+            rules: vec![rule(
+                serde_json::json!({"id": "root_ssh", "title": "Root over SSH",
+                "severity": "high",
+                "sign_in": {"kind": ["logon"], "user": ["root"], "method": ["ssh"]}}),
+            )],
+            ..Default::default()
+        };
+        policy.validate().unwrap();
+        let e = Engine::new(&policy);
+        let (hits, pending) = e.sign_in(&sign_in(K::Logon, "ROOT", "ssh", 1));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "rule:root_ssh");
+        assert!(hits[0].detail.contains("ROOT"), "{}", hits[0].detail);
+        assert!(pending.is_empty());
+        for s in [
+            sign_in(K::Logon, "alice", "ssh", 1),
+            sign_in(K::Logon, "root", "console", 1),
+            sign_in(K::LogonFailed, "root", "ssh", 1),
+        ] {
+            assert!(e.sign_in(&s).0.is_empty(), "{s:?}");
+        }
+        // Process rules don't match sign-ins, nor sign-in rules processes.
+        assert!(keys(&e, &proc("/usr/bin/ssh", &["ssh", "root@x"])).is_empty());
+    }
+
+    #[test]
+    fn repeated_failures_need_enough_close_together() {
+        use signin::Kind as K;
+        let e = Engine::new(&DetectionPolicy::default());
+        let rule = e
+            .rules
+            .iter()
+            .position(|r| r.key == "rule:failed_sign_ins")
+            .unwrap();
+        let fail = |t: i64| sign_in(K::LogonFailed, "alice", "ssh", t);
+        let (now, pending) = e.sign_in(&fail(0));
+        assert!(now.is_empty());
+        assert_eq!(pending, [rule]);
+        // A sign-in that worked isn't counted.
+        assert!(
+            e.sign_in(&sign_in(K::Logon, "alice", "ssh", 0))
+                .1
+                .is_empty()
+        );
+        assert_eq!(e.window_ms(rule), Some(10 * 60_000));
+        let min = 60_000;
+        let rows = |ts: &[i64]| -> Vec<(i64, SignIn)> {
+            ts.iter()
+                .enumerate()
+                .map(|(i, t)| (i as i64 + 1, fail(*t)))
+                .collect()
+        };
+        // Five within ten minutes.
+        let five = rows(&[0, 2 * min, 4 * min, 6 * min, 9 * min]);
+        let h = e.threshold(rule, &five, 5).unwrap();
+        assert_eq!(h.key, "rule:failed_sign_ins");
+        assert_eq!(h.severity, "medium");
+        assert!(
+            h.detail
+                .starts_with("5 in 10 minutes: alice via ssh from 10.0.0.5"),
+            "{}",
+            h.detail
+        );
+        // Four aren't enough; nor five spread over more than ten minutes.
+        assert!(e.threshold(rule, &five[..4], 1).is_none());
+        let spread = rows(&[0, 3 * min, 6 * min, 9 * min, 10 * min]);
+        assert!(e.threshold(rule, &spread, 1).is_none());
+        // An old burst doesn't fire again for an unrelated new failure.
+        let mut later = five.clone();
+        later.push((6, fail(60 * min)));
+        assert!(e.threshold(rule, &later, 6).is_none());
+        // ... but does when the new one is part of it, in any order.
+        let mut late = rows(&[9 * min, 0, 4 * min, 2 * min]);
+        late.push((9, fail(6 * min)));
+        assert!(e.threshold(rule, &late, 9).is_some());
+        // Other kinds in the window don't count.
+        let mut mixed = five[..4].to_vec();
+        mixed.push((5, sign_in(K::Logon, "alice", "ssh", 5 * min)));
+        assert!(e.threshold(rule, &mixed, 1).is_none());
+        // Failed elevation (sudo) counts.
+        let mut sudo = five[..4].to_vec();
+        sudo.push((5, sign_in(K::ElevationFailed, "bob", "sudo", 5 * min)));
+        let h = e.threshold(rule, &sudo, 5).unwrap();
+        assert!(
+            h.detail.contains("alice, bob") && h.detail.contains("ssh, sudo"),
+            "{}",
+            h.detail
+        );
+        // Turned off, it's gone.
+        let off = Engine::new(&DetectionPolicy {
+            disabled_builtin: vec!["failed_sign_ins".into()],
+            ..Default::default()
+        });
+        assert!(off.sign_in(&fail(0)).1.is_empty());
+        // Not a threshold rule: nothing to count.
+        assert!(e.threshold(0, &five, 1).is_none());
+        assert!(e.window_ms(0).is_none());
+        assert!(e.threshold(10_000, &five, 1).is_none());
+    }
+
+    #[test]
+    fn sign_in_rules_are_validated() {
+        let ok = serde_json::json!({"id": "r", "title": "R", "severity": "low",
+            "sign_in": {"kind": ["logon_failed"], "at_least": 3, "within_minutes": 5}});
+        rule(ok.clone()).validate().unwrap();
+        let with = |k: &str, v: serde_json::Value| {
+            let mut b = ok.clone();
+            b["sign_in"][k] = v;
+            b
+        };
+        for (bad, why) in [
+            (with("at_least", serde_json::json!(1)), "at_least 1"),
+            (
+                with("at_least", serde_json::json!(MAX_AT_LEAST + 1)),
+                "at_least too big",
+            ),
+            (with("within_minutes", serde_json::json!(0)), "zero window"),
+            (
+                with("within_minutes", serde_json::json!(MAX_WITHIN_MINUTES + 1)),
+                "long window",
+            ),
+            (
+                with("within_minutes", serde_json::Value::Null),
+                "count without window",
+            ),
+            (with("user", serde_json::json!(["a*b"])), "bad pattern"),
+            (
+                serde_json::json!({"id": "r", "title": "R", "severity": "low", "sign_in": {}}),
+                "empty",
+            ),
+            (
+                serde_json::json!({"id": "r", "title": "R", "severity": "low",
+                "sign_in": {"method": ["ssh"]}, "process": {"executable": ["x"]}}),
+                "two matchers",
+            ),
+        ] {
+            let r: Result<Rule, _> = serde_json::from_value(bad.clone());
+            assert!(r.is_err() || r.unwrap().validate().is_err(), "{why}");
+        }
+        for bad in [
+            with("kind", serde_json::json!(["login"])),
+            with("extra", serde_json::json!(1)),
+        ] {
+            assert!(serde_json::from_value::<Rule>(bad).is_err());
+        }
+        // A window without a count is refused too.
+        let mut w = ok.clone();
+        w["sign_in"].as_object_mut().unwrap().remove("at_least");
+        assert!(rule(w).validate().is_err());
     }
 }

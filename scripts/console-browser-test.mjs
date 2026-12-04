@@ -158,6 +158,14 @@ try {
   const click = (sel) => evaluate(`(() => { const b = document.querySelector(${JSON.stringify(sel)});
     if (!b || b.hidden || b.disabled) return false; b.click(); return true; })()`);
 
+  // The device's sign-ins, every agent-supplied field a payload.
+  const siFirst = `document.querySelector("#sign-ins tbody tr")`;
+  check(await evaluate(`${siFirst}.children[1].textContent === "Failed sign-in"
+    && ${siFirst}.children[3].textContent === "ssh"
+    && [2, 4, 5].every((i) => ${JSON.stringify(fx.payloads)}.every((p) => ${siFirst}.children[i].textContent.includes(p)))`),
+    "device sign-ins listed, as text");
+  check(await evaluate(`window.__xss === undefined`), "no payload executed by sign-ins");
+
   // Per-device exceptions. The failing checks (hostile titles) are offered
   // as options, shown as text; the reason is a payload too.
   const exOptions = () => evaluate(`[...document.getElementById("ex-check").options].map((o) => o.value).join()`);
@@ -400,6 +408,35 @@ try {
   check(await text("detections-msg") === "Saved as version 3.", "detection rules saved as JSON");
   check(await click("#detections-mode") &&
     await evaluate(`${ruleRow}.children[1].textContent === "ncat"`), "JSON edits shown in the form");
+  // Sign-in rules: the built-in one on repeated failures, and one of our own.
+  check(await evaluate(`[...document.querySelectorAll("#det-builtin tbody tr")].some((r) =>
+      r.textContent.includes("failed_sign_ins") && r.children[3].textContent ===
+      "Sign-ins: Failed sign-in or Failed switch; 5 within 10 minutes on one device")`), "built-in sign-in rule listed");
+  await click("#det-add");
+  await setValue("det-title", "Root over SSH", "input");
+  await setValue("det-kind", "sign_in", "change");
+  check(await evaluate(`document.getElementById("det-process").hidden && document.getElementById("det-file").hidden
+    && !document.getElementById("det-sign-in").hidden`), "sign-in fields replace the others");
+  await evaluate(`document.getElementById("det-s-kind-logon").click(); true`);
+  await setValue("det-s-user", "root");
+  await setValue("det-s-method", "ssh");
+  await setValue("det-s-at-least", "3");
+  await click("#det-apply");
+  check((await text("det-editor-msg")).startsWith("Give both a count"), "a count without a window refused");
+  await setValue("det-s-within", "5");
+  await click("#det-apply");
+  await click("#detections-save");
+  await sleep(1500);
+  check(await text("detections-msg") === "Saved as version 4.", "sign-in rule saved");
+  const siRow = `[...document.querySelectorAll("#det-rules tbody tr")].find((r) => r.children[1].textContent === "root_over_ssh")`;
+  check(await evaluate(`${siRow}.children[3].textContent ===
+    "Sign-ins: Signed in; user root; via ssh; 3 within 5 minutes on one device"`), "sign-in rule reloaded and described");
+  check(await evaluate(`(() => { const b = [...${siRow}.querySelectorAll("button")].find((b) => b.textContent === "Edit");
+    b.click(); return document.getElementById("det-kind").value === "sign_in"
+      && document.getElementById("det-s-kind-logon").checked && !document.getElementById("det-s-kind-lock").checked
+      && document.getElementById("det-s-user").value === "root" && document.getElementById("det-s-within").value === "5"; })()`),
+    "sign-in rule opens in the editor");
+  await click("#det-cancel");
 
   // Baselines: loading one fills the forms (nothing saved) for review.
   check(await evaluate(`!document.getElementById("baselines").hidden
@@ -457,7 +494,7 @@ try {
   check(await reqState("164.312(a)(2)(iii)") === "In place", "and setting it again puts it back");
   const ruleIds = () => evaluate(`[...document.querySelectorAll("#det-rules tbody tr")].map((r) => r.children[1].textContent)`);
   const ids = await ruleIds();
-  check(ids[0] === "ncat" && ids.includes("samara_agent_killed") && ids.length === 20,
+  check(ids[0] === "ncat" && ids.includes("samara_agent_killed") && ids.length === 21,
     "baseline rules added after the org's own");
   check(await evaluate(`[...document.querySelectorAll("#det-rules tbody tr")].find((r) =>
     r.children[1].textContent === "samara_agent_killed").children[0].textContent.includes("Supports 164.")`),
@@ -465,15 +502,15 @@ try {
   check((await text("compliance-msg")).startsWith("Unsaved") && (await text("detections-msg")).startsWith("Unsaved")
     && versionsBefore.every((v) => v.startsWith("Saved") || v.startsWith("Version")), "baseline not saved by loading");
   check(await evaluate(`(async () => (await (await fetch("/api/v1/orgs/" + ${JSON.stringify(fx.org)} + "/detections",
-    { headers: { Authorization: "Bearer " + ${JSON.stringify(fx.token)} } })).json()).policy.rules.length)()`) === 1,
+    { headers: { Authorization: "Bearer " + ${JSON.stringify(fx.token)} } })).json()).policy.rules.length)()`) === 2,
     "server still has the org's own rules only");
   await click("#compliance-save");
   await sleep(1500);
   await click("#detections-save");
   await sleep(1500);
-  check((await text("compliance-msg")).startsWith("Saved as version") && await text("detections-msg") === "Saved as version 4.",
+  check((await text("compliance-msg")).startsWith("Saved as version") && await text("detections-msg") === "Saved as version 5.",
     "baseline saved");
-  check((await ruleIds()).length === 20 && await modeOf("Secure Boot, Windows") === "required", "saved baseline reloads");
+  check((await ruleIds()).length === 21 && await modeOf("Secure Boot, Windows") === "required", "saved baseline reloads");
   check(await evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")].every((r) => r.children[3].textContent === "In place")`),
     "saved policy has every requirement in place");
 
@@ -557,7 +594,7 @@ try {
     && ["set-agent-url"].every((id) => document.getElementById(id).value === "")
     && ["set-names", "set-default", "set-msg", "enroll-address"].every((id) => document.getElementById(id).textContent === "")
     && document.getElementById("set-save").hidden
-    && document.querySelectorAll("#exceptions tr td, #ex-check option").length === 0
+    && document.querySelectorAll("#exceptions tr td, #ex-check option, #sign-ins tr td").length === 0
     && document.getElementById("ex-reason").value === ""
     && document.getElementById("ex-controls").hidden
     && document.getElementById("tabbtn-policies").hidden`), "sign out clears the dashboard");

@@ -9,7 +9,7 @@ use samara_proto::v1::agent_service_client::AgentServiceClient;
 use samara_proto::v1::{
     Event, GetPolicyRequest, HeartbeatRequest, Policy, RenewCertificateRequest,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tonic::transport::Channel;
 use tracing::{info, warn};
 
@@ -33,7 +33,7 @@ pub async fn run(store: Store) -> Result<()> {
     };
     info!(agent_id = %enrollment.agent_id, org = %enrollment.organization_name, "starting");
 
-    let (tx, mut rx) = mpsc::channel::<Event>(QUEUE_CAPACITY);
+    let (tx, mut rx) = collectors::queue(QUEUE_CAPACITY);
     // TODO: start/stop collectors according to `Policy.collectors`.
     let sensor_status = collectors::sensor::SensorStatus::default();
     tokio::spawn(collectors::sensor::run(tx.clone(), sensor_status.clone()));
@@ -108,8 +108,8 @@ pub async fn run(store: Store) -> Result<()> {
 }
 
 /// Resolves once the event queue is at least half full.
-async fn filling(rx: &mpsc::Receiver<Event>) {
-    while rx.len() < QUEUE_CAPACITY / 2 {
+async fn filling(rx: &collectors::EventQueue) {
+    while rx.len() < QUEUE_CAPACITY / 2 && rx.sign_ins() < collectors::SIGN_IN_CAPACITY / 2 {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
@@ -118,15 +118,15 @@ async fn filling(rx: &mpsc::Receiver<Event>) {
 /// starting processes in a loop) can't outpace uploads. Bounded at one
 /// queue's worth, so a flood can't keep a sync going forever.
 async fn upload_queued(
-    rx: &mut mpsc::Receiver<Event>,
+    rx: &mut collectors::EventQueue,
     mut upload: impl AsyncFnMut(Vec<Event>) -> Result<()>,
 ) -> Result<()> {
-    for _ in 0..QUEUE_CAPACITY.div_ceil(MAX_BATCH) {
+    for _ in 0..(QUEUE_CAPACITY + collectors::SIGN_IN_CAPACITY).div_ceil(MAX_BATCH) {
         let mut batch = Vec::new();
         while batch.len() < MAX_BATCH {
             match rx.try_recv() {
-                Ok(ev) => batch.push(ev),
-                Err(_) => break,
+                Some(ev) => batch.push(ev),
+                None => break,
             }
         }
         let n = batch.len();
@@ -144,7 +144,7 @@ async fn sync_once(
     store: &Store,
     client: &mut AgentServiceClient<Channel>,
     policy: &mut Policy,
-    rx: &mut mpsc::Receiver<Event>,
+    rx: &mut collectors::EventQueue,
     outbox: &posture::Outbox,
     status: &mut Status,
 ) -> Result<bool> {
@@ -238,7 +238,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sync_empties_the_queue_in_batches() {
-        let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
+        let (tx, mut rx) = collectors::queue(QUEUE_CAPACITY);
         for _ in 0..QUEUE_CAPACITY {
             tx.try_send(Event::default()).unwrap();
         }
@@ -265,7 +265,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(sent, QUEUE_CAPACITY);
+        assert_eq!(sent, QUEUE_CAPACITY + collectors::SIGN_IN_CAPACITY);
         // A failed upload stops the sync.
         let mut calls = 0;
         let r = upload_queued(&mut rx, async |_| {
@@ -275,5 +275,26 @@ mod tests {
         .await;
         assert!(r.is_err());
         assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn sign_ins_go_up_first_even_behind_a_full_queue() {
+        let (tx, mut rx) = collectors::queue(QUEUE_CAPACITY);
+        while tx.try_send(Event::default()).is_ok() {}
+        let sign_in = Event {
+            id: "s".into(),
+            kind: Some(samara_proto::v1::event::Kind::Session(Default::default())),
+            ..Default::default()
+        };
+        tx.try_send(sign_in).unwrap();
+        let mut first = None;
+        upload_queued(&mut rx, async |b: Vec<Event>| {
+            first.get_or_insert(b[0].id.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(first.as_deref(), Some("s"));
+        assert!(rx.is_empty());
     }
 }

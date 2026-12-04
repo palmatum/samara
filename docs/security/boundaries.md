@@ -377,6 +377,10 @@ scoped to one organization reaching another.
   `/alerts/{id}/acknowledge`, `/alerts/{id}/resolve`) are org-scoped: an id under the wrong org
   path returns 404, the same as an unknown id. All of them are covered by
   the route-enumeration test.
+- Device sign-ins (`GET /orgs/{org}/sign-ins`, optionally `?agent=`) are a
+  viewer read and the route answers nothing else. It lists only the
+  path's org (another org's device id gives an empty list), newest first,
+  200 by default and never more than 1,000 however many are asked for.
 - Detection rules (`PUT /detections`, `detect.rs`) are strict too:
   unknown fields, invalid or duplicate ids, ids that shadow a built-in
   rule, unknown built-in names to disable, rules with no or both matchers,
@@ -385,7 +389,11 @@ scoped to one organization reaching another.
   value matches exactly, by prefix (`abc*`), suffix (`*abc`) or substring
   (`*abc*`), case-insensitively, so matching is linear in the input and an
   admin can't write a pattern that stalls ingestion. A `*` inside a
-  pattern is refused rather than guessed at.
+  pattern is refused rather than guessed at. A rule has exactly one of
+  `process`, `file` and `sign_in`. A `sign_in` rule needs at least one
+  field, takes only known kinds, and gives a count (`at_least`, 2-1,000)
+  and window (`within_minutes`, 1-1,440) together or not at all, so a
+  threshold rule only ever looks at one device's last day.
 - Resolving by hand applies only to detection and DLP alerts: posture
   alerts resolve when the device passes again, and resolving one is 409.
   Resolving searches only the path's org (another org's id is 404).
@@ -396,7 +404,11 @@ scoped to one organization reaching another.
 
 **Code:** `crates/samara-server/src/admin.rs`, `auth.rs`, `oidc.rs`.
 
-**Tests:** `samara-e2e/tests/exceptions.rs`
+**Tests:** `samara-e2e/tests/sign_ins.rs` (`sign_ins_are_recorded_and_listed_per_device`:
+limits clamped, a negative one refused; `sign_ins_are_org_scoped`: read-only, and
+another org's path lists nothing even naming the device; `the_failure_rule_can_be_turned_off_and_tuned`),
+`detect::tests::sign_in_rules_are_validated`, `auth::tests` (sign-ins are a viewer read, no writes);
+`samara-e2e/tests/exceptions.rs`
 (`an_accepted_failure_stops_counting_until_revoked`, `an_expired_exception_counts_again`,
 `exception_input_is_validated_and_org_scoped`), `store::tests::exceptions_are_per_device_and_kept_on_record`,
 `exceptions_in_force_per_device_are_capped`, `compliance::tests::exceptions_*`,
@@ -468,6 +480,10 @@ every endpoint-controlled field. The browser test checks:
   text), none saved without a reason, a payload reason shown as text, the
   check shown as Accepted, revoking keeps the record, a revoked device
   offers none, and sign-out clears them;
+- device sign-ins: a payload in every sign-in field is shown as text, and
+  sign-out clears the table; a sign-in rule saved through the form (a
+  count without a window is refused in the editor) is summarised in words
+  and opens back in the editor;
 - a single sign-on session that ends (simulated: `/auth/session` answered
   as signed in, the next API call then gets 401) returns to a login offering SSO first, with the
   token form folded away;
@@ -691,6 +707,24 @@ alters its state, or silences it.
   most 128 arguments and 32 KiB per process. **When the caps cut a
   command line, a final `[samara: truncated]` argument marks it.** Starts
   by the agent's own helper processes are skipped.
+- **Sign-in events are untrusted input too** (`eslogger.rs`). On macOS the
+  same `eslogger` also subscribes to the login-window session, SSH, screen
+  sharing, `login`, `su`, `sudo` and authentication events, but only the
+  ones `eslogger --list-events` offers (run the same way, with a 10 s
+  timeout), so an older macOS still gets process events. Each event is
+  parsed into a fixed shape; only names, method, source address, a reason
+  and the program path are read. **The environment `su` carries is never
+  read**, and `sudo` reports only the program, not its arguments.
+  Authentication events are kept only for failures, and only from
+  directory checks not made by `sshd`, `su`, `sudo`, `login` or Screen
+  Sharing (those report their own, matched by full path), so one wrong
+  password counts once. Strings are `display_safe` and capped like
+  process fields, and identical sign-in events are counted after the
+  first 10 in 10 s like process starts. **Sign-ins have their own queue
+  lane** (1,000 events, `collectors::EventSink`), uploaded first, so a
+  user who fills the process queue with starts can't make the agent drop
+  the failed sign-ins it is hiding (`a_process_flood_cannot_crowd_out_sign_ins`,
+  `sign_ins_go_up_first_even_behind_a_full_queue`).
 - **Event floods** (`sensor::Emitter`, `service.rs`). Sensors never block.
   Identical starts (same parent, executable, arguments and user) after the
   first 10 in 10 s are counted, not sent; identities are hashed with a
@@ -772,6 +806,19 @@ alters its state, or silences it.
 - A process can pad its command line so the part after the caps isn't
   sent. The `[samara: truncated]` marker shows this happened; detection
   rules see only the kept part.
+- **Sign-ins are self-reported too.** A local administrator can stop
+  `eslogger` or forge events, so failed-sign-in alerts are evidence, not
+  proof. Windows reports no sign-ins yet (planned: the Security event
+  log, which needs "Audit Logon" and "Other Logon/Logoff Events"
+  auditing on). On macOS a failed SSH key offer isn't reported (only
+  password, keyboard-interactive and other failures are), so a key
+  scanner raises no alert. `sudo` reports one failure after up to three
+  wrong passwords, so the repeated-failure rule needs up to 15 guesses
+  there. Distinct failed sign-ins faster than 1,000 per sync fill the
+  sign-in lane and further ones are dropped (counted in `status`).
+- An agent with a clock running fast has its timestamps clamped to when
+  they arrived, so failures queued during an outage and sent together can
+  look like a burst and raise an alert. That errs toward alerting.
 - No file hash (`sha256`) yet. No Windows signer. Windows users resolve to
   a name for local accounts only; domain accounts show as a SID. A Windows
   process that exits before it's looked up is reported with its image file
@@ -798,6 +845,10 @@ alters its state, or silences it.
 - Detection rules are per organization: one org's rules (or disabled
   built-ins) never apply to another's agents. The engine is built from the
   authenticated agent's stored organization at the start of each stream.
+- Sign-ins are stored with the reporting agent's org and listed only by
+  it. They are capped per device (5,000) and per org (100,000), oldest
+  first, so one device or tenant can't evict another's. Repeated-failure
+  rules count one device's sign-ins only.
 - Alert notifications carry the alert's org id, and a destination with
   `orgs` gets only those organizations' alerts (B11).
 
@@ -809,6 +860,8 @@ alters its state, or silences it.
 `detections.rs` (`detection_rules_are_per_org_and_validated`,
 `resolving_is_org_scoped_and_not_for_posture_alerts`,
 `notifications_respect_org_and_severity_filters`),
+`sign_ins.rs` (`sign_ins_are_org_scoped`),
+`store::tests::sign_ins_are_per_device_bounded_and_org_scoped`,
 `store::tests::one_org_cannot_evict_another_orgs_events`,
 `store::tests::revoked_agents_are_inactive_and_org_scoped`.
 
@@ -868,13 +921,28 @@ surveillance store.
   samples are not stored or forwarded. Its severity is fixed at `high`, so
   an agent can't escalate its own reports to `critical`, and a malformed
   rule id becomes `unknown`.
+- **Sign-ins are cleaned and bounded** (`signin.rs`). An unknown kind is
+  dropped (logged as an invalid event). User, source and session id are
+  trimmed, `display_safe` and capped at 256 characters, the detail at 512.
+  The method is a fixed vocabulary; anything else is stored as `other`.
+  The timestamp is clamped to between 0 and when the event arrived, so a
+  forged future time can't keep a failure inside a threshold window for
+  ever. Sign-ins are stored only for an active agent (a revoked one's are
+  refused), capped per device (5,000) and per org (100,000). Threshold
+  rules count failures in a sliding window over the device's stored
+  sign-ins across streams, and fire only when the run includes one that
+  just arrived, so old failures don't alert again; a repeat adds to the
+  open alert. The alert detail names at most five users, methods and
+  sources. No passwords or typed names other than the account are
+  collected.
 - Every stored event's id is capped at 64 characters and its summary at
   4 KiB, which bounds per-event memory across the per-org event cap.
   Posture events are stored as a count summary rather than the raw report.
 
 **Code:** `crates/samara-dlp/src/lib.rs`, `crates/samara-server/src/posture.rs`,
-`crates/samara-server/src/detect.rs`, `crates/samara-server/src/grpc.rs`
-(`report_events`), `store.rs` (`record_hits`).
+`crates/samara-server/src/detect.rs`, `crates/samara-server/src/signin.rs`,
+`crates/samara-server/src/grpc.rs` (`report_events`), `store.rs` (`record_hits`,
+`add_sign_ins`).
 
 **Tests:** `samara-dlp` unit tests (including
 `redaction_never_leaks_short_values`), `posture::tests`, and
@@ -887,7 +955,15 @@ surveillance store.
 `repeated_hits_add_to_the_open_alert`, `hits_respect_revocation_and_budgets`,
 `posture_sync_leaves_detections_open`), `detect::tests` (hostile fields
 bounded, DLP samples dropped, built-ins neither missing nor over-matching),
-`samara-e2e/tests/detections.rs` (`a_flood_of_hits_is_bounded`), and
+`samara-e2e/tests/detections.rs` (`a_flood_of_hits_is_bounded`),
+`signin::tests` (`reports_are_cleaned_and_bounded`,
+`timestamps_are_never_in_the_future`), `store::tests::sign_ins_are_bounded_per_org`,
+`detect::tests::repeated_failures_need_enough_close_together`,
+`samara-e2e/tests/sign_ins.rs` (`hostile_sign_ins_are_cleaned_and_cannot_be_future_dated`,
+`repeated_failures_raise_one_alert_across_streams`), the agent's
+`eslogger::tests` (`hostile_sign_in_fields_are_cleaned_and_bounded`,
+`only_offered_sign_in_events_are_subscribed`) and
+`sensor::tests::repeated_sign_ins_are_capped_but_enough_get_through`, and
 `samara_common::tests` (invisible-character stripping).
 
 **Gaps**

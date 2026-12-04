@@ -70,7 +70,9 @@ process.
 4. **Detection engine**: per-org rules on process and file events with
    built-in rules for common ransomware and intrusion commands, DLP alerts,
    and notifications to webhooks, Slack and Splunk done (boundary B11).
-   Next: sequence and threshold rules, email, sensor coverage.
+   Device sign-ins (macOS) with threshold rules for repeated failures done
+   ([sign-ins.md](sign-ins.md)). Next: Windows sign-ins, sequence rules,
+   email, sensor coverage.
 5. **Web admin console**: dashboard and role-aware admin actions done
    in tabs (enrollment URLs, compliance and detection rules in forms or
    JSON, SOC 2 and HIPAA baselines mapped to requirements, acknowledge,

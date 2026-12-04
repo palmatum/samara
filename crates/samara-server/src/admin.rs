@@ -66,6 +66,7 @@ pub fn router(state: AdminState) -> Router {
             get(list_exceptions).post(create_exception),
         )
         .route("/orgs/{org}/exceptions/{id}/revoke", post(revoke_exception))
+        .route("/orgs/{org}/sign-ins", get(list_sign_ins))
         .route("/orgs/{org}/alerts", get(list_alerts))
         .route(
             "/orgs/{org}/alerts/{id}/acknowledge",
@@ -1066,6 +1067,26 @@ struct ExceptionView {
     exception: crate::store::CheckException,
     /// active, expired or revoked.
     state: &'static str,
+}
+
+/// Most device sign-in events one request returns.
+const SIGN_INS_MAX: usize = 1_000;
+
+#[derive(Deserialize)]
+struct SignInsQuery {
+    agent: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Sign-in activity on the org's devices (or one device), newest first.
+async fn list_sign_ins(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+    Query(q): Query<SignInsQuery>,
+) -> ApiResult<Vec<crate::store::StoredSignIn>> {
+    require_org(&s, &org)?;
+    let limit = q.limit.unwrap_or(200).clamp(1, SIGN_INS_MAX);
+    Ok(Json(s.store.sign_ins(&org, q.agent.as_deref(), limit)?))
 }
 
 #[derive(Deserialize)]

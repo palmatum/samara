@@ -18,6 +18,7 @@ pub mod notify;
 pub mod oidc;
 pub mod pki;
 pub mod posture;
+pub mod signin;
 pub mod store;
 pub mod winacl;
 

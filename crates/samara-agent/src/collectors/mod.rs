@@ -12,6 +12,7 @@
 //! | Capability       | Windows                                  | macOS                                         |
 //! |------------------|------------------------------------------|-----------------------------------------------|
 //! | Process exec     | ETW kernel process events ✔             | Endpoint Security exec via `eslogger` ✔       |
+//! | Sign-ins         | Security event log (planned)             | ES session/SSH/sudo/su/auth via `eslogger` ✔  |
 //! | File activity    | Filesystem minifilter driver             | Endpoint Security `NOTIFY_WRITE/RENAME/...`   |
 //! | Block (DLP/EDR)  | Minifilter pre-op callbacks              | Endpoint Security `AUTH_OPEN` / `AUTH_EXEC`   |
 //! | Network          | WFP callout driver                       | Network Extension (content filter)            |
@@ -29,7 +30,148 @@ pub mod process;
 pub mod sensor;
 pub mod wintext;
 
-use samara_proto::v1::Event;
+use samara_proto::v1::{Event, event};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
-pub type EventSink = mpsc::Sender<Event>;
+/// Room for sign-in events, kept apart from process starts.
+pub const SIGN_IN_CAPACITY: usize = 1_000;
+
+/// Where collectors put events. Sign-ins have a lane of their own, so a
+/// user starting processes in a loop can fill the process lane but can't
+/// crowd out the failed sign-ins it might be hiding (boundary B6).
+#[derive(Clone, Debug)]
+pub struct EventSink {
+    events: mpsc::Sender<Event>,
+    sign_ins: mpsc::Sender<Event>,
+}
+
+/// The uploader's end of an [`EventSink`].
+#[derive(Debug)]
+pub struct EventQueue {
+    events: mpsc::Receiver<Event>,
+    sign_ins: mpsc::Receiver<Event>,
+}
+
+/// A sink and queue with room for `capacity` events besides sign-ins.
+pub fn queue(capacity: usize) -> (EventSink, EventQueue) {
+    let (events, events_rx) = mpsc::channel(capacity);
+    let (sign_ins, sign_ins_rx) = mpsc::channel(SIGN_IN_CAPACITY);
+    (
+        EventSink { events, sign_ins },
+        EventQueue {
+            events: events_rx,
+            sign_ins: sign_ins_rx,
+        },
+    )
+}
+
+/// Why an event wasn't queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Its lane is full: the event is dropped.
+    Full,
+    /// The agent is shutting down.
+    Closed,
+}
+
+impl EventSink {
+    fn lane(&self, ev: &Event) -> &mpsc::Sender<Event> {
+        match ev.kind {
+            Some(event::Kind::Session(_)) => &self.sign_ins,
+            _ => &self.events,
+        }
+    }
+
+    pub fn try_send(&self, ev: Event) -> Result<(), Refused> {
+        self.lane(&ev).try_send(ev).map_err(|e| match e {
+            TrySendError::Full(_) => Refused::Full,
+            TrySendError::Closed(_) => Refused::Closed,
+        })
+    }
+
+    /// Wait for room; `Err` once the agent is shutting down.
+    pub async fn send(&self, ev: Event) -> Result<(), Refused> {
+        self.lane(&ev).send(ev).await.map_err(|_| Refused::Closed)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.events.is_closed()
+    }
+}
+
+impl EventQueue {
+    /// The next queued event, sign-ins first.
+    pub fn try_recv(&mut self) -> Option<Event> {
+        self.sign_ins
+            .try_recv()
+            .or_else(|_| self.events.try_recv())
+            .ok()
+    }
+
+    /// Wait for the next event, sign-ins first; `None` once every sink is gone.
+    pub async fn recv(&mut self) -> Option<Event> {
+        tokio::select! {
+            biased;
+            Some(ev) = self.sign_ins.recv() => Some(ev),
+            ev = self.events.recv() => ev,
+        }
+    }
+
+    /// Queued events besides sign-ins.
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Queued sign-ins.
+    pub fn sign_ins(&self) -> usize {
+        self.sign_ins.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.sign_ins.is_empty()
+    }
+
+    pub fn close(&mut self) {
+        self.events.close();
+        self.sign_ins.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use samara_proto::v1::SessionEvent;
+
+    fn session() -> Event {
+        Event {
+            kind: Some(event::Kind::Session(SessionEvent::default())),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_process_flood_cannot_crowd_out_sign_ins() {
+        let (tx, mut rx) = queue(10);
+        for _ in 0..10 {
+            tx.try_send(Event::default()).unwrap();
+        }
+        assert_eq!(tx.try_send(Event::default()), Err(Refused::Full));
+        // The process lane is full; sign-ins still fit, and go first.
+        for _ in 0..SIGN_IN_CAPACITY {
+            tx.try_send(session()).unwrap();
+        }
+        assert_eq!(tx.try_send(session()), Err(Refused::Full));
+        assert_eq!((rx.len(), rx.sign_ins()), (10, SIGN_IN_CAPACITY));
+        for _ in 0..SIGN_IN_CAPACITY {
+            assert!(matches!(
+                rx.try_recv().unwrap().kind,
+                Some(event::Kind::Session(_))
+            ));
+        }
+        assert_eq!(rx.try_recv().unwrap().kind, None);
+        rx.close();
+        assert!(tx.is_closed());
+        assert_eq!(tx.try_send(session()), Err(Refused::Closed));
+    }
+}
