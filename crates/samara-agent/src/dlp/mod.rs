@@ -351,6 +351,9 @@ mod walk {
         const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: libc::c_int = 3;
         const IOPOL_SCOPE_THREAD: libc::c_int = 1;
         const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: libc::c_int = 1;
+        // SAFETY: the declaration matches `<sys/resource.h>`; libSystem
+        // exports it on every supported macOS.
+        #[allow(unsafe_code)]
         unsafe extern "C" {
             fn setiopolicy_np(
                 iotype: libc::c_int,
