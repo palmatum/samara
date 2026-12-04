@@ -274,21 +274,30 @@ async fn files_an_agent_could_not_scan_alert_as_a_gap_even_under_an_audit_rule()
             ..Default::default()
         })),
     };
-    send(&mut c, vec![gap("usb"), gap("<b>")]).await;
+    let gaps = |body: &Value| -> Vec<Value> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["check_id"] == "dlp:unscanned")
+            .cloned()
+            .collect()
+    };
+    // A channel the server doesn't know is named "other", as for findings.
+    send(&mut c, vec![gap("<b>")]).await;
     let (_, body) = call(&server, "GET", &format!("/api/v1/orgs/{org}/alerts"), None).await;
-    let gaps: Vec<&Value> = body
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|a| a["check_id"] == "dlp:unscanned")
-        .collect();
-    assert_eq!(gaps.len(), 1, "one alert per device and key: {body}");
-    assert_eq!(gaps[0]["severity"], "medium");
-    assert_eq!(gaps[0]["kind"], "dlp_violation");
+    let first = gaps(&body);
+    assert_eq!(first.len(), 1, "{body}");
+    assert_eq!(first[0]["severity"], "medium");
+    assert_eq!(first[0]["kind"], "dlp_violation");
     assert_eq!(
-        gaps[0]["title"],
-        "Files not scanned for sensitive data via usb"
+        first[0]["title"],
+        "Files not scanned for sensitive data via other"
     );
+    send(&mut c, vec![gap("usb")]).await;
+    let (_, body) = call(&server, "GET", &format!("/api/v1/orgs/{org}/alerts"), None).await;
+    let again = gaps(&body);
+    assert_eq!(again.len(), 1, "one alert per device and key: {body}");
+    assert_eq!(again[0]["hits"], 2);
     let text = body.to_string();
     assert!(text.contains("10500 files written to"), "{text}");
     assert!(
@@ -297,6 +306,14 @@ async fn files_an_agent_could_not_scan_alert_as_a_gap_even_under_an_audit_rule()
     );
     // Not a finding: nothing was found.
     assert!(findings(&server, &org, "").await.is_empty());
+    // With matches it is a finding, recorded as the audit rule says.
+    let mut ev = violation("phi", "E:\\a.txt");
+    if let Some(event::Kind::DlpViolation(d)) = ev.kind.as_mut() {
+        d.unscanned = 3;
+    }
+    send(&mut c, vec![ev]).await;
+    let list = findings(&server, &org, "").await;
+    assert_eq!((list.len(), list[0]["action"].as_str()), (1, Some("audit")));
 }
 
 #[tokio::test]

@@ -223,15 +223,34 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
     let v = scan_file(&s, &root, &big, USB).unwrap();
     assert_eq!(rules_of(&v), ["ssn_usb"]);
     assert!(v[0].truncated && v[0].size == MAX_READ + 10);
+    let f = std::fs::File::open(&big).unwrap();
+    assert_eq!(
+        read_at_most(f, MAX_READ + 10).unwrap().len() as u64,
+        MAX_READ
+    );
+    // A file cut short by the read says so, even when extraction kept all
+    // it was given.
+    let f = std::fs::File::open(&doc).unwrap();
+    let v = scan_open(&s, f, two.len() as u64 + 1, &doc, USB).unwrap();
+    assert!(v[0].truncated);
+    let f = std::fs::File::open(&doc).unwrap();
+    assert!(!scan_open(&s, f, two.len() as u64, &doc, USB).unwrap()[0].truncated);
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&outside).unwrap();
 }
 
-struct Fixed(Vec<Root>);
+struct Fixed(Arc<std::sync::Mutex<Vec<Root>>>);
+
+impl Fixed {
+    fn new(roots: Vec<Root>) -> (Self, Arc<std::sync::Mutex<Vec<Root>>>) {
+        let shared = Arc::new(std::sync::Mutex::new(roots));
+        (Self(shared.clone()), shared)
+    }
+}
 
 impl Discover for Fixed {
     async fn roots(&mut self) -> Vec<Root> {
-        self.0.clone()
+        self.0.lock().unwrap().clone()
     }
 }
 
@@ -266,14 +285,13 @@ async fn files_written_to_a_watched_volume_are_reported_once_policy_covers_it() 
         ..Default::default()
     };
     let (scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&no_usb)));
-    let task = tokio::spawn(super::watch::run(
-        sink,
-        scanner_rx,
-        Fixed(vec![Root {
-            path: root.clone(),
-            channel: USB,
-        }]),
-    ));
+    let (fixed, mounted) = Fixed::new(vec![Root {
+        path: root.clone(),
+        channel: USB,
+    }]);
+    // Made before watching starts, so the watch on it is in place.
+    std::fs::create_dir_all(root.join(".Spotlight-V100")).unwrap();
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
     let two = format!("{}\n{}", ssn(1), ssn(2));
     tokio::time::sleep(Duration::from_secs(1)).await;
     // No rule covers USB: the volume isn't watched.
@@ -296,7 +314,6 @@ async fn files_written_to_a_watched_volume_are_reported_once_policy_covers_it() 
     assert_eq!(v.channel, "usb");
 
     // Bookkeeping files and links out of the volume aren't reported.
-    std::fs::create_dir_all(root.join(".Spotlight-V100")).unwrap();
     std::fs::write(root.join(".Spotlight-V100/store.txt"), &two).unwrap();
     #[cfg(unix)]
     {
@@ -315,15 +332,17 @@ async fn files_written_to_a_watched_volume_are_reported_once_policy_covers_it() 
             .is_none()
     );
 
-    // Policy no longer covers USB: watching stops.
-    scanner.send_replace(Arc::new(Scanner::new(&no_usb)));
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The volume is gone (unmounted): watching it stops, though the policy
+    // still covers USB.
+    mounted.lock().unwrap().clear();
+    tokio::time::sleep(super::watch::DISCOVER_EVERY + Duration::from_secs(1)).await;
     std::fs::write(root.join("late.txt"), &two).unwrap();
     assert!(
         next_finding(&mut rx, Duration::from_secs(5))
             .await
             .is_none()
     );
+    drop(scanner);
 
     task.abort();
     std::fs::remove_dir_all(&root).unwrap();
@@ -338,10 +357,11 @@ async fn files_written_too_fast_to_scan_are_reported_as_a_gap() {
     let task = tokio::spawn(super::watch::run(
         sink,
         scanner_rx,
-        Fixed(vec![Root {
+        Fixed::new(vec![Root {
             path: root.clone(),
             channel: USB,
-        }]),
+        }])
+        .0,
     ));
     tokio::time::sleep(Duration::from_secs(1)).await;
     // More files at once than wait to be scanned.

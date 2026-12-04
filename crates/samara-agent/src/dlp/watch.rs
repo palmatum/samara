@@ -142,12 +142,7 @@ pub async fn run(
                 if now >= next_discover {
                     next_discover = now + DISCOVER_EVERY;
                     let current = scanner.borrow().clone();
-                    let want: Vec<Root> = discover
-                        .roots()
-                        .await
-                        .into_iter()
-                        .filter(|r| current.covers(r.channel))
-                        .collect();
+                    let want = wanted(discover.roots().await, &current);
                     watchers.retain(|path, _| {
                         let keep = want.iter().any(|r| &r.path == path);
                         if !keep {
@@ -207,6 +202,14 @@ pub async fn run(
         }
     }
     worker.abort();
+}
+
+/// The volumes found that a policy rule covers: only those are watched.
+fn wanted(found: Vec<Root>, scanner: &Scanner) -> Vec<Root> {
+    found
+        .into_iter()
+        .filter(|r| scanner.covers(r.channel))
+        .collect()
 }
 
 /// A file to scan, inside a watched volume.
@@ -305,40 +308,110 @@ fn start(
     tx: mpsc::Sender<PathBuf>,
     missed: Arc<AtomicU64>,
 ) -> notify::Result<notify::RecommendedWatcher> {
-    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        let ev = match res {
-            Ok(ev) => ev,
-            // The system lost track (its buffer overflowed, or similar).
-            Err(_) => {
-                missed.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        };
-        if ev.need_rescan() {
-            missed.fetch_add(1, Ordering::Relaxed);
-        }
-        let wrote = matches!(
-            ev.kind,
-            EventKind::Create(_)
-                | EventKind::Modify(_)
-                | EventKind::Access(AccessKind::Close(AccessMode::Write))
-        );
-        if wrote {
-            for p in ev.paths {
-                // Full: dropped here, before it costs anything, and counted.
-                if tx.try_send(p).is_err() {
-                    missed.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-    })?;
+    let mut w = notify::recommended_watcher(move |res| pass_on(res, &tx, &missed))?;
     w.watch(root, RecursiveMode::Recursive)?;
     Ok(w)
+}
+
+/// Pass on the paths a watcher event says were written; count in `missed`
+/// what can't be (the queue is full, or the system lost track).
+fn pass_on(res: notify::Result<notify::Event>, tx: &mpsc::Sender<PathBuf>, missed: &AtomicU64) {
+    let ev = match res {
+        Ok(ev) => ev,
+        // The system lost track (its buffer overflowed, or similar).
+        Err(_) => {
+            missed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    if ev.need_rescan() {
+        missed.fetch_add(1, Ordering::Relaxed);
+    }
+    let wrote = matches!(
+        ev.kind,
+        EventKind::Create(_)
+            | EventKind::Modify(_)
+            | EventKind::Access(AccessKind::Close(AccessMode::Write))
+    );
+    if wrote {
+        for p in ev.paths {
+            // Full: dropped here, before it costs anything, and counted.
+            if tx.try_send(p).is_err() {
+                missed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_watcher_cannot_pass_on_is_counted() {
+        use notify::event::{CreateKind, Flag};
+        let (tx, mut rx) = mpsc::channel(1);
+        let missed = AtomicU64::new(0);
+        let created =
+            |p: &str| notify::Event::new(EventKind::Create(CreateKind::File)).add_path(p.into());
+        pass_on(Ok(created("/v/a")), &tx, &missed);
+        assert_eq!(missed.load(Ordering::Relaxed), 0);
+        // The queue is full.
+        pass_on(Ok(created("/v/b")), &tx, &missed);
+        assert_eq!(missed.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.try_recv().unwrap(), PathBuf::from("/v/a"));
+        // The system lost track, or says to look again.
+        pass_on(Err(notify::Error::generic("overflow")), &tx, &missed);
+        pass_on(
+            Ok(notify::Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            &tx,
+            &missed,
+        );
+        assert_eq!(missed.load(Ordering::Relaxed), 3);
+        // Reads aren't writes.
+        pass_on(
+            Ok(notify::Event::new(EventKind::Access(AccessKind::Read)).add_path("/v/c".into())),
+            &tx,
+            &missed,
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_volumes_a_rule_covers_are_watched() {
+        use samara_proto::v1::{DlpRule, Policy};
+        let found = || {
+            vec![
+                Root {
+                    path: "/Volumes/A".into(),
+                    channel: "usb",
+                },
+                Root {
+                    path: "/Users/a/Dropbox".into(),
+                    channel: "cloud",
+                },
+            ]
+        };
+        let rule = |channels: &[&str]| Policy {
+            dlp_rules: vec![DlpRule {
+                id: "r".into(),
+                detectors: vec!["us_ssn".into()],
+                channels: channels.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let paths = |p: &Policy| -> Vec<PathBuf> {
+            wanted(found(), &Scanner::new(p))
+                .into_iter()
+                .map(|r| r.path)
+                .collect()
+        };
+        assert!(wanted(found(), &Scanner::default()).is_empty());
+        assert_eq!(paths(&rule(&["usb"])), [PathBuf::from("/Volumes/A")]);
+        assert_eq!(paths(&rule(&["email"])), Vec::<PathBuf>::new());
+        assert_eq!(paths(&rule(&[])).len(), 2);
+    }
 
     #[test]
     fn waiting_files_are_bounded() {

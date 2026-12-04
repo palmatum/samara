@@ -135,10 +135,7 @@ pub fn scan_open(
     path: &Path,
     channel: &str,
 ) -> Result<Vec<DlpViolation>, Skip> {
-    let mut bytes = Vec::with_capacity(size.min(MAX_READ) as usize);
-    file.take(MAX_READ)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Skip::Unreadable)?;
+    let bytes = read_at_most(file, size)?;
     let cut = size > bytes.len() as u64;
     let text = samara_dlp::extract::text(&bytes, samara_dlp::extract::Limits::default());
     let mut found = scanner.evaluate(channel, &text.text);
@@ -149,6 +146,15 @@ pub fn scan_open(
         v.skipped = text.skipped;
     }
     Ok(found)
+}
+
+/// Up to [`MAX_READ`] bytes of `file`, expected to hold `size`.
+fn read_at_most(file: File, size: u64) -> Result<Vec<u8>, Skip> {
+    let mut bytes = Vec::with_capacity(size.min(MAX_READ) as usize);
+    file.take(MAX_READ)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Skip::Unreadable)?;
+    Ok(bytes)
 }
 
 /// Open `path` for reading, with its size, only if it is a regular file

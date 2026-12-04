@@ -142,15 +142,17 @@ mod windows {
 
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, DRIVE_REMOVABLE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
-        GetLogicalDrives, OPEN_EXISTING,
+        BusType1394, BusTypeMmc, BusTypeSd, BusTypeUsb, CreateFileW, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetDriveTypeW, GetLogicalDrives, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
-        BusType1394, BusTypeMmc, BusTypeSd, BusTypeUsb, IOCTL_STORAGE_QUERY_PROPERTY,
-        PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-        StorageDeviceProperty,
+        IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
+        STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
     };
+
+    /// `GetDriveTypeW`'s answer for a removable drive.
+    const DRIVE_REMOVABLE: u32 = 2;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -211,9 +213,7 @@ mod windows {
             AdditionalParameters: [0],
         };
         // The descriptor's fixed part; the strings after it aren't needed.
-        // SAFETY: plain-data struct; all-zero is a valid value.
-        #[allow(unsafe_code)]
-        let mut desc: STORAGE_DEVICE_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let mut desc = STORAGE_DEVICE_DESCRIPTOR::default();
         let mut got = 0u32;
         // SAFETY: `h` is a valid handle; the input and output pointers
         // point at live values of the sizes given; no overlapped I/O.
@@ -302,5 +302,9 @@ mod tests {
              <key>RemovableMediaOrExternalDevice</key><false/>",
         );
         assert!(!diskutil_says_removable(&named));
+        // Entities declared in the document aren't expanded: no DTD.
+        let entity = "<?xml version=\"1.0\"?>\n<!DOCTYPE plist [<!ENTITY e \"<key>Internal</key><false/>\">]>\n\
+                      <plist version=\"1.0\"><dict>&e;<key>MountPoint</key><string>/Volumes/X</string></dict></plist>";
+        assert!(!diskutil_says_removable(entity));
     }
 }
