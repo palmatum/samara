@@ -3,6 +3,7 @@
 //! Samara endpoint agent library (the binary is a thin CLI over this).
 
 pub mod collectors;
+pub mod dlp;
 pub mod enroll;
 pub mod identity;
 pub mod posture;

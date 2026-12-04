@@ -16,7 +16,7 @@
 //! | File activity    | Filesystem minifilter driver             | Endpoint Security `NOTIFY_WRITE/RENAME/...`   |
 //! | Block (DLP/EDR)  | Minifilter pre-op callbacks              | Endpoint Security `AUTH_OPEN` / `AUTH_EXEC`   |
 //! | Network          | WFP callout driver                       | Network Extension (content filter)            |
-//! | USB / removable  | `IOCTL` + minifilter on removable volumes| DiskArbitration + ES mount events             |
+//! | USB / removable  | DLP file watch on removable drives ✔    | DLP file watch on external volumes ✔         |
 //!
 //! Beyond observing process starts, macOS needs the
 //! `com.apple.developer.endpoint-security.client` entitlement and a System
@@ -37,14 +37,19 @@ use tokio::sync::mpsc::error::TrySendError;
 
 /// Room for sign-in events, kept apart from process starts.
 pub const SIGN_IN_CAPACITY: usize = 1_000;
+/// Room for DLP findings, kept apart from both.
+pub const DLP_CAPACITY: usize = 1_000;
 
-/// Where collectors put events. Sign-ins have a lane of their own, so a
-/// user starting processes in a loop can fill the process lane but can't
-/// crowd out the failed sign-ins it might be hiding (boundary B6).
+/// Where collectors put events. Sign-ins and DLP findings have lanes of
+/// their own, so a user starting processes in a loop can fill the process
+/// lane but can't crowd out the failed sign-ins or the file copies it
+/// might be hiding, and a user writing files in a loop can't crowd out
+/// sign-ins (boundary B6).
 #[derive(Clone, Debug)]
 pub struct EventSink {
     events: mpsc::Sender<Event>,
     sign_ins: mpsc::Sender<Event>,
+    dlp: mpsc::Sender<Event>,
 }
 
 /// The uploader's end of an [`EventSink`].
@@ -52,17 +57,24 @@ pub struct EventSink {
 pub struct EventQueue {
     events: mpsc::Receiver<Event>,
     sign_ins: mpsc::Receiver<Event>,
+    dlp: mpsc::Receiver<Event>,
 }
 
 /// A sink and queue with room for `capacity` events besides sign-ins.
 pub fn queue(capacity: usize) -> (EventSink, EventQueue) {
     let (events, events_rx) = mpsc::channel(capacity);
     let (sign_ins, sign_ins_rx) = mpsc::channel(SIGN_IN_CAPACITY);
+    let (dlp, dlp_rx) = mpsc::channel(DLP_CAPACITY);
     (
-        EventSink { events, sign_ins },
+        EventSink {
+            events,
+            sign_ins,
+            dlp,
+        },
         EventQueue {
             events: events_rx,
             sign_ins: sign_ins_rx,
+            dlp: dlp_rx,
         },
     )
 }
@@ -80,6 +92,7 @@ impl EventSink {
     fn lane(&self, ev: &Event) -> &mpsc::Sender<Event> {
         match ev.kind {
             Some(event::Kind::Session(_)) => &self.sign_ins,
+            Some(event::Kind::DlpViolation(_)) => &self.dlp,
             _ => &self.events,
         }
     }
@@ -102,19 +115,22 @@ impl EventSink {
 }
 
 impl EventQueue {
-    /// The next queued event, sign-ins first.
+    /// The next queued event: sign-ins, then DLP findings, then the rest.
     pub fn try_recv(&mut self) -> Option<Event> {
         self.sign_ins
             .try_recv()
+            .or_else(|_| self.dlp.try_recv())
             .or_else(|_| self.events.try_recv())
             .ok()
     }
 
-    /// Wait for the next event, sign-ins first; `None` once every sink is gone.
+    /// Wait for the next event, in the same order; `None` once every sink
+    /// is gone.
     pub async fn recv(&mut self) -> Option<Event> {
         tokio::select! {
             biased;
             Some(ev) = self.sign_ins.recv() => Some(ev),
+            Some(ev) = self.dlp.recv() => Some(ev),
             ev = self.events.recv() => ev,
         }
     }
@@ -129,13 +145,19 @@ impl EventQueue {
         self.sign_ins.len()
     }
 
+    /// Queued DLP findings.
+    pub fn dlp(&self) -> usize {
+        self.dlp.len()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty() && self.sign_ins.is_empty()
+        self.events.is_empty() && self.sign_ins.is_empty() && self.dlp.is_empty()
     }
 
     pub fn close(&mut self) {
         self.events.close();
         self.sign_ins.close();
+        self.dlp.close();
     }
 }
 
@@ -149,6 +171,42 @@ mod tests {
             kind: Some(event::Kind::Session(SessionEvent::default())),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn dlp_findings_have_their_own_lane() {
+        let dlp = || Event {
+            kind: Some(event::Kind::DlpViolation(Default::default())),
+            ..Default::default()
+        };
+        let (tx, mut rx) = queue(10);
+        while tx.try_send(Event::default()).is_ok() {}
+        while tx.try_send(session()).is_ok() {}
+        // Processes and sign-ins are full; findings still fit.
+        for _ in 0..DLP_CAPACITY {
+            tx.try_send(dlp()).unwrap();
+        }
+        assert_eq!(tx.try_send(dlp()), Err(Refused::Full));
+        assert_eq!(rx.dlp(), DLP_CAPACITY);
+        // And a flood of findings doesn't take the sign-ins' room.
+        let (tx, mut rx2) = queue(10);
+        while tx.try_send(dlp()).is_ok() {}
+        tx.try_send(session()).unwrap();
+        assert!(matches!(
+            rx2.try_recv().unwrap().kind,
+            Some(event::Kind::Session(_))
+        ));
+        // Sign-ins go up first, then findings, then the rest.
+        for _ in 0..SIGN_IN_CAPACITY {
+            assert!(matches!(
+                rx.try_recv().unwrap().kind,
+                Some(event::Kind::Session(_))
+            ));
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap().kind,
+            Some(event::Kind::DlpViolation(_))
+        ));
     }
 
     #[test]

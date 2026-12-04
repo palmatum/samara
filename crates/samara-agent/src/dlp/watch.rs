@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Samara contributors
+//! Watching volumes for files written to them, and scanning each once it
+//! has been quiet for [`QUIET`].
+//!
+//! Volumes are looked for every [`DISCOVER_EVERY`], and watched only while
+//! a policy rule covers their channel. Everything is bounded, so a user
+//! writing files in a loop can slow scanning down but not grow the agent:
+//! - at most [`MAX_PENDING`] files wait to be scanned; the rest are
+//!   dropped and counted;
+//! - a file is scanned again only when its size or modification time
+//!   changes, remembered for [`MAX_SEEN`] files;
+//! - files are scanned one at a time, off the async threads, by a worker
+//!   of their own, so watching never waits on a scan.
+//!
+//! A file written but not scanned (too many at once, or the system's own
+//! notice that it lost track) is a gap: the agent reports how many as a
+//! finding with no matches and `unscanned` set, and the server alerts on
+//! it, so a copy can't be hidden by flooding the volume unnoticed.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use notify::event::{AccessKind, AccessMode, EventKind};
+use notify::{RecursiveMode, Watcher};
+use samara_proto::v1::{Action, DlpViolation, Event, Severity, event};
+use tokio::sync::{mpsc, watch};
+use tracing::{info, warn};
+
+use super::{Scanner, volumes};
+use crate::collectors::EventSink;
+
+/// How long a file must go unwritten before it is scanned.
+pub const QUIET: Duration = Duration::from_secs(2);
+/// How often mounted volumes are looked for.
+pub const DISCOVER_EVERY: Duration = Duration::from_secs(5);
+/// Files waiting to be scanned.
+pub const MAX_PENDING: usize = 10_000;
+/// Files whose last scanned size and time are remembered.
+pub const MAX_SEEN: usize = 100_000;
+/// Files handed to the scan worker and not yet taken; the rest wait.
+const SCAN_QUEUE: usize = 64;
+
+/// A volume to watch, and the channel files written to it leave by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub path: PathBuf,
+    pub channel: &'static str,
+}
+
+/// Where the volumes to watch come from.
+pub trait Discover: Send {
+    fn roots(&mut self) -> impl Future<Output = Vec<Root>> + Send;
+}
+
+/// Removable drives, as the USB channel.
+#[derive(Default)]
+pub struct Removable(volumes::Cache);
+
+impl Discover for Removable {
+    async fn roots(&mut self) -> Vec<Root> {
+        volumes::removable(&mut self.0)
+            .await
+            .into_iter()
+            .map(|path| Root {
+                path,
+                channel: super::USB,
+            })
+            .collect()
+    }
+}
+
+/// Names never scanned: the file systems' own bookkeeping, and lock and
+/// metadata files that hold no document text.
+fn ignored(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return true;
+    };
+    let mut parts = rel.components().peekable();
+    if let Some(first) = parts.peek() {
+        let first = first.as_os_str().to_string_lossy();
+        if [
+            ".Spotlight-V100",
+            ".fseventsd",
+            ".Trashes",
+            ".TemporaryItems",
+            "System Volume Information",
+            "$RECYCLE.BIN",
+        ]
+        .iter()
+        .any(|n| first.eq_ignore_ascii_case(n))
+        {
+            return true;
+        }
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    name.starts_with("._") || name.starts_with("~$") || name == ".DS_Store"
+}
+
+/// Watch what `discover` finds while the policy covers it, and report what
+/// files written there contain. Returns when the agent shuts down.
+pub async fn run(
+    sink: EventSink,
+    mut scanner: watch::Receiver<Arc<Scanner>>,
+    mut discover: impl Discover,
+) {
+    let (tx, mut written) = mpsc::channel::<PathBuf>(MAX_PENDING);
+    let missed = Arc::new(AtomicU64::new(0));
+    let (jobs, jobs_rx) = mpsc::channel::<Job>(SCAN_QUEUE);
+    let worker = tokio::spawn(scan(sink.clone(), scanner.clone(), jobs_rx));
+    let mut watchers: HashMap<PathBuf, (notify::RecommendedWatcher, &'static str)> = HashMap::new();
+    let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_discover = Instant::now();
+    loop {
+        tokio::select! {
+            p = written.recv() => {
+                let Some(p) = p else { break };
+                if !queue_file(&mut pending, p, Instant::now()) {
+                    missed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            changed = scanner.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                next_discover = Instant::now();
+            }
+            _ = tick.tick() => {
+                if sink.is_closed() || worker.is_finished() {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= next_discover {
+                    next_discover = now + DISCOVER_EVERY;
+                    let current = scanner.borrow().clone();
+                    let want = wanted(discover.roots().await, &current);
+                    watchers.retain(|path, _| {
+                        let keep = want.iter().any(|r| &r.path == path);
+                        if !keep {
+                            info!(volume = %path.display(), "no longer watching for DLP");
+                        }
+                        keep
+                    });
+                    for r in want {
+                        if watchers.contains_key(&r.path) {
+                            continue;
+                        }
+                        match start(&r.path, tx.clone(), missed.clone()) {
+                            Ok(w) => {
+                                info!(volume = %r.path.display(), channel = r.channel, "watching for DLP");
+                                watchers.insert(r.path, (w, r.channel));
+                            }
+                            Err(e) => warn!(volume = %r.path.display(), "can't watch for DLP: {e}"),
+                        }
+                    }
+                    let n = missed.swap(0, Ordering::Relaxed);
+                    if n > 0 {
+                        warn!(files = n, "files written to watched volumes weren't scanned");
+                        if sink.send(gap(&watchers, n)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let due: Vec<PathBuf> = pending
+                    .iter()
+                    .filter(|(_, t)| now.duration_since(**t) >= QUIET)
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                for path in due {
+                    let Some((root, channel)) = watchers
+                        .iter()
+                        .filter(|(r, _)| path.starts_with(r))
+                        .max_by_key(|(r, _)| r.as_os_str().len())
+                        .map(|(r, (_, c))| (r.clone(), *c))
+                    else {
+                        pending.remove(&path);
+                        continue;
+                    };
+                    if ignored(&root, &path) {
+                        pending.remove(&path);
+                        continue;
+                    }
+                    match jobs.try_send(Job { root, path: path.clone(), channel }) {
+                        Ok(()) => {
+                            pending.remove(&path);
+                        }
+                        // The worker is busy: the rest wait for the next tick.
+                        Err(mpsc::error::TrySendError::Full(_)) => break,
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
+                    }
+                }
+            }
+        }
+    }
+    worker.abort();
+}
+
+/// The volumes found that a policy rule covers: only those are watched.
+fn wanted(found: Vec<Root>, scanner: &Scanner) -> Vec<Root> {
+    found
+        .into_iter()
+        .filter(|r| scanner.covers(r.channel))
+        .collect()
+}
+
+/// A file to scan, inside a watched volume.
+struct Job {
+    root: PathBuf,
+    path: PathBuf,
+    channel: &'static str,
+}
+
+/// The report of `n` files written to the watched volumes and not scanned.
+fn gap(watchers: &HashMap<PathBuf, (notify::RecommendedWatcher, &'static str)>, n: u64) -> Event {
+    let mut volumes: Vec<String> = watchers.keys().map(|p| p.display().to_string()).collect();
+    volumes.sort();
+    let channel = watchers.values().next().map_or(super::USB, |(_, c)| *c);
+    Event {
+        id: uuid::Uuid::new_v4().to_string(),
+        timestamp_ms: samara_common::now_ms(),
+        severity: Severity::Medium as i32,
+        kind: Some(event::Kind::DlpViolation(DlpViolation {
+            channel: channel.to_string(),
+            resource: volumes.join(", "),
+            action_taken: Action::Audit as i32,
+            unscanned: n,
+            ..Default::default()
+        })),
+    }
+}
+
+/// Scan the files handed over, each once per size and modification time,
+/// and report what they contain.
+async fn scan(
+    sink: EventSink,
+    scanner: watch::Receiver<Arc<Scanner>>,
+    mut jobs: mpsc::Receiver<Job>,
+) {
+    let mut seen: HashMap<PathBuf, (u64, Option<SystemTime>)> = HashMap::new();
+    while let Some(Job {
+        root,
+        path,
+        channel,
+    }) = jobs.recv().await
+    {
+        let p = path.clone();
+        // Opened without following links (`open_inside`); what's opened is
+        // what's checked and scanned.
+        let opened = tokio::task::spawn_blocking(move || {
+            let (file, size) = super::open_inside(&root, &p)?;
+            let modified = file.metadata().ok().and_then(|m| m.modified().ok());
+            Ok::<_, super::Skip>((file, size, modified))
+        })
+        .await;
+        let Ok(Ok((file, size, modified))) = opened else {
+            continue;
+        };
+        let key = (size, modified);
+        if seen.get(&path) == Some(&key) {
+            continue;
+        }
+        if seen.len() >= MAX_SEEN {
+            seen.clear();
+        }
+        seen.insert(path.clone(), key);
+        let current = scanner.borrow().clone();
+        let found = tokio::task::spawn_blocking(move || {
+            super::scan_open(&current, file, size, &path, channel)
+        })
+        .await;
+        for v in found.into_iter().flatten().flatten() {
+            let ev = Event {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp_ms: samara_common::now_ms(),
+                severity: Severity::Info as i32,
+                kind: Some(event::Kind::DlpViolation(v)),
+            };
+            if sink.send(ev).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Note that `path` was written at `now`; false if it can't wait (too
+/// many files are waiting already). A file already waiting waits longer.
+fn queue_file(pending: &mut HashMap<PathBuf, Instant>, path: PathBuf, now: Instant) -> bool {
+    if pending.len() >= MAX_PENDING && !pending.contains_key(&path) {
+        return false;
+    }
+    pending.insert(path, now);
+    true
+}
+
+/// A recursive watcher on `root` that passes on the paths written, and
+/// counts in `missed` what it couldn't.
+fn start(
+    root: &Path,
+    tx: mpsc::Sender<PathBuf>,
+    missed: Arc<AtomicU64>,
+) -> notify::Result<notify::RecommendedWatcher> {
+    let mut w = notify::recommended_watcher(move |res| pass_on(res, &tx, &missed))?;
+    w.watch(root, RecursiveMode::Recursive)?;
+    Ok(w)
+}
+
+/// Pass on the paths a watcher event says were written; count in `missed`
+/// what can't be (the queue is full, or the system lost track).
+fn pass_on(res: notify::Result<notify::Event>, tx: &mpsc::Sender<PathBuf>, missed: &AtomicU64) {
+    let ev = match res {
+        Ok(ev) => ev,
+        // The system lost track (its buffer overflowed, or similar).
+        Err(_) => {
+            missed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    if ev.need_rescan() {
+        missed.fetch_add(1, Ordering::Relaxed);
+    }
+    let wrote = matches!(
+        ev.kind,
+        EventKind::Create(_)
+            | EventKind::Modify(_)
+            | EventKind::Access(AccessKind::Close(AccessMode::Write))
+    );
+    if wrote {
+        for p in ev.paths {
+            // Full: dropped here, before it costs anything, and counted.
+            if tx.try_send(p).is_err() {
+                missed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_watcher_cannot_pass_on_is_counted() {
+        use notify::event::{CreateKind, Flag};
+        let (tx, mut rx) = mpsc::channel(1);
+        let missed = AtomicU64::new(0);
+        let created =
+            |p: &str| notify::Event::new(EventKind::Create(CreateKind::File)).add_path(p.into());
+        pass_on(Ok(created("/v/a")), &tx, &missed);
+        assert_eq!(missed.load(Ordering::Relaxed), 0);
+        // The queue is full.
+        pass_on(Ok(created("/v/b")), &tx, &missed);
+        assert_eq!(missed.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.try_recv().unwrap(), PathBuf::from("/v/a"));
+        // The system lost track, or says to look again.
+        pass_on(Err(notify::Error::generic("overflow")), &tx, &missed);
+        pass_on(
+            Ok(notify::Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            &tx,
+            &missed,
+        );
+        assert_eq!(missed.load(Ordering::Relaxed), 3);
+        // Reads aren't writes.
+        pass_on(
+            Ok(notify::Event::new(EventKind::Access(AccessKind::Read)).add_path("/v/c".into())),
+            &tx,
+            &missed,
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_volumes_a_rule_covers_are_watched() {
+        use samara_proto::v1::{DlpRule, Policy};
+        let found = || {
+            vec![
+                Root {
+                    path: "/Volumes/A".into(),
+                    channel: "usb",
+                },
+                Root {
+                    path: "/Users/a/Dropbox".into(),
+                    channel: "cloud",
+                },
+            ]
+        };
+        let rule = |channels: &[&str]| Policy {
+            dlp_rules: vec![DlpRule {
+                id: "r".into(),
+                detectors: vec!["us_ssn".into()],
+                channels: channels.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let paths = |p: &Policy| -> Vec<PathBuf> {
+            wanted(found(), &Scanner::new(p))
+                .into_iter()
+                .map(|r| r.path)
+                .collect()
+        };
+        assert!(wanted(found(), &Scanner::default()).is_empty());
+        assert_eq!(paths(&rule(&["usb"])), [PathBuf::from("/Volumes/A")]);
+        assert_eq!(paths(&rule(&["email"])), Vec::<PathBuf>::new());
+        assert_eq!(paths(&rule(&[])).len(), 2);
+    }
+
+    #[test]
+    fn waiting_files_are_bounded() {
+        let mut pending = HashMap::new();
+        let t0 = Instant::now();
+        for i in 0..MAX_PENDING {
+            assert!(queue_file(
+                &mut pending,
+                PathBuf::from(format!("/v/{i}")),
+                t0
+            ));
+        }
+        assert!(!queue_file(&mut pending, PathBuf::from("/v/more"), t0));
+        assert_eq!(pending.len(), MAX_PENDING);
+        // One already waiting is still noted, and waits from its last write.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(queue_file(&mut pending, PathBuf::from("/v/7"), t1));
+        assert_eq!(pending[Path::new("/v/7")], t1);
+    }
+
+    #[test]
+    fn bookkeeping_files_are_ignored() {
+        let root = Path::new("/Volumes/STICK");
+        for p in [
+            "/Volumes/STICK/.Spotlight-V100/Store-V2/x",
+            "/Volumes/STICK/.fseventsd/0001",
+            "/Volumes/STICK/system volume information/IndexerVolumeGuid",
+            "/Volumes/STICK/docs/._report.docx",
+            "/Volumes/STICK/docs/~$report.docx",
+            "/Volumes/STICK/.DS_Store",
+            "/Users/alice/elsewhere.txt",
+        ] {
+            assert!(ignored(root, Path::new(p)), "{p}");
+        }
+        for p in [
+            "/Volumes/STICK/report.docx",
+            "/Volumes/STICK/docs/.Spotlight-V100/inside-a-folder.txt",
+            "/Volumes/STICK/.hidden-but-mine.txt",
+        ] {
+            assert!(!ignored(root, Path::new(p)), "{p}");
+        }
+    }
+}

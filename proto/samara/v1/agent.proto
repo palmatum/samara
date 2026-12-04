@@ -257,6 +257,10 @@ message DlpViolation {
   uint32 skipped = 7;
   // Size of the content in bytes.
   uint64 size = 8;
+  // Not a finding but a gap: this many files were written to `resource`
+  // (the volumes watched) and couldn't be scanned, because too many were
+  // written at once or the system lost track. Set only with no matches.
+  uint64 unscanned = 9;
 }
 
 // Device posture: security configuration of the endpoint, as observed by

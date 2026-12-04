@@ -282,6 +282,23 @@ impl AgentService for AgentApi {
                         }
                     }
                 }
+                // Not a finding: files the agent couldn't scan. It always
+                // alerts, whatever the policy, and isn't stored as a finding.
+                Some(event::Kind::DlpViolation(mut d))
+                    if d.matches.is_empty() && d.unscanned > 0 =>
+                {
+                    let f = dlp::Finding::from_report(&d, ev.timestamp_ms, received_ms);
+                    d.channel = f.channel;
+                    let k = event::Kind::DlpViolation(d);
+                    for h in engine.evaluate(&k) {
+                        if hits.len() < MAX_HITS_PER_STREAM {
+                            hits.push(h);
+                        } else {
+                            dropped_hits += 1;
+                        }
+                    }
+                    format!("{k:?}")
+                }
                 Some(event::Kind::DlpViolation(mut d)) => {
                     let mut f = dlp::Finding::from_report(&d, ev.timestamp_ms, received_ms);
                     let summary = f.summary();

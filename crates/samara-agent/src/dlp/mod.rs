@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Samara contributors
+//! Data loss prevention on the device: files leaving it through a channel
+//! (removable drives first) are scanned against the organization's DLP
+//! policy, and what matches is reported as a [`DlpViolation`].
+//!
+//! The agent runs privileged and the files are the user's (boundary B6,
+//! B8), so a file is read only if it is a regular file inside the watched
+//! volume, reached without following any link ([`open_inside`]), and only
+//! up to [`MAX_READ`] bytes;
+//! extraction has its own limits (`samara_dlp::extract`). Only masked
+//! samples leave the device. Agents can't warn or block yet, so every
+//! finding is reported as audited, and the server decides whether it
+//! alerts (docs/dlp.md).
+
+pub mod volumes;
+pub mod watch;
+
+use std::fs::File;
+use std::io::Read;
+use std::path::{Component, Path};
+
+use samara_dlp::{CustomDetector, Engine};
+use samara_proto::v1::{Action, DlpMatch, DlpRule, DlpViolation, Policy};
+
+/// Bytes read from one file; beyond that the finding says `truncated`.
+pub const MAX_READ: u64 = 64 << 20;
+
+/// Channel names, as in the policy (docs/dlp.md).
+pub const USB: &str = "usb";
+
+/// The organization's DLP policy, ready to scan with.
+#[derive(Debug, Default)]
+pub struct Scanner {
+    engine: Engine,
+    rules: Vec<DlpRule>,
+}
+
+impl Scanner {
+    /// Built from the policy the server sent. The server validated it; a
+    /// classifier that still doesn't compile here is left out, and so are
+    /// rules' references to it.
+    pub fn new(policy: &Policy) -> Self {
+        let custom: Vec<CustomDetector> = policy
+            .dlp_classifiers
+            .iter()
+            .filter_map(|c| CustomDetector::new(&c.id, &c.name, &c.pattern, c.secret).ok())
+            .collect();
+        let builtin = policy
+            .dlp_rules
+            .iter()
+            .flat_map(|r| r.detectors.iter())
+            .filter(|d| samara_dlp::detector(d).is_some())
+            .map(String::as_str);
+        let (engine, _) = Engine::new(builtin, custom);
+        Self {
+            engine,
+            rules: policy.dlp_rules.clone(),
+        }
+    }
+
+    /// Whether any rule looks at `channel`.
+    pub fn covers(&self, channel: &str) -> bool {
+        self.rules.iter().any(|r| applies(r, channel))
+    }
+
+    /// The violations in `text` on `channel`: one per rule whose
+    /// classifiers matched at least `min_matches` times in all.
+    pub fn evaluate(&self, channel: &str, text: &[u8]) -> Vec<DlpViolation> {
+        if !self.covers(channel) || self.engine.is_empty() {
+            return vec![];
+        }
+        let found = self.engine.scan(text);
+        let mut out = vec![];
+        for rule in self.rules.iter().filter(|r| applies(r, channel)) {
+            let matches: Vec<DlpMatch> = found
+                .iter()
+                .filter(|f| rule.detectors.contains(&f.detector))
+                .map(|f| DlpMatch {
+                    rule_id: rule.id.clone(),
+                    detector: f.detector.clone(),
+                    count: f.count,
+                    samples: f.samples.clone(),
+                    capped: f.capped,
+                    ..Default::default()
+                })
+                .collect();
+            let total: u64 = matches.iter().map(|m| u64::from(m.count)).sum();
+            if matches.is_empty() || total < u64::from(rule.min_matches.max(1)) {
+                continue;
+            }
+            out.push(DlpViolation {
+                channel: channel.to_string(),
+                matches,
+                action_taken: Action::Audit as i32,
+                ..Default::default()
+            });
+        }
+        out
+    }
+}
+
+fn applies(rule: &DlpRule, channel: &str) -> bool {
+    rule.channels.is_empty() || rule.channels.iter().any(|c| c == channel)
+}
+
+/// Why a file wasn't scanned.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// Not a regular file: a link, directory, pipe or device.
+    NotAFile,
+    /// It resolves outside the volume being watched.
+    Outside,
+    /// Gone, or unreadable.
+    Unreadable,
+}
+
+/// Scan the file at `path`, inside the watched volume `root`, as data
+/// leaving through `channel`.
+pub fn scan_file(
+    scanner: &Scanner,
+    root: &Path,
+    path: &Path,
+    channel: &str,
+) -> Result<Vec<DlpViolation>, Skip> {
+    let (file, size) = open_inside(root, path)?;
+    scan_open(scanner, file, size, path, channel)
+}
+
+/// Scan an opened file of `size` bytes, named `path`.
+pub fn scan_open(
+    scanner: &Scanner,
+    file: File,
+    size: u64,
+    path: &Path,
+    channel: &str,
+) -> Result<Vec<DlpViolation>, Skip> {
+    let bytes = read_at_most(file, size)?;
+    let cut = size > bytes.len() as u64;
+    let text = samara_dlp::extract::text(&bytes, samara_dlp::extract::Limits::default());
+    let mut found = scanner.evaluate(channel, &text.text);
+    for v in &mut found {
+        v.resource = path.display().to_string();
+        v.size = size;
+        v.truncated = cut || text.truncated;
+        v.skipped = text.skipped;
+    }
+    Ok(found)
+}
+
+/// Up to [`MAX_READ`] bytes of `file`, expected to hold `size`.
+fn read_at_most(file: File, size: u64) -> Result<Vec<u8>, Skip> {
+    let mut bytes = Vec::with_capacity(size.min(MAX_READ) as usize);
+    file.take(MAX_READ)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Skip::Unreadable)?;
+    Ok(bytes)
+}
+
+/// Open `path` for reading, with its size, only if it is a regular file
+/// inside `root` reached without following a link anywhere on the way.
+///
+/// The path is never resolved as a whole (that would follow links, and on
+/// Windows a link to a network share would sign the device in to it). It
+/// is walked from `root` one name at a time instead, refusing any name that
+/// is a link, so a directory swapped for a link between the write and the
+/// scan can't lead the read elsewhere.
+pub fn open_inside(root: &Path, path: &Path) -> Result<(File, u64), Skip> {
+    let rel = path.strip_prefix(root).map_err(|_| Skip::Outside)?;
+    let mut names = vec![];
+    for c in rel.components() {
+        match c {
+            Component::Normal(n) => names.push(n),
+            _ => return Err(Skip::Outside),
+        }
+    }
+    let Some((last, dirs)) = names.split_last() else {
+        return Err(Skip::NotAFile);
+    };
+    let (file, device) = walk::open(root, dirs, last)?;
+    let size = checked(&file, device)?;
+    Ok((file, size))
+}
+
+/// The size of the opened `file` if it is a regular file (and, on Unix, on
+/// `device`, the volume's).
+fn checked(file: &File, device: Option<u64>) -> Result<u64, Skip> {
+    // What was opened, not what the path named a moment ago.
+    let meta = file.metadata().map_err(|_| Skip::Unreadable)?;
+    if !meta.is_file() {
+        return Err(Skip::NotAFile);
+    }
+    #[cfg(unix)]
+    {
+        // Something mounted inside the volume is another disk.
+        use std::os::unix::fs::MetadataExt;
+        if device.is_some_and(|d| d != meta.dev()) {
+            return Err(Skip::Outside);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = device;
+        if meta.file_attributes() & walk::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Skip::NotAFile);
+        }
+    }
+    Ok(meta.len())
+}
+
+#[cfg(unix)]
+mod walk {
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+
+    use super::Skip;
+
+    /// Never follow a link; don't wait on a pipe or take a terminal.
+    const FLAGS: i32 =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+
+    /// Open `root/dirs.../last`, each name relative to the directory before
+    /// it; with the volume's device.
+    pub fn open(root: &Path, dirs: &[&OsStr], last: &OsStr) -> Result<(File, Option<u64>), Skip> {
+        // The volume itself was found by the agent, not named by the user.
+        let top = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(root)
+            .map_err(|_| Skip::Unreadable)?;
+        let device = top.metadata().map_err(|_| Skip::Unreadable)?.dev();
+        let mut dir = OwnedFd::from(top);
+        for d in dirs {
+            dir = at(&dir, d, FLAGS | libc::O_DIRECTORY).map_err(|e| match e.raw_os_error() {
+                // A link (or a file) where a directory was.
+                Some(libc::ELOOP | libc::ENOTDIR) => Skip::Outside,
+                _ => Skip::Unreadable,
+            })?;
+        }
+        let file = at(&dir, last, FLAGS).map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                Skip::NotAFile
+            } else {
+                Skip::Unreadable
+            }
+        })?;
+        Ok((File::from(file), Some(device)))
+    }
+
+    pub(super) fn at(dir: &OwnedFd, name: &OsStr, flags: i32) -> io::Result<OwnedFd> {
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated
+        // string, both alive for the call.
+        #[allow(unsafe_code)]
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened and nothing else owns it.
+        #[allow(unsafe_code)]
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(windows)]
+mod walk {
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    use super::Skip;
+
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    /// The link itself, never its target.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+
+    /// Open `root\dirs...\last`. Each directory on the way is opened
+    /// (as itself, if it is a link), refused if it is a link, and held open
+    /// without sharing delete until the file is open: while held it can't
+    /// be renamed, deleted or replaced, so the next name is looked up in
+    /// the directory that was checked.
+    pub fn open(root: &Path, dirs: &[&OsStr], last: &OsStr) -> Result<(File, Option<u64>), Skip> {
+        let top = dir(root)?;
+        let mut held = vec![];
+        let mut at = root.to_path_buf();
+        for d in dirs {
+            at.push(d);
+            held.push(dir(&at)?);
+        }
+        at.push(last);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            // The user's own programs can still write or delete the file.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            // Backup semantics: a directory opens too, and is then refused
+            // as not a file.
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&at)
+            .map_err(|_| Skip::Unreadable)?;
+        // And where it really is: inside the volume, whatever happened to
+        // the directories on the way.
+        match (final_path(&top), final_path(&file)) {
+            (Some(r), Some(f)) if f.starts_with(&r) => {}
+            (Some(_), Some(_)) => return Err(Skip::Outside),
+            _ => return Err(Skip::Unreadable),
+        }
+        drop(held);
+        Ok((file, None))
+    }
+
+    fn dir(p: &Path) -> Result<File, Skip> {
+        let d = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(p)
+            .map_err(|_| Skip::Unreadable)?;
+        let meta = d.metadata().map_err(|_| Skip::Unreadable)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+            return Err(Skip::Outside);
+        }
+        Ok(d)
+    }
+
+    /// The path Windows has for an open file, e.g. `\\?\E:\docs\a.txt`.
+    fn final_path(f: &File) -> Option<PathBuf> {
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: the handle is open while `f` lives; `buf` has room for
+            // `buf.len()` UTF-16 units. Flags 0: normalized, with the drive
+            // letter.
+            #[allow(unsafe_code)]
+            let n = unsafe {
+                GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+            } as usize;
+            if n == 0 || n > 32_768 {
+                return None;
+            }
+            if n < buf.len() {
+                return Some(PathBuf::from(OsString::from_wide(&buf[..n])));
+            }
+            buf.resize(n + 1, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
