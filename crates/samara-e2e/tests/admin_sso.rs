@@ -444,6 +444,13 @@ async fn roles_gate_every_mutation() {
             200,
         ),
         (
+            "PUT",
+            format!("/api/v1/orgs/{o}/settings"),
+            Some(json!({"agent_url": null})),
+            Role::Owner,
+            200,
+        ),
+        (
             "POST",
             format!("/api/v1/orgs/{o}/agents/{agent_id}/revoke"),
             None,
@@ -460,6 +467,7 @@ async fn roles_gate_every_mutation() {
         format!("/api/v1/orgs/{o}/policy"),
         format!("/api/v1/orgs/{o}/compliance"),
         format!("/api/v1/orgs/{o}/detections"),
+        format!("/api/v1/orgs/{o}/settings"),
         format!("/api/v1/orgs/{o}/agents/{agent_id}/compliance"),
     ];
     // No posture reported yet: the handler's 404, past the gate.
@@ -545,6 +553,7 @@ async fn scoped_admins_see_and_change_only_their_orgs() {
         format!("/api/v1/orgs/{other}/events"),
         format!("/api/v1/orgs/{other}/alerts"),
         format!("/api/v1/orgs/{other}/enrollment-tokens"),
+        format!("/api/v1/orgs/{other}/settings"),
     ] {
         assert_eq!(
             s.get(&server, &path).await.status,

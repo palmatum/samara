@@ -108,6 +108,11 @@ impl Pki {
         }))
     }
 
+    /// The names in the server certificate, for display.
+    pub fn server_names(&self) -> Result<Vec<String>> {
+        names_in(&self.server_cert_pem)
+    }
+
     /// Server TLS chain: leaf, intermediate, root. The root is included so a
     /// bootstrapping agent can match it against its enrollment pin.
     pub fn server_chain_pem(&self) -> String {

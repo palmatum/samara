@@ -56,6 +56,8 @@
         aria-controls="tab-policies" hidden>Policies</button>
       <button id="tabbtn-audit" type="button" role="tab" data-tab="audit"
         aria-controls="tab-audit">Audit log</button>
+      <button id="tabbtn-settings" type="button" role="tab" data-tab="settings"
+        aria-controls="tab-settings">Settings</button>
     </nav>
 
     <div id="tab-devices" role="tabpanel" aria-labelledby="tabbtn-devices">
@@ -105,11 +107,42 @@
         <input id="enroll-uses" type="number" min="1" max="10000" placeholder="unlimited">
         <button id="enroll-create" type="button">New enrollment URL</button>
       </div>
+      <p class="muted">Devices enroll by connecting to <span id="enroll-address"></span>
+        (set in Settings).</p>
       <div id="enroll-result" hidden>
         <p class="muted">Shown once. Anyone with this URL can enroll a device into this
-          organization until it expires or is revoked.</p>
+          organization until it expires or is revoked. Copy it now, and don't send it by
+          email or chat.</p>
         <input id="enroll-url" class="url" type="text" readonly autocomplete="off"
           spellcheck="false" aria-label="Enrollment URL">
+        <h3>Enroll a device with it</h3>
+        <p>Copy the <code>samara-agent</code> program onto the device, then run the steps
+          for its platform. When asked, paste the URL and press Enter: reading it this way
+          keeps it out of the shell's saved commands and the process list. The device
+          appears under Devices within a minute.</p>
+        <h4>macOS</h4>
+        <ol>
+          <li>Put the program at <code>/Library/Samara/samara-agent</code>, owned by root.</li>
+          <li>In Terminal: <code>sudo /Library/Samara/samara-agent enroll -</code>, then paste
+            the URL and press Enter.</li>
+          <li>Give <code>samara-agent</code> Full Disk Access (System Settings, Privacy &amp;
+            Security, or an MDM privacy profile) so it can see programs starting.</li>
+          <li>Keep it running as root: <code>sudo /Library/Samara/samara-agent run</code>.
+            An installer that does this for you is planned.</li>
+        </ol>
+        <h4>Windows</h4>
+        <ol>
+          <li>Put the program at <code>C:\Program Files\Samara\samara-agent.exe</code>.</li>
+          <li>In PowerShell, run as Administrator:
+            <code>&amp; "C:\Program Files\Samara\samara-agent.exe" enroll -</code>, then
+            paste the URL and press Enter.</li>
+          <li>Keep it running as SYSTEM: <code>samara-agent.exe run</code>, for example from
+            a scheduled task. An installer that does this for you is planned.</li>
+        </ol>
+        <p class="muted">Many devices at once: give your device management tool the URL in
+          the <code>SAMARA_ENROLL_URL</code> environment variable and run
+          <code>samara-agent enroll</code>. Make the URL valid for the rollout, with
+          unlimited uses, then revoke it below.</p>
       </div>
       <table id="tokens">
         <thead><tr>
@@ -267,6 +300,26 @@
           <button id="detections-save" type="button">Save</button>
         </p>
         <p id="detections-msg" role="status"></p>
+      </section>
+    </div>
+
+    <div id="tab-settings" role="tabpanel" aria-labelledby="tabbtn-settings" hidden>
+      <h2>Settings</h2>
+      <section id="settings">
+        <h3>Agent address</h3>
+        <p class="muted">Where this organization's enrollment URLs send devices: the address
+          devices use to reach this server's agent port. It can differ from the address of
+          this console. Leave it empty to use the server's own
+          (<span id="set-default"></span>). It must be a name in the server's certificate:
+          <span id="set-names"></span>. Devices already enrolled keep the address they
+          enrolled with.</p>
+        <div class="controls">
+          <label for="set-agent-url">Agent address</label>
+          <input id="set-agent-url" class="url" type="text" autocomplete="off"
+            spellcheck="false">
+          <button id="set-save" type="button" hidden>Save</button>
+        </div>
+        <p id="set-msg" class="muted" role="status"></p>
       </section>
     </div>
 

@@ -247,7 +247,7 @@ scoped to one organization reaching another.
   `operator` (enrollment tokens, acknowledging and resolving alerts,
   revoking agents), `policy_admin` (policy, compliance and detection
   rules), `owner` (creating
-  organizations). Owners are always global; other roles may be limited to
+  organizations, and an organization's agent address). Owners are always global; other roles may be limited to
   organization ids with `orgs`. An organization outside the admin's scope
   answers 404 like an unknown one, and the organization list is filtered.
   `GET /baselines` (the compiled-in framework starter rulesets,
@@ -255,6 +255,17 @@ scoped to one organization reaching another.
   data and has no write route. Reading one changes nothing. A baseline
   reaches an organization only when a policy admin saves the forms through
   the usual validated PUTs.
+- **Per-org agent address** (`/orgs/{org}/settings`, owner to change,
+  viewer to read): the host an organization's enrollment URLs name. Only
+  `https://host[:port]` is accepted (no user, path, query, fragment or
+  trailing dot, at
+  most 255 bytes), normalized, and its host must be in the server
+  certificate. It is checked again whenever an enrollment URL is made,
+  before the token is created, so a certificate reissued without that name
+  gives 409 rather than URLs agents would refuse. The pin in the URL is the
+  server's whatever the address, so a wrong address can only fail to
+  enroll: an impostor at it can't pass the pinned handshake, and the token
+  is sent only after it. Changes are audit-logged with the new address.
 - **TLS on the admin listener** (`[admin_tls]`): rustls with TLS 1.3 and
   1.2, HTTP/1.1 only (HTTP/2 isn't offered). Connection limits
   (`admin::ConnLimits`): 10 s for the handshake and 10 s for request
@@ -364,7 +375,11 @@ scoped to one organization reaching another.
 
 **Code:** `crates/samara-server/src/admin.rs`, `auth.rs`, `oidc.rs`.
 
-**Tests:** `samara-e2e/tests/admin_sso.rs`, against a mock provider
+**Tests:** `samara-e2e/tests/org_settings.rs`
+(`only_addresses_the_certificate_covers_are_accepted`,
+`enrollment_urls_use_the_orgs_address_and_keep_the_pin`), `tests::agent_addresses_are_checked_and_normalized`,
+`scoped_admins_see_and_change_only_their_orgs` (another org's settings answer 404);
+`samara-e2e/tests/admin_sso.rs`, against a mock provider
 (`samara-e2e/src/idp.rs`) that checks client authentication, redirect URI,
 single-use codes and PKCE like a real one:
 - sign-in sets hardened cookies, sign-out ends the session server-side

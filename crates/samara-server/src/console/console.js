@@ -1050,11 +1050,43 @@
       ". Review, then save each section.", "warn");
   }
 
+  function resetSettings() {
+    $("set-agent-url").value = "";
+    $("set-agent-url").placeholder = "";
+    for (const id of ["set-default", "set-names", "set-msg", "enroll-address"]) $(id).textContent = "";
+  }
+
+  let settingsLoads = 0;
+  async function loadSettings() {
+    const ep = epoch;
+    const o = org;
+    const n = ++settingsLoads;
+    if (!o) return;
+    try {
+      const got = await api("/orgs/" + enc(o) + "/settings");
+      if (ep !== epoch || o !== org || n !== settingsLoads) return;
+      const str = (v) => (typeof v === "string" ? v : "");
+      const names = Array.isArray(got.server_names) ? got.server_names.filter((x) => typeof x === "string") : [];
+      $("set-agent-url").value = str(got.agent_url);
+      $("set-agent-url").placeholder = str(got.default_agent_url);
+      $("set-default").textContent = str(got.default_agent_url);
+      $("set-names").textContent = names.length ? names.join(", ") : "none";
+      $("enroll-address").textContent = str(got.agent_url) || str(got.default_agent_url);
+      $("set-msg").textContent = "";
+    } catch (e) {
+      if (ep !== epoch || o !== org || n !== settingsLoads) return;
+      if (e instanceof AuthError) return signOut(rejected());
+      setMsg("set-msg", "Load failed: " + e.message, "error");
+    }
+  }
+
   // Per-organization state that must not carry over to another one.
   function orgChanged() {
     selected = null;
     $("enroll-result").hidden = true;
     $("enroll-url").value = "";
+    resetSettings();
+    loadSettings();
     resetPolicies();
     status("", false);
     if (can("policy_admin")) {
@@ -1124,6 +1156,8 @@
       $("compliance").hidden = !can("policy_admin");
       $("detections").hidden = !can("policy_admin");
       $("tabbtn-policies").hidden = !can("policy_admin");
+      $("set-save").hidden = !can("owner");
+      $("set-agent-url").readOnly = !can("owner");
       showTab("devices");
       orgChanged();
       if (can("policy_admin")) loadBaselines();
@@ -1160,11 +1194,12 @@
       $(id).value = "";
     }
     resetPolicies();
+    resetSettings();
     baselines = [];
     $("baseline").replaceChildren();
     $("baseline-desc").textContent = "";
     for (const id of ["detail", "enroll-result", "enroll-controls", "compliance", "detections",
-      "new-org", "tabbtn-policies", "baselines"]) {
+      "new-org", "tabbtn-policies", "baselines", "set-save"]) {
       $(id).hidden = true;
     }
     showTab("devices");
@@ -1310,6 +1345,23 @@
     });
     $("baseline").addEventListener("change", baselineChosen);
     $("baseline-load").addEventListener("click", loadBaseline);
+    $("set-save").addEventListener("click", (ev) => {
+      const o = org;
+      const ep = epoch;
+      if (!o) return;
+      const settings = { agent_url: $("set-agent-url").value.trim() || null };
+      $("set-msg").textContent = "";
+      run(ev.currentTarget, async () => {
+        const saved = await mutate("PUT", "/orgs/" + enc(o) + "/settings", settings);
+        if (ep !== epoch || o !== org) return null;
+        await loadSettings();
+        if (ep !== epoch || o !== org) return null;
+        setMsg("set-msg", typeof saved.agent_url === "string"
+          ? "Saved. New enrollment URLs use " + saved.agent_url + "."
+          : "Saved. New enrollment URLs use the server's address.");
+        return "Settings saved.";
+      });
+    });
     $("tabs").addEventListener("keydown", tabKey);
     for (const b of tabButtons()) b.addEventListener("click", () => showTab(b.dataset.tab));
     $("new-org-create").addEventListener("click", (ev) => {
