@@ -1079,8 +1079,9 @@
         if (r.platform && r.mode === "required") {
           return c.rules.some((x) => x.check === k && x.platform === r.platform && x.mode === "required");
         }
+        // No rule at all means the default, which is at least advisory.
         const m = modeIn(c, k, r.platform);
-        return m === r.mode || (r.mode === "advisory" && m === "required");
+        return m === r.mode || (r.mode === "advisory" && (m === "required" || m === null));
       });
     }
     const rule = (b.detections.rules || []).find((r) => r.id === k);
@@ -1131,13 +1132,126 @@
         : met.length === keys.length ? ["good", "In place"]
         : met.length ? ["warn", "Partly: " + met.length + " of " + keys.length]
         : ["bad", "Not set up"];
+      // What's missing can be added on its own, or all at once.
+      const missing = c ? keys.filter((k) => !met.includes(k)) : [];
+      const add = (label, aria, ks) => {
+        const btn = formButton(label, false, () => addItems(b, ks));
+        btn.className = "small";
+        btn.ariaLabel = aria;
+        return btn;
+      };
       return el("tr", null,
         el("td", null, q.id, el("div", "muted", q.title)),
         el("td", "detail", q.how),
         el("td", null, ...keys.map((k) => el("div", met.includes(k) ? null : "muted",
-          (met.includes(k) ? "\u2713 " : "\u2013 ") + itemLabel(b, k)))),
+          (met.includes(k) ? "\u2713 " : "\u2013 ") + itemLabel(b, k),
+          missing.includes(k) ? add("Add", "Add " + itemLabel(b, k), [k]) : "")),
+          missing.length > 1 ? add("Add all", "Add all for " + q.id, missing) : ""),
         el("td", null, state ? el("span", "badge " + state[0], state[1]) : ""));
     }), 4, "");
+  }
+
+  const STRENGTH = { ignore: 0, advisory: 1, required: 2 };
+
+  // Add some of a baseline's items (checks, detection rules, settings) to
+  // the forms, keeping everything else as it is. Never weakens: a check
+  // already stricter keeps its mode, a stricter setting its value, and an
+  // organization's own rule with the same id is kept. Nothing is saved.
+  function addItems(b, keys) {
+    if (!comp || !det) return;
+    if (compJson || detJson) {
+      return setMsg("baseline-msg", "Switch both sections back to the form first.", "error");
+    }
+    let c;
+    let bc;
+    let bd;
+    try {
+      // The form as edited, so unsaved changes aren't lost.
+      c = normalizeCompliance(compRows.length ? compFromForm() : comp);
+      bc = normalizeCompliance(b.compliance);
+      bd = normalizeDetections(b.detections);
+    } catch (e) {
+      return setMsg("baseline-msg", "Can't add: " + e.message, "error");
+    }
+    const added = [];
+    const kept = [];
+    let compDirty = false;
+    let detDirty = false;
+    const day = 86400;
+    for (const k of keys) {
+      const label = itemLabel(b, k);
+      const rules = bc.rules.filter((r) => r.check === k);
+      const rule = bd.rules.find((r) => r.id === k);
+      let changed = false;
+      if (rules.length) {
+        for (const r of rules) {
+          const have = c.rules.find((x) => x.check === k && x.platform === r.platform);
+          // What the server applies now: this platform's rule, else the
+          // general one, else the default, which is at least advisory
+          // (compliance.rs). A per-platform required rule needs its own
+          // rule (see inPlace).
+          const now = r.platform && r.mode === "required" ? have && have.mode : modeIn(c, k, r.platform);
+          if (STRENGTH[now || "advisory"] >= STRENGTH[r.mode]) continue;
+          if (have) have.mode = r.mode;
+          else c.rules.push({ ...r });
+          changed = true;
+          compDirty = true;
+        }
+      } else if (rule) {
+        if (det.rules.some((x) => x.id === k)) {
+          kept.push(label);
+        } else {
+          if (detEditing !== null) {
+            return setMsg("baseline-msg", "Finish editing the detection rule first.", "error");
+          }
+          det = { ...det, rules: [...det.rules, rule] };
+          changed = true;
+          detDirty = true;
+        }
+      } else if (k === "min_os_version") {
+        for (const p of ["windows", "macos"]) {
+          const want = bc.min_os_version[p];
+          if (want && !versionAtLeast(c.min_os_version[p], want)) {
+            c.min_os_version[p] = want;
+            changed = true;
+          }
+        }
+      } else if (k === "max_screen_lock_secs") {
+        if (bc.max_screen_lock_secs !== undefined &&
+          !(c.max_screen_lock_secs !== undefined && c.max_screen_lock_secs <= bc.max_screen_lock_secs)) {
+          c.max_screen_lock_secs = bc.max_screen_lock_secs;
+          changed = true;
+        }
+      } else if (k === "unknown_is_noncompliant") {
+        if (bc.unknown_is_noncompliant && !c.unknown_is_noncompliant) {
+          c.unknown_is_noncompliant = true;
+          changed = true;
+        }
+      } else if (k === "stale_after_secs") {
+        if (bc.stale_after_secs && (c.stale_after_secs || day) > bc.stale_after_secs) {
+          c.stale_after_secs = bc.stale_after_secs;
+          changed = true;
+        }
+      }
+      if (changed) {
+        added.push(label);
+        if (!rule && !rules.length) compDirty = true;
+      }
+      if (Object.hasOwn(b.notes || {}, k)) notes.set(k, b.notes[k]);
+    }
+    if (compDirty) {
+      comp = c;
+      renderCompliance();
+      compChanged();
+    }
+    if (detDirty) {
+      renderDetections();
+      detChanged();
+    }
+    if (!compDirty && !detDirty) renderFramework();
+    setMsg("baseline-msg", (added.length ? "Added " + added.join(", ") + "." : "Nothing to add.") +
+      (kept.length ? " Kept your own rule for " + kept.join(", ") + "." : "") +
+      (added.length ? " Review, then save each section." : ""), added.length ? "warn" : "muted");
   }
 
   // Fill both forms from a baseline. Compliance is replaced; detection

@@ -443,6 +443,7 @@ try {
     && [...document.getElementById("baseline").options].map((o) => o.textContent).length === 2`), "baselines offered");
   await setValue("baseline", "1", "change");
   check((await text("baseline-desc")).startsWith("HIPAA Security Rule (45 CFR Part 164"), "framework named");
+  const ruleIds0 = () => evaluate(`[...document.querySelectorAll("#det-rules tbody tr")].map((r) => r.children[1].textContent)`);
   const reqState = (id) => evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")]
     .find((r) => r.children[0].firstChild.textContent === ${JSON.stringify(id)})?.children[3].textContent`);
   check(await evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")].some((r) =>
@@ -452,9 +453,50 @@ try {
   check((await reqState("164.312(a)(2)(iii)")).startsWith("Partly"), "requirement the org's policy half covers shown as partly in place");
   check(await reqState("164.312(c)(1)") === "Not set up", "requirement the org's policy lacks shown as not set up");
   const versionsBefore = [await text("compliance-msg"), await text("detections-msg")];
+  // Requirements can be added one item at a time, or all at once.
+  const addBtn = (label) => click(`#fw-reqs button[aria-label=${JSON.stringify(label)}]`);
+  check(!(await evaluate(`!!document.querySelector("#fw-reqs button[aria-label='Add Screen lock time limit']")`)),
+    "no Add button for an item already in place");
+  check(await addBtn("Add Screen lock"), "Add button for a missing check");
+  check(await reqState("164.312(a)(2)(iii)") === "In place" && await modeOf("Screen lock, Windows") === "required"
+    && await modeOf("Screen lock, macOS") === "required", "one check added on its own");
+  check((await text("baseline-msg")).startsWith("Added Screen lock.") && (await text("compliance-msg")).startsWith("Unsaved"),
+    "adding says what changed, unsaved");
+  check(await modeOf("Secure Boot, Windows") !== "required", "nothing else added");
+  // A looser setting is tightened to the baseline's; a stricter one is kept.
+  await setValue("comp-lock", "20", "input");
+  check(await addBtn("Add Screen lock time limit") && await value("comp-lock") === "10", "a looser setting tightened");
+  // The view can lag the form (edited, no event yet): adding reads the form
+  // as it is and still never weakens it.
+  await setValue("comp-lock", "30", "input");
+  await setValue("comp-lock", "5");
+  check(await addBtn("Add Screen lock time limit") && await value("comp-lock") === "5", "a stricter setting kept");
+  const tpm = `document.querySelector("#comp-checks select[aria-label='TPM, Windows']")`;
+  const setTpm = (v, ev) => evaluate(`${tpm}.value = ${JSON.stringify(v)};
+    ${ev ? `${tpm}.dispatchEvent(new Event("change"));` : ""} true`);
+  const tpmOffered = () => evaluate(`!!document.querySelector("#fw-reqs button[aria-label='Add TPM']")`);
+  // With no rule the server's default applies, which is at least advisory.
+  check(await modeOf("TPM, Windows") === "" && !(await tpmOffered()), "a check left to its default meets an advisory baseline");
+  await setTpm("ignore", true);
+  check(await tpmOffered(), "an ignored check offered");
+  await setTpm("");
+  check(await addBtn("Add TPM") && await modeOf("TPM, Windows") === ""
+    && (await text("baseline-msg")).startsWith("Nothing to add"), "the default isn't replaced by an advisory rule");
+  await setTpm("ignore", true);
+  await setTpm("required");
+  check(await addBtn("Add all for 164.312(a)(2)(iv)"), "Add all button for a requirement");
+  check(await reqState("164.312(a)(2)(iv)") === "In place" && await modeOf("TPM, Windows") === "required"
+    && await value("comp-lock") === "5", "adding never weakens a stricter check or setting");
+  check(await reqState("164.312(c)(1)") === "Not set up" && await addBtn("Add all for 164.312(c)(1)")
+    && await reqState("164.312(c)(1)") === "In place", "a whole requirement added at once");
+  check((await text("detections-msg")).startsWith("Unsaved")
+    && (await ruleIds0()).includes("backup_catalog_deleted"), "its detection rule added, unsaved");
+  check(await evaluate(`(async () => (await (await fetch("/api/v1/orgs/" + ${JSON.stringify(fx.org)} + "/detections",
+    { headers: { Authorization: "Bearer " + ${JSON.stringify(fx.token)} } })).json()).policy.rules.length)()`) === 2,
+    "adding saves nothing");
   check(await click("#baseline-load"), "load baseline button shown");
   check((await text("baseline-msg")).startsWith("Loaded HIPAA") &&
-    (await text("baseline-msg")).includes("19 detection rules added"), "baseline loaded into the forms");
+    (await text("baseline-msg")).includes("15 detection rules added (4 already present)"), "baseline loaded into the forms");
   check(await modeOf("Secure Boot, Windows") === "required" && await value("comp-lock") === "10" &&
     await evaluate(`document.getElementById("comp-unknown").checked`), "baseline compliance settings in the form");
   check(await evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")].every((r) => r.children[3].textContent === "In place")`),

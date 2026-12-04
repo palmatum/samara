@@ -16,6 +16,20 @@ forms, and nothing is applied until you review them and save each one:
   already exists with the same id is kept.
 - Built-in rules you turned off stay off.
 
+To take only part of a framework, use **Add** next to any item that isn't
+in place, or **Add all** for everything a requirement still lacks. That
+adds just those items to the forms and keeps the rest of your policy:
+
+- A check is added with the baseline's mode for each platform only where
+  it is weaker now. A stricter mode is kept. A check with no rule gets the
+  server's default, which is at least advisory, so it already meets an
+  advisory baseline rule.
+- A setting is tightened to the baseline's value: a longer screen lock is
+  shortened and an older minimum OS is raised. A stricter value is kept.
+- A missing detection rule is added. Your own rule with the same id is kept.
+
+Nothing is saved until you save each section.
+
 After that, change anything to fit your environment, such as minimum OS
 versions or screen lock time.
 
