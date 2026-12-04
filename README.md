@@ -83,6 +83,10 @@ organizations. To serve the console beyond loopback, set `[admin_tls]`; the
 server refuses a non-loopback `admin_listen` without it. See
 `samara-server.example.toml` and boundary B4 in `docs/security/boundaries.md`.
 
+The console's Policies tab has SOC 2 and HIPAA starter rulesets, mapped to
+the framework's requirements, to load, adjust and save: see
+[docs/baselines.md](docs/baselines.md).
+
 Every admin change (and every refused attempt) is recorded in an append-only,
 hash-chained audit log, shown in the console and at `/api/v1/orgs/{org}/audit`.
 Check the chain with `samara-server verify-audit --config samara-server.toml`.

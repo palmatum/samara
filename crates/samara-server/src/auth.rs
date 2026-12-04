@@ -105,6 +105,8 @@ pub fn required_role(method: &Method, route: &str) -> Option<Role> {
         "/orgs/{org}/audit" if read => Viewer,
         // Includes events outside any organization (sign-ins, new orgs).
         "/audit" if read => Owner,
+        // Static starter rulesets, the same for everyone.
+        "/baselines" if read => Viewer,
         _ => return None,
     })
 }
@@ -639,5 +641,9 @@ mod tests {
         );
         assert_eq!(required_role(&M::GET, "/new-route"), None);
         assert_eq!(required_role(&M::HEAD, "/orgs"), None);
+        // Baselines are read-only: there is nothing to write.
+        for m in [M::POST, M::PUT, M::DELETE, M::PATCH] {
+            assert_eq!(required_role(&m, "/baselines"), None, "{m}");
+        }
     }
 }

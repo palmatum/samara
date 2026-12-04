@@ -9,6 +9,7 @@
 
 pub mod admin;
 pub mod auth;
+pub mod baselines;
 pub mod compliance;
 pub mod detect;
 pub mod grpc;
