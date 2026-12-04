@@ -84,14 +84,46 @@ fn sid(b: &[u8]) -> Option<String> {
     Some(s)
 }
 
-/// Whether a full executable path names the image a kernel event gave, which
-/// is just the file name, cut to 15 bytes by the kernel.
-pub fn same_image(path: &str, image: &str) -> bool {
+/// Unix seconds from a Windows FILETIME (100 ns units since 1601), as in
+/// the timestamp of an ETW event consumed in real time.
+pub fn filetime_secs(ft: i64) -> i64 {
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    ft.div_euclid(10_000_000) - EPOCH_DIFF_SECS
+}
+
+/// The kernel cuts image names to this many bytes.
+const IMAGE_NAME_MAX: usize = 15;
+
+/// Whether a full executable path names the image a kernel event gave: the
+/// file name in the system's ANSI code page, cut to 15 bytes. ASCII bytes
+/// must match (ignoring case); any other byte stands for one non-ASCII
+/// character, as the code page's rendering of it is unknown here. A name
+/// shorter than the cut must match in full.
+pub fn same_image(path: &str, image: &[u8]) -> bool {
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    !image.is_empty()
-        && name.len() >= image.len()
-        && name.is_char_boundary(image.len())
-        && name[..image.len()].eq_ignore_ascii_case(image)
+    let chars: Vec<char> = name.chars().collect();
+    if image.is_empty()
+        || image.len() > chars.len()
+        || (image.len() < IMAGE_NAME_MAX && image.len() != chars.len())
+    {
+        return false;
+    }
+    image.iter().zip(&chars).all(|(&b, &c)| {
+        if b.is_ascii() {
+            c.is_ascii() && b.eq_ignore_ascii_case(&(c as u8))
+        } else {
+            !c.is_ascii()
+        }
+    })
+}
+
+/// A kernel image name for display: ASCII kept, anything else as `?`.
+pub fn image_name(image: &[u8]) -> String {
+    image
+        .iter()
+        .take(IMAGE_NAME_MAX)
+        .map(|&b| if b.is_ascii() { char::from(b) } else { '?' })
+        .collect()
 }
 
 #[cfg(test)]
@@ -156,20 +188,40 @@ mod tests {
     }
 
     #[test]
+    fn filetimes_convert() {
+        assert_eq!(filetime_secs(116_444_736_000_000_000), 0);
+        // 2026-12-04T00:00:00Z.
+        assert_eq!(
+            filetime_secs(134_408_160_000_000_000 + 9_999_999),
+            1_796_342_400
+        );
+        assert!(filetime_secs(i64::MIN) < 0 && filetime_secs(i64::MAX) > 0);
+    }
+
+    #[test]
     fn images_match_paths() {
-        assert!(same_image(r"C:\Windows\System32\cmd.exe", "cmd.exe"));
-        assert!(same_image(r"C:\Windows\System32\CMD.EXE", "cmd.exe"));
-        // The kernel cuts names to 15 bytes.
-        assert!(same_image(
-            r"C:\x\averyveryverylongname.exe",
-            "averyveryverylo"
-        ));
-        assert!(!same_image(
-            r"C:\Windows\System32\cmd.exe",
-            "powershell.exe"
-        ));
-        assert!(!same_image(r"C:\Windows\System32\cmd.exe", ""));
-        assert!(!same_image(r"C:\é\é.exe", "\u{e9}x"));
-        assert!(!same_image(r"C:\a\éé", "\u{c3}"));
+        let yes = |p: &str, i: &[u8]| assert!(same_image(p, i), "{p} {i:?}");
+        let no = |p: &str, i: &[u8]| assert!(!same_image(p, i), "{p} {i:?}");
+        yes(r"C:\Windows\System32\cmd.exe", b"cmd.exe");
+        yes(r"C:\Windows\System32\CMD.EXE", b"cmd.exe");
+        // Cut to 15 bytes by the kernel.
+        yes(r"C:\x\averyveryverylongname.exe", b"averyveryverylo");
+        // Non-ASCII names, in whatever the code page made of them.
+        yes(r"C:\Temp\updatér.exe", b"updat\xe9r.exe");
+        yes(
+            r"C:\Temp\updatér.exe",
+            b"updat?r.exe"
+                .map(|b| if b == b'?' { 0x80 } else { b })
+                .as_slice(),
+        );
+        no(r"C:\Temp\updatér.exe", b"updatxr.exe");
+        no(r"C:\Temp\updater.exe", b"updat\xe9r.exe");
+        // A short name must match in full, not as a prefix.
+        no(r"C:\x\cmd.exe.evil.exe", b"cmd.exe");
+        no(r"C:\Windows\System32\cmd.exe", b"powershell.exe");
+        no(r"C:\Windows\System32\cmd.exe", b"");
+        no(r"C:\Windows\System32\cmd.exe", b"cmd.exe.");
+        assert_eq!(image_name(b"updat\xe9r.exe"), "updat?r.exe");
+        assert_eq!(image_name(&[b'a'; 40]).len(), 15);
     }
 }

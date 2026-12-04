@@ -134,6 +134,10 @@ pub const MAX_NEW_ALERTS_PER_AGENT_PER_HOUR: usize = 20;
 
 /// Per-organization event cap, so one tenant cannot evict another's events.
 pub const MAX_EVENTS_PER_ORG: usize = 100_000;
+/// Per-agent share of that, so one endpoint (say, a user starting processes
+/// in a loop) cannot evict the rest of its organization's events: past it,
+/// the agent's own oldest events go first.
+pub const MAX_EVENTS_PER_AGENT: usize = MAX_EVENTS_PER_ORG / 5;
 
 /// `last_seen_ms` is rewritten at most this often (see [`Store::touch_agent`]).
 pub const TOUCH_COALESCE_MS: i64 = 15_000;
@@ -213,7 +217,7 @@ pub enum AlertFilter {
 
 /// "SAMR": marks the file as a Samara database.
 const APPLICATION_ID: i64 = 0x5341_4d52;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE orgs (
@@ -367,6 +371,17 @@ CREATE TABLE notify_cursors (
     destination  TEXT PRIMARY KEY,
     seq          INTEGER NOT NULL
 ) STRICT;
+";
+
+// Per-agent event counts, for MAX_EVENTS_PER_AGENT.
+const SCHEMA_V4: &str = "
+CREATE INDEX events_agent ON events(agent_id, seq);
+CREATE TABLE agent_event_counts (
+    agent_id  TEXT PRIMARY KEY,
+    n         INTEGER NOT NULL
+) STRICT;
+INSERT INTO agent_event_counts (agent_id, n)
+    SELECT agent_id, count(*) FROM events GROUP BY agent_id;
 ";
 
 /// Longest stored audit detail (JSON text); longer details are replaced by
@@ -815,6 +830,9 @@ impl Store {
             if fresh || version < 3 {
                 tx.execute_batch(SCHEMA_V3)?;
             }
+            if fresh || version < 4 {
+                tx.execute_batch(SCHEMA_V4)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -1208,7 +1226,9 @@ impl Store {
             return Ok(());
         }
         self.write(|tx, _| {
-            let mut added: HashMap<&str, i64> = HashMap::new();
+            let mut added: HashMap<String, i64> = HashMap::new();
+            let mut by_agent: HashMap<&str, i64> = HashMap::new();
+            let mut org_of: HashMap<&str, &str> = HashMap::new();
             let mut insert = tx.prepare_cached(
                 "INSERT INTO events (org_id, agent_id, id, timestamp_ms, received_ms, severity, summary)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1223,9 +1243,32 @@ impl Store {
                     e.severity,
                     e.summary
                 ])?;
-                *added.entry(e.org_id.as_str()).or_default() += 1;
+                *added.entry(e.org_id.clone()).or_default() += 1;
+                *by_agent.entry(e.agent_id.as_str()).or_default() += 1;
+                org_of.insert(e.agent_id.as_str(), e.org_id.as_str());
             }
-            // Keep each org's newest MAX_EVENTS_PER_ORG.
+            // Removed rows per agent, to keep agent_event_counts exact.
+            let mut removed: HashMap<String, i64> = HashMap::new();
+            // First each agent's share: its own oldest go.
+            let agent_cap = to_i64(MAX_EVENTS_PER_AGENT);
+            let mut count_agent = tx.prepare_cached(
+                "INSERT INTO agent_event_counts (agent_id, n) VALUES (?1, ?2)
+                 ON CONFLICT(agent_id) DO UPDATE SET n = n + excluded.n
+                 RETURNING n",
+            )?;
+            let mut trim_agent = tx.prepare_cached(
+                "DELETE FROM events WHERE seq IN (
+                     SELECT seq FROM events WHERE agent_id = ?1 ORDER BY seq LIMIT ?2)",
+            )?;
+            for (agent, n) in &by_agent {
+                let total: i64 = count_agent.query_row(params![agent, n], |r| r.get(0))?;
+                if total > agent_cap {
+                    let gone = to_i64(trim_agent.execute(params![agent, total - agent_cap])?);
+                    *removed.entry(agent.to_string()).or_default() += gone;
+                    *added.entry(org_of[agent].to_string()).or_default() -= gone;
+                }
+            }
+            // Then each org's newest MAX_EVENTS_PER_ORG.
             let cap = to_i64(MAX_EVENTS_PER_ORG);
             let mut count = tx.prepare_cached(
                 "INSERT INTO event_counts (org_id, n) VALUES (?1, ?2)
@@ -1234,15 +1277,25 @@ impl Store {
             )?;
             let mut trim = tx.prepare_cached(
                 "DELETE FROM events WHERE seq IN (
-                     SELECT seq FROM events WHERE org_id = ?1 ORDER BY seq LIMIT ?2)",
+                     SELECT seq FROM events WHERE org_id = ?1 ORDER BY seq LIMIT ?2)
+                 RETURNING agent_id",
             )?;
             let mut set = tx.prepare_cached("UPDATE event_counts SET n = ?2 WHERE org_id = ?1")?;
-            for (org, n) in added {
+            for (org, n) in &added {
                 let total: i64 = count.query_row(params![org, n], |r| r.get(0))?;
                 if total > cap {
-                    trim.execute(params![org, total - cap])?;
+                    let mut rows = trim.query(params![org, total - cap])?;
+                    while let Some(r) = rows.next()? {
+                        *removed.entry(r.get(0)?).or_default() += 1;
+                    }
                     set.execute(params![org, cap])?;
                 }
+            }
+            let mut uncount = tx.prepare_cached(
+                "UPDATE agent_event_counts SET n = n - ?2 WHERE agent_id = ?1",
+            )?;
+            for (agent, gone) in removed {
+                uncount.execute(params![agent, gone])?;
             }
             Ok(())
         })
@@ -1991,9 +2044,10 @@ mod tests {
     #[test]
     fn one_org_cannot_evict_another_orgs_events() {
         let s = Store::default();
+        // Spread over enough agents to stay under the per-agent share.
         let ev = |org: &str, id: usize| StoredEvent {
             id: id.to_string(),
-            agent_id: "a".into(),
+            agent_id: format!("{org}-{}", id % 6),
             org_id: org.into(),
             timestamp_ms: 0,
             received_ms: 0,
@@ -2020,6 +2074,71 @@ mod tests {
         assert_eq!(noisy.len(), MAX_EVENTS_PER_ORG);
         assert_eq!(noisy.last().unwrap().id, "15");
         assert_eq!(s.events("victim", 10).unwrap().len(), 1);
+        assert_counts_exact(&s);
+    }
+
+    /// agent_event_counts matches the events table.
+    fn assert_counts_exact(s: &Store) {
+        let wrong: i64 = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM (
+                     SELECT agent_id, count(*) AS n FROM events GROUP BY agent_id) e
+                 FULL OUTER JOIN agent_event_counts a USING (agent_id)
+                 WHERE coalesce(e.n, 0) != coalesce(a.n, 0)",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(wrong, 0);
+    }
+
+    #[test]
+    fn one_agent_cannot_evict_the_rest_of_its_org() {
+        let s = Store::default();
+        let ev = |agent: &str, id: usize| StoredEvent {
+            id: id.to_string(),
+            agent_id: agent.into(),
+            org_id: "o".into(),
+            timestamp_ms: 0,
+            received_ms: 0,
+            severity: 0,
+            summary: String::new(),
+        };
+        s.add_events((0..100).map(|i| ev("quiet", i)).collect())
+            .unwrap();
+        // A loop on one endpoint, over many syncs and one huge one.
+        for round in 0..30 {
+            s.add_events((0..5_000).map(|i| ev("noisy", round * 5_000 + i)).collect())
+                .unwrap();
+        }
+        s.add_events(
+            (0..MAX_EVENTS_PER_ORG + 1)
+                .map(|i| ev("noisy", 10_000_000 + i))
+                .collect(),
+        )
+        .unwrap();
+        let all = s.events("o", usize::MAX).unwrap();
+        let quiet = all.iter().filter(|e| e.agent_id == "quiet").count();
+        let noisy: Vec<_> = all.iter().filter(|e| e.agent_id == "noisy").collect();
+        assert_eq!(quiet, 100);
+        assert_eq!(noisy.len(), MAX_EVENTS_PER_AGENT);
+        // The noisy agent's newest are kept.
+        assert_eq!(noisy[0].id, (10_000_000 + MAX_EVENTS_PER_ORG).to_string());
+        assert_counts_exact(&s);
+        // The org total is still exact: filling it from other agents trims
+        // the oldest overall.
+        for a in 0..6 {
+            s.add_events(
+                (0..MAX_EVENTS_PER_AGENT)
+                    .map(|i| ev(&format!("b{a}"), i))
+                    .collect(),
+            )
+            .unwrap();
+        }
+        assert_eq!(s.events("o", usize::MAX).unwrap().len(), MAX_EVENTS_PER_ORG);
+        assert_counts_exact(&s);
     }
 
     #[test]
@@ -2682,7 +2801,16 @@ mod tests {
             )
             .unwrap();
         }
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "INSERT INTO events (org_id, agent_id, id, timestamp_ms, received_ms, severity, summary)
+                 VALUES ('o1', 'ag', 'e1', 1, 1, 0, ''), ('o1', 'ag', 'e2', 1, 1, 0, '');",
+            )
+            .unwrap();
+        }
         let s = Store::open(&db).unwrap();
+        assert_counts_exact(&s);
         let a = &s.alerts("o1", AlertFilter::All, 10).unwrap()[0];
         assert_eq!((a.hits, a.last_ms), (1, 77));
         assert_eq!(s.journal_head().unwrap(), 0);

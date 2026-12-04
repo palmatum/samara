@@ -593,8 +593,11 @@ alters its state, or silences it.
   line (at most 64 KiB), user SID and image name into a bounded queue. The
   command line is split per Windows rules and the SID decoded in safe,
   strict Rust. The full executable path comes from the process table, and
-  only when parent, start time (within 2 s) and image name match;
-  otherwise the event's image name stands in. Every string from either
+  only when parent, start time (within 2 s) and image name match. The
+  image name is compared as raw code-page bytes, so non-ASCII names still
+  match, and below the kernel's 15-byte cut it must match in full.
+  Otherwise the image name stands in, with non-ASCII shown as `?`, or
+  `(unknown)` if there is none. Every string from either
   sensor is `display_safe`, and capped: 4,096 characters per field, at
   most 128 arguments and 32 KiB per process. **When the caps cut a
   command line, a final `[samara: truncated]` argument marks it.** Starts
@@ -602,7 +605,9 @@ alters its state, or silences it.
 - **Event floods** (`sensor::Emitter`, `service.rs`). Sensors never block.
   Identical starts (same parent, executable, arguments and user) after the
   first 10 in 10 s are counted, not sent; identities are hashed with a
-  per-run random key. A full queue drops and counts. Each sync uploads
+  per-run random key. On Windows only a start whose full path was proven
+  can count as a repeat: the command line and image name can be copied by
+  a different binary, so a start without a proven path is always sent. A full queue drops and counts. Each sync uploads
   the whole queue (10,000 events, in batches of 1,000), and the agent syncs
   early once the queue is half full. If the native sensor can't run (not
   root/Administrator, no Full Disk Access, or three failures within a
@@ -671,7 +676,10 @@ alters its state, or silences it.
   Once the queue is full, further starts, including ones that matter, are
   dropped (and counted). Repeats of one command are suppressed instead, but
   the first 10 per 10 s always go through. Events in memory are lost if the
-  agent restarts; there is no on-disk queue yet.
+  agent restarts; there is no on-disk queue yet. On the server, one agent
+  can hold at most a fifth of its organization's stored events (20,000);
+  past that its own oldest go, so a flooding endpoint can't evict the
+  others' history. Detection still evaluates every event.
 - A process can pad its command line so the part after the caps isn't
   sent. The `[samara: truncated]` marker shows this happened; detection
   rules see only the kept part.
@@ -886,8 +894,10 @@ un-revoke a device, or move a device to another organization.
   strings read back from the database are mapped to the fixed sets the API
   documents, so a tampered row can't inject arbitrary strings there.
 - **Bounded growth and cost.** The per-org caps on events (100 000) and
-  alerts (10 000) apply on disk as they did in memory. A per-org event
-  count is kept in the same transaction, so trimming to the cap deletes
+  alerts (10 000) apply on disk as they did in memory. Within an org, each
+  agent keeps at most 20 000 events (its own oldest are trimmed first), so
+  one flooding endpoint can't evict the rest of the org's history.
+  Per-org and per-agent event counts are kept in the same transaction, so trimming to the cap deletes
   only the excess rather than scanning the org's events on every report.
   Heartbeats rewrite `last_seen` at most every 15 s unless host details
   changed, so they don't cost a durable write each. The alert journal is

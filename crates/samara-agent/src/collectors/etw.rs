@@ -50,8 +50,8 @@ struct Start {
     ppid: u32,
     command_line: String,
     sid: Option<String>,
-    /// File name only, at most 15 bytes.
-    image: String,
+    /// File name only, at most 15 bytes, in the ANSI code page.
+    image: Vec<u8>,
     /// When the event was raised, Unix seconds.
     time: i64,
 }
@@ -156,7 +156,13 @@ fn on_event(r: &EventRecord, s: &SchemaLocator, tx: &SyncSender<Start>, status: 
         }
         command_line.truncate(end);
     }
-    let image: String = p.try_parse("ImageFileName").unwrap_or_default();
+    // Raw bytes: the ANSI code page isn't UTF-8, and non-ASCII names
+    // mustn't be lost.
+    let mut image: Vec<u8> = p.try_parse("ImageFileName").unwrap_or_default();
+    while image.last() == Some(&0) {
+        image.pop();
+    }
+    image.truncate(64);
     let start = Start {
         pid,
         ppid,
@@ -165,8 +171,8 @@ fn on_event(r: &EventRecord, s: &SchemaLocator, tx: &SyncSender<Start>, status: 
             .try_parse::<Vec<u8>>("UserSID")
             .ok()
             .and_then(|b| wintext::wbem_sid(&b)),
-        image: image.chars().take(64).collect(),
-        time: r.timestamp().unix_timestamp(),
+        image,
+        time: wintext::filetime_secs(r.raw_timestamp()),
     };
     if let Err(TrySendError::Full(_)) = tx.try_send(start) {
         status.count_dropped();
@@ -196,11 +202,8 @@ fn enrich(rx: Receiver<Start>, mut emitter: sensor::Emitter) {
                 Err(_) => break,
             }
         }
-        // The agent's own helpers aren't news, and a loop's repeats aren't
-        // worth a lookup.
-        batch.retain(|s| {
-            s.ppid != me && !emitter.repeat((s.ppid, &s.command_line, &s.sid, &s.image))
-        });
+        // The agent's own helpers aren't news.
+        batch.retain(|s| s.ppid != me);
         // Only ever refreshing given pids, the table holds just the
         // processes seen; start afresh now and then so it doesn't grow.
         seen += batch.len() as u64;
@@ -213,19 +216,32 @@ fn enrich(rx: Receiver<Start>, mut emitter: sensor::Emitter) {
             sys.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, refresh);
         }
         for s in batch.drain(..) {
-            let info = describe_process(&sys, &mut names, s);
-            if !emitter.send(info) {
+            let (info, proven) = describe_process(&sys, &mut names, s);
+            // Repeats are only recognised by a proven full path: the command
+            // line and image name alone can be copied by a different binary.
+            let open = if proven {
+                emitter.emit(info)
+            } else {
+                emitter.send(info)
+            };
+            if !open {
                 return;
             }
         }
     }
 }
 
-fn describe_process(sys: &System, names: &mut sensor::UserNames, s: Start) -> ProcessInfo {
+/// The event as a process start, and whether its full path is proven.
+fn describe_process(sys: &System, names: &mut sensor::UserNames, s: Start) -> (ProcessInfo, bool) {
+    let image = wintext::image_name(&s.image);
     let mut info = ProcessInfo {
         pid: s.pid,
         ppid: s.ppid,
-        executable: sensor::field(&s.image),
+        executable: if image.is_empty() {
+            "(unknown)".into()
+        } else {
+            sensor::field(&image)
+        },
         argv: sensor::argv(wintext::split_command_line(&s.command_line)),
         ..Default::default()
     };
@@ -237,7 +253,8 @@ fn describe_process(sys: &System, names: &mut sensor::UserNames, s: Start) -> Pr
             && p.exe()
                 .is_some_and(|e| wintext::same_image(&e.to_string_lossy(), &s.image))
     });
-    if let Some(exe) = same.and_then(|p| p.exe()) {
+    let exe = same.and_then(|p| p.exe());
+    if let Some(exe) = exe {
         info.executable = sensor::field(&exe.display().to_string());
     }
     if let Some(sid) = &s.sid {
@@ -245,7 +262,7 @@ fn describe_process(sys: &System, names: &mut sensor::UserNames, s: Start) -> Pr
     } else if let Some(uid) = same.and_then(|p| p.user_id()) {
         info.user = names.name(&uid.to_string());
     }
-    info
+    (info, exe.is_some())
 }
 
 #[cfg(test)]
