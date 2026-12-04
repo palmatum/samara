@@ -14,7 +14,7 @@
 use samara_e2e::{ADMIN_TOKEN, Agent, Server};
 use samara_proto::v1::{
     CheckState, Event, HeartbeatRequest, HostInfo, Platform, PostureCheck, PostureReport,
-    ProcessInfo, ProcessStart, Severity, event,
+    ProcessInfo, ProcessStart, SessionEvent, Severity, event, session_event,
 };
 
 /// Each payload sets `window.__xss` if it ever runs.
@@ -90,6 +90,20 @@ async fn console_browser_fixture() {
             timestamp_ms: samara_common::now_ms(),
             severity: Severity::Info as i32,
             kind: Some(shadow),
+        },
+        // A failed sign-in, every free-text field a payload.
+        Event {
+            id: "s".into(),
+            timestamp_ms: samara_common::now_ms(),
+            severity: Severity::Info as i32,
+            kind: Some(event::Kind::Session(SessionEvent {
+                kind: session_event::Kind::LogonFailed as i32,
+                user: all.clone(),
+                method: "ssh".into(),
+                source: all.clone(),
+                detail: all.clone(),
+                session_id: all.clone(),
+            })),
         },
     ]))
     .await

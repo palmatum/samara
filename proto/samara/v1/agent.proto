@@ -272,6 +272,38 @@ message PostureReport {
   repeated PostureCheck checks = 1;
 }
 
+// Someone signing in to, out of, locking or unlocking the device, a failed
+// attempt, or a change of user (sudo, su). Self-reported like the rest of
+// the telemetry (B6). Strings are cleaned and bounded by the agent and
+// again by the server.
+message SessionEvent {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_LOGON = 1;
+    KIND_LOGOFF = 2;
+    KIND_LOCK = 3;
+    KIND_UNLOCK = 4;
+    // A sign-in that was refused (wrong password, unknown user, ...).
+    KIND_LOGON_FAILED = 5;
+    // Running as another user (sudo, su, an administrator prompt).
+    KIND_ELEVATION = 6;
+    KIND_ELEVATION_FAILED = 7;
+  }
+  Kind kind = 1;
+  // The account signing in (or being switched to), e.g. "alice",
+  // "CORP\\alice".
+  string user = 2;
+  // How: "console", "remote_desktop", "ssh", "screen_sharing", "network",
+  // "sudo", "su", or "other".
+  string method = 3;
+  // Where from, for remote sign-ins: an address or host name.
+  string source = 4;
+  // Short evidence: a failure reason, the user switching, the command run.
+  string detail = 5;
+  // Platform session or logon id, to pair a sign-in with its sign-out.
+  string session_id = 6;
+}
+
 message Event {
   // Client-generated UUID, used for idempotent ingestion.
   string id = 1;
@@ -283,6 +315,7 @@ message Event {
     FileActivity file_activity = 11;
     DlpViolation dlp_violation = 12;
     PostureReport posture_report = 13;
+    SessionEvent session = 14;
   }
 }
 

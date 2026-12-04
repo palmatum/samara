@@ -112,6 +112,15 @@
           </select>
           <button id="ex-add" type="button">Accept</button>
         </div>
+        <h3>Sign-ins</h3>
+        <p class="muted">Recent sign-ins, sign-outs, locks, failed attempts and
+          switches to another user on this device, as its agent reports them.</p>
+        <table id="sign-ins">
+          <thead><tr>
+            <th>When</th><th>What</th><th>User</th><th>How</th><th>From</th><th>Detail</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
       </section>
     </div>
 
@@ -286,6 +295,7 @@
               <select id="det-kind">
                 <option value="process">A process starting</option>
                 <option value="file">File activity</option>
+                <option value="sign_in">Sign-ins</option>
               </select>
             </div>
             <p class="muted">One pattern per line, matching the whole value, ignoring case. Put
@@ -316,6 +326,28 @@
               </span>
               <label for="det-f-executable">By process (optional)</label>
               <textarea id="det-f-executable" rows="1" spellcheck="false" autocomplete="off"></textarea>
+            </div>
+            <div id="det-sign-in" class="grid-form" hidden>
+              <span>Kinds (none = any)</span>
+              <span class="ops">
+                <label><input id="det-s-kind-logon" type="checkbox"> Signed in</label>
+                <label><input id="det-s-kind-logon_failed" type="checkbox"> Failed sign-in</label>
+                <label><input id="det-s-kind-logoff" type="checkbox"> Signed out</label>
+                <label><input id="det-s-kind-lock" type="checkbox"> Locked</label>
+                <label><input id="det-s-kind-unlock" type="checkbox"> Unlocked</label>
+                <label><input id="det-s-kind-elevation" type="checkbox"> Switched user</label>
+                <label><input id="det-s-kind-elevation_failed" type="checkbox"> Failed switch</label>
+              </span>
+              <label for="det-s-user">User</label>
+              <textarea id="det-s-user" rows="1" spellcheck="false" autocomplete="off"></textarea>
+              <label for="det-s-method">How (console, ssh, remote_desktop, screen_sharing, network, sudo, su, other)</label>
+              <textarea id="det-s-method" rows="1" spellcheck="false" autocomplete="off"></textarea>
+              <label for="det-s-source">From (address)</label>
+              <textarea id="det-s-source" rows="1" spellcheck="false" autocomplete="off"></textarea>
+              <label for="det-s-at-least">Only when this many happen (optional)</label>
+              <input id="det-s-at-least" type="number" min="2" max="1000" step="1" autocomplete="off">
+              <label for="det-s-within">within minutes, on one device</label>
+              <input id="det-s-within" type="number" min="1" max="1440" step="1" autocomplete="off">
             </div>
             <p class="controls">
               <button id="det-apply" type="button">Add rule</button>

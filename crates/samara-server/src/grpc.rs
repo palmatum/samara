@@ -22,6 +22,7 @@ use crate::compliance;
 use crate::detect;
 use crate::pki::Pki;
 use crate::posture;
+use crate::signin;
 use crate::store::{Agent, CertCheck, Store, StoreError, StoredEvent, TokenError};
 
 /// Store failures fail the call closed. Details stay in the server log.
@@ -194,6 +195,10 @@ impl AgentService for AgentApi {
         let engine = detect::Engine::new(&self.store.detection(&agent.org_id)?);
         let mut hits = Vec::new();
         let mut dropped_hits = 0usize;
+        let mut sign_ins = Vec::new();
+        // Threshold rules matched by this stream's sign-ins, with the
+        // earliest and latest matching event time.
+        let mut pending: std::collections::BTreeMap<usize, (i64, i64)> = Default::default();
         while let Some(ev) = stream.next().await {
             let mut ev = ev?;
             let kind = ev.kind.take();
@@ -239,6 +244,29 @@ impl AgentService for AgentApi {
                         }
                     }
                 }
+                Some(event::Kind::Session(e)) => {
+                    match signin::SignIn::from_report(&e, ev.timestamp_ms, received_ms) {
+                        None => "invalid sign-in event".to_string(),
+                        Some(s) => {
+                            let (now, later) = engine.sign_in(&s);
+                            for h in now {
+                                if hits.len() < MAX_HITS_PER_STREAM {
+                                    hits.push(h);
+                                } else {
+                                    dropped_hits += 1;
+                                }
+                            }
+                            for rule in later {
+                                let t = s.timestamp_ms;
+                                let span = pending.entry(rule).or_insert((t, t));
+                                *span = (span.0.min(t), span.1.max(t));
+                            }
+                            let summary = s.summary();
+                            sign_ins.push(s);
+                            summary
+                        }
+                    }
+                }
                 Some(k) => {
                     for h in engine.evaluate(&k) {
                         if hits.len() < MAX_HITS_PER_STREAM {
@@ -265,6 +293,32 @@ impl AgentService for AgentApi {
                     compliance = Some(self.compliance_summary(&agent)?);
                     if changed {
                         batch.push(event);
+                    }
+                }
+            }
+        }
+        // Threshold rules count over the device's stored sign-ins, so a
+        // burst spread over several streams is seen too.
+        if let Some(first_new) = self.store.add_sign_ins(&agent, &sign_ins)? {
+            for (rule, (from, to)) in pending {
+                let Some(window) = engine.window_ms(rule) else {
+                    continue;
+                };
+                let recent: Vec<(i64, signin::SignIn)> = self
+                    .store
+                    .sign_ins_between(
+                        &agent.id,
+                        from.saturating_sub(window),
+                        to.saturating_add(window),
+                    )?
+                    .into_iter()
+                    .map(|r| (r.seq, r.sign_in))
+                    .collect();
+                if let Some(h) = engine.threshold(rule, &recent, first_new) {
+                    if hits.len() < MAX_HITS_PER_STREAM {
+                        hits.push(h);
+                    } else {
+                        dropped_hits += 1;
                     }
                 }
             }
