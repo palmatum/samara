@@ -573,7 +573,7 @@ alters its state, or silences it.
   `HKLM\...\Run` (the install script refuses anything else).
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
   `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
-  driver, no entitlement, no `unsafe` in Samara (ETW goes through
+  driver, no entitlement, no `unsafe` in the sensors (ETW goes through
   `ferrisetw`'s safe API). On macOS the agent runs `/usr/bin/script -q
   /dev/null /usr/bin/eslogger exec` (the pseudo-terminal stops `eslogger`
   buffering output) after checking that both are root-owned regular files
@@ -876,11 +876,42 @@ un-revoke a device, or move a device to another organization.
   A missing database is created with mode 0600. It is opened with
   `SQLITE_OPEN_NOFOLLOW`, and a database the server can only read is
   refused at startup (SQLite would otherwise silently open it read-only).
+- **File permissions (Windows).** The same rules in terms of owners and
+  DACLs. "Trusted" means the server's account, SYSTEM, Administrators or
+  TrustedInstaller. At startup the server refuses the database unless:
+  - it and any `-wal`, `-shm` or `-journal` file is a regular file (not a
+    symlink or junction) with a trusted owner, and its DACL grants nobody
+    else any access (entries that are inherit-only, so don't apply to the
+    file, are ignored);
+  - its directory has a trusted owner and grants nobody else a right that
+    changes it (create, delete or rename entries, write attributes, change
+    the DACL or owner, generic write or all), and passes no access at all
+    to anyone else on to new files. New files inherit the directory's ACL,
+    so the database the server creates, and the `-wal` and `-shm` files
+    SQLite creates, are then owner-only too. This refuses a fresh folder
+    under `C:\ProgramData`, which passes on read access for Users and lets
+    them create files; the error gives the `icacls` command that fixes it;
+  - every ancestor directory, both as written and with links resolved, has
+    a trusted owner and grants nobody else the right to delete or rename
+    its entries, delete it, or change its DACL or owner. Creating entries is
+    allowed (every user can, in `C:\` and `C:\ProgramData`), like a sticky
+    `/tmp`.
+
+  The directory is resolved once (following symlinks and junctions) and
+  the resolved path is what's checked and opened, so a link in the path as
+  written, which its owner could retarget, can't redirect the open after
+  the check.
+
+  A NULL DACL (everyone has full access), an unreadable owner or DACL, and
+  any grant Samara can't evaluate (object, compound or conditional entries,
+  unknown types) are refused. Denials are ignored, which can only make the
+  check stricter. Hard links aren't counted as on Unix: making one needs
+  write access to the file, which the checks above deny to others.
 - **Only a Samara database, never a newer one.** The file must carry
   Samara's `application_id` and a schema version from 1 up to the current
-  one (3; older databases are upgraded on open: version 1 gets the audit
+  one (4; older databases are upgraded on open: version 1 gets the audit
   table, version 2 the alert hit counts, detection rules, alert journal and
-  notification cursors), or be completely empty (no application id, no version, no tables). A schema version newer than the
+  notification cursors, version 3 the per-agent event counts), or be completely empty (no application id, no version, no tables). A schema version newer than the
   server knows is refused rather than downgraded. `PRAGMA quick_check` runs
   at startup.
 - **Hardened SQLite settings.** The file is opened without URI parsing or
@@ -904,12 +935,21 @@ un-revoke a device, or move a device to another organization.
   trimmed to its newest 50,000 entries.
 
 **Code:** `crates/samara-server/src/store.rs` (`Store::open`, `check_db_path`,
-`Store::init`, `Store::enroll`), `crates/samara-server/src/grpc.rs` (`enroll`),
+`Store::init`, `Store::enroll`), `crates/samara-server/src/winacl.rs` (owner
+and DACL policy and parsing, portable; the three Win32 calls are the
+`unsafe` in Samara, each with a `SAFETY` note), `crates/samara-server/src/grpc.rs` (`enroll`),
 `crates/samara-server/src/lib.rs` (`Config::database`).
 
 **Tests:** `store.rs` (`state_survives_restart`,
 `refuses_database_others_could_modify` (modes, symlink, hard link, `-wal`,
 `-journal`, directory, ancestors including through a symlink, read-only),
+`refuses_database_others_could_modify_windows` (the same with real ACLs in
+Windows CI: read or write grants on the file, writable `-wal`/`-journal`,
+foreign owner, symlink, writable or inheriting directory, replaceable
+ancestor), `winacl.rs` (`database_files_are_owner_only`,
+`database_directory_passes_nothing_on`,
+`ancestors_may_not_let_others_replace_entries`, `acls_parse_strictly`,
+`sids_round_trip_strictly`),
 `refuses_foreign_and_newer_databases`, `failed_certificate_issue_consumes_nothing`,
 `admin_revocation_resolves_open_alerts`, `one_org_cannot_evict_another_orgs_events`,
 `heartbeats_coalesce_last_seen_writes`, `tokens_are_stored_only_as_hashes`,
@@ -927,15 +967,13 @@ the restart is still detected after it, and the clone revocation persists).
 - **No encryption at rest.** The database contains hostnames, posture
   details and alerts. Use full-disk encryption on the server. Planned with
   the PostgreSQL backend.
-- **Windows: no owner or ACL check yet; only symlinks are refused.** This
-  is exploitable with defaults: ordinary users can create files in new
-  subfolders of `C:\ProgramData`, so one could pre-create `samara.db` or
-  `samara.db-wal` before the server's first start, own it, and later
-  insert a token hash or un-revoke an agent. Until the check lands (owner
-  must be the service account, SYSTEM or Administrators; owner-only DACL
-  on creation), run the server on Linux or macOS, or put the database in a
-  directory whose ACL you have restricted to the service account and
-  Administrators *before* first start.
+- **Windows: checked at startup, not while running.** Only the server's
+  account and administrators can change the ACLs once the checks pass, so
+  a change while running needs one of them. Group membership isn't
+  expanded: a grant to a group the server's account belongs to counts as
+  someone else's, which can only refuse more. On a network share the
+  owner and DACL are the remote server's (its SYSTEM and Administrators),
+  and it enforces them; keep the database on a local disk.
 - **Database work runs on the async worker threads, behind one lock.**
   Each request does short synchronous SQLite work; a durable commit
   includes an fsync. A disk that stalls, or an external process holding

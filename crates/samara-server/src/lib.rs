@@ -18,6 +18,7 @@ pub mod oidc;
 pub mod pki;
 pub mod posture;
 pub mod store;
+pub mod winacl;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
