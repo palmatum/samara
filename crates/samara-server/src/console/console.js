@@ -1093,6 +1093,16 @@
       const same = (r) => JSON.stringify(normalizeDetections({ rules: [r] }).rules[0]);
       return det.rules.some((r) => r.id === k && same(r) === same(rule));
     }
+    const dlpRule = (b.dlp_rules || []).find((r) => r.id === k);
+    if (dlpRule) {
+      if (!dlp) return false;
+      // Classifiers and channels are sets: the editor lists them in its own order.
+      const same = (r) => {
+        const n = normalizeAgentPolicy({ dlp_rules: [r] }).dlp_rules[0];
+        return JSON.stringify({ ...n, detectors: [...n.detectors].sort(), channels: [...n.channels].sort() });
+      };
+      return dlp.dlp_rules.some((r) => r.id === k && same(r) === same(dlpRule));
+    }
     const day = 86400;
     switch (k) {
       case "min_os_version":
@@ -1114,6 +1124,8 @@
     if (check) return check[1];
     const rule = (b.detections.rules || []).find((r) => r.id === k);
     if (rule) return rule.title;
+    const dlpRule = (b.dlp_rules || []).find((r) => r.id === k);
+    if (dlpRule) return dlpRule.name;
     return SETTING_LABELS.get(k) || k;
   }
 
@@ -1168,11 +1180,13 @@
     let c;
     let bc;
     let bd;
+    let bp;
     try {
       // The form as edited, so unsaved changes aren't lost.
       c = normalizeCompliance(compRows.length ? compFromForm() : comp);
       bc = normalizeCompliance(b.compliance);
       bd = normalizeDetections(b.detections);
+      bp = normalizeAgentPolicy({ dlp_rules: b.dlp_rules || [] });
     } catch (e) {
       return setMsg("baseline-msg", "Can't add: " + e.message, "error");
     }
@@ -1180,11 +1194,13 @@
     const kept = [];
     let compDirty = false;
     let detDirty = false;
+    let dlpDirty = false;
     const day = 86400;
     for (const k of keys) {
       const label = itemLabel(b, k);
       const rules = bc.rules.filter((r) => r.check === k);
       const rule = bd.rules.find((r) => r.id === k);
+      const dlpRule = bp.dlp_rules.find((r) => r.id === k);
       let changed = false;
       if (rules.length) {
         for (const r of rules) {
@@ -1210,6 +1226,21 @@
           det = { ...det, rules: [...det.rules, rule] };
           changed = true;
           detDirty = true;
+        }
+      } else if (dlpRule) {
+        if (!dlp || dlpJson) {
+          return setMsg("baseline-msg", dlp ? "Switch Data loss rules back to the form first."
+            : "Data loss rules haven't loaded.", "error");
+        }
+        if (dlp.dlp_rules.some((x) => x.id === k)) {
+          kept.push(label);
+        } else {
+          if (dlpRuleAt !== null || dlpClsAt !== null) {
+            return setMsg("baseline-msg", "Finish editing the data loss rule first.", "error");
+          }
+          dlp.dlp_rules.push(dlpRule);
+          changed = true;
+          dlpDirty = true;
         }
       } else if (k === "min_os_version") {
         for (const p of ["windows", "macos"]) {
@@ -1238,7 +1269,7 @@
       }
       if (changed) {
         added.push(label);
-        if (!rule && !rules.length) compDirty = true;
+        if (!rule && !dlpRule && !rules.length) compDirty = true;
       }
       if (Object.hasOwn(b.notes || {}, k)) notes.set(k, b.notes[k]);
     }
@@ -1251,7 +1282,11 @@
       renderDetections();
       detChanged();
     }
-    if (!compDirty && !detDirty) renderFramework();
+    if (dlpDirty) {
+      renderDlpPolicy();
+      dlpChanged();
+    }
+    if (!compDirty && !detDirty && !dlpDirty) renderFramework();
     setMsg("baseline-msg", (added.length ? "Added " + added.join(", ") + "." : "Nothing to add.") +
       (kept.length ? " Kept your own rule for " + kept.join(", ") + "." : "") +
       (added.length ? " Review, then save each section." : ""), added.length ? "warn" : "muted");
@@ -1266,9 +1301,11 @@
     if (!b || !comp || !det) return;
     let c;
     let d;
+    let p;
     try {
       c = normalizeCompliance(b.compliance);
       d = normalizeDetections(b.detections);
+      p = normalizeAgentPolicy({ dlp_rules: b.dlp_rules || [] });
     } catch (e) {
       return setMsg("baseline-msg", "Can't load this baseline: " + e.message, "error");
     }
@@ -1284,14 +1321,32 @@
       disabled_builtin: [...new Set([...det.disabled_builtin, ...d.disabled_builtin])],
       rules: [...det.rules, ...added],
     };
+    // Data loss rules are added like detection rules, if they've loaded.
+    let dlpAdded = [];
+    if (dlp) {
+      clearDlpEditors();
+      setDlpJsonView(false);
+      $("dlp-json").value = "";
+      const haveDlp = new Set(dlp.dlp_rules.map((r) => r.id));
+      dlpAdded = p.dlp_rules.filter((r) => !haveDlp.has(r.id));
+      dlp.dlp_rules.push(...dlpAdded);
+    }
     notes = new Map(Object.entries(b.notes || {}));
     renderCompliance();
     renderDetections();
     compChanged();
     detChanged();
+    if (dlp) {
+      renderDlpPolicy();
+      dlpChanged();
+    }
     setMsg("baseline-msg", "Loaded " + b.title + ": compliance settings replaced, " +
       added.length + " detection rules added" +
       (added.length < d.rules.length ? " (" + (d.rules.length - added.length) + " already present)" : "") +
+      (p.dlp_rules.length ? ", " + (dlp ? dlpAdded.length : 0) + " data loss rules added" +
+        (!dlp ? " (data loss rules haven't loaded)"
+          : dlpAdded.length < p.dlp_rules.length ? " (" + (p.dlp_rules.length - dlpAdded.length) + " already present)" : "")
+        : "") +
       ". Review, then save each section.", "warn");
   }
 
@@ -1473,6 +1528,7 @@
 
   function dlpChanged() {
     setMsg("dlp-msg", "Unsaved changes: Save to deploy them.", "warn");
+    renderFramework();
   }
 
   function renderDlpPolicy() {
@@ -1487,7 +1543,7 @@
           dlpChanged();
         }));
       return el("tr", i === dlpRuleAt ? "selected" : null,
-        el("td", null, r.name, el("div", "muted", r.id)),
+        el("td", null, r.name, el("div", "muted", r.id), supports(r.id)),
         el("td", "detail", r.detectors.join(", ") +
           (r.min_matches > 1 ? " (at least " + r.min_matches + ")" : "")),
         el("td", null, r.channels.length ? r.channels.map((c) => named(CHANNEL, c)).join(", ") : "All"),
@@ -1672,6 +1728,7 @@
       clearDlpEditors();
       if (dlpJson) $("dlp-json").value = JSON.stringify(dlp, null, 2);
       else renderDlpPolicy();
+      renderFramework();
       setMsg("dlp-msg", "Version " + policy.version + ".");
     } catch (e) {
       if (ep !== epoch || o !== org || n !== dlpLoads) return;

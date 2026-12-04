@@ -54,12 +54,13 @@ rest.
   - see [dlp.md](dlp.md).
   - Follow-up: text from PDFs, RTF and OpenDocument (now scanned raw), and
     a fuzz target for `extract::text`.
-- [ ] **Server and console:**
+- [x] **Server and console:**
   - [x] DLP policy, including custom classifiers, in the Policies tab (#25);
   - [x] findings stored with masked samples and full file paths (organizations
     host the server themselves) (#25);
   - [x] an API, and a DLP view in the console (#25);
-  - [ ] DLP classifiers mapped into the SOC 2 and HIPAA baselines.
+  - [x] DLP rules in the SOC 2 and HIPAA baselines, mapped to their
+    requirements (#26).
 - [ ] **Agent channels:** files copied to USB and other removable drives, and
   to cloud-sync folders (OneDrive, Dropbox, iCloud Drive, Google Drive).
 

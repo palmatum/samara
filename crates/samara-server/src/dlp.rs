@@ -11,7 +11,7 @@
 //! Findings are self-reported like all telemetry (boundary B6): every
 //! field is the agent's word, cleaned and bounded here.
 
-use samara_proto::v1::{Action, DlpViolation, Policy};
+use samara_proto::v1::{Action, DlpRule, DlpViolation, Policy, Severity};
 use serde::{Deserialize, Serialize};
 
 /// Channels a rule can name. Agents' reports of anything else are stored
@@ -42,6 +42,81 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A DLP rule as admins and baselines write it, with the action and
+/// severity by name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleDoc {
+    pub id: String,
+    pub name: String,
+    pub detectors: Vec<String>,
+    #[serde(default = "one")]
+    pub min_matches: u32,
+    /// audit | alert | block
+    pub action: String,
+    /// info | low | medium | high | critical
+    pub severity: String,
+    #[serde(default)]
+    pub channels: Vec<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl RuleDoc {
+    pub fn from_rule(r: DlpRule) -> Self {
+        Self {
+            action: lower_suffix(r.action().as_str_name()),
+            severity: lower_suffix(r.severity().as_str_name()),
+            id: r.id,
+            name: r.name,
+            detectors: r.detectors,
+            min_matches: r.min_matches,
+            channels: r.channels,
+        }
+    }
+
+    /// The rule, if its action and severity are known names. The rest is
+    /// checked by [`validate`].
+    pub fn into_rule(self) -> Result<DlpRule, String> {
+        let bad = |what: &str| {
+            format!(
+                "rule {}: invalid {what}",
+                samara_common::display_safe(&self.id, 64)
+            )
+        };
+        let action = parse_action(&self.action).ok_or_else(|| bad("action"))?;
+        let severity = parse_severity(&self.severity).ok_or_else(|| bad("severity"))?;
+        Ok(DlpRule {
+            id: self.id,
+            name: self.name,
+            detectors: self.detectors,
+            min_matches: self.min_matches,
+            action: action as i32,
+            severity: severity as i32,
+            channels: self.channels,
+        })
+    }
+}
+
+fn parse_action(s: &str) -> Option<Action> {
+    Action::from_str_name(&format!("ACTION_{}", s.to_ascii_uppercase()))
+        .filter(|a| *a != Action::Unspecified)
+}
+
+fn parse_severity(s: &str) -> Option<Severity> {
+    Severity::from_str_name(&format!("SEVERITY_{}", s.to_ascii_uppercase()))
+        .filter(|v| *v != Severity::Unspecified)
+}
+
+fn lower_suffix(name: &str) -> String {
+    name.split_once('_')
+        .map(|(_, rest)| rest)
+        .unwrap_or(name)
+        .to_ascii_lowercase()
 }
 
 /// Why a DLP policy can't be used, or `Ok`.

@@ -296,6 +296,8 @@ async fn dlp_policy_is_validated() {
         with(&|p| p["dlp_classifiers"][0]["id"] = json!("us_ssn")),
         with(&|p| p["dlp_classifiers"][0]["name"] = json!("a\u{202e}")),
         with(&|p| p["dlp_classifiers"][0]["extra"] = json!(1)),
+        // A misspelt field is refused, not dropped ("channel" for "channels").
+        with(&|p| p["dlp_rules"][0]["channel"] = json!(["usb"])),
         // The rule uses a classifier that is no longer defined.
         with(&|p| p["dlp_classifiers"] = json!([])),
     ];

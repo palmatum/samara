@@ -134,8 +134,13 @@ rules** in the console). A rule says:
 The server checks a policy before saving it: classifier patterns as
 described above, ids of 1-64 `a-z`, `0-9` and `_`, unique, names of 1-100
 characters with no control characters, at most 64 rules each naming at least
-one known classifier, each once, and known channels. `GET /api/v1/dlp/classifiers`
+one known classifier, each once, and known channels. Unknown fields
+are refused, so a misspelt one isn't silently dropped. `GET /api/v1/dlp/classifiers`
 lists the built-ins and channels a rule can use.
+
+The SOC 2 and HIPAA baselines come with data loss rules that can be added
+from the Policies tab like their other items (see
+[baselines.md](baselines.md)).
 
 ## Findings on the server
 

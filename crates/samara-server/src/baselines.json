@@ -37,7 +37,7 @@
       {
         "id": "CC6.7",
         "title": "Protecting data in transit and on devices",
-        "how": "Disks are encrypted; removing encryption raises an alert."
+        "how": "Disks are encrypted, and removing encryption raises an alert. Sensitive data copied off devices is recorded, and secrets and card data raise alerts."
       },
       {
         "id": "CC6.8",
@@ -445,6 +445,56 @@
         }
       ]
     },
+    "dlp_rules": [
+      {
+        "id": "dlp_secrets",
+        "name": "Keys and tokens leaving devices",
+        "detectors": [
+          "aws_access_key",
+          "aws_secret_key",
+          "azure_storage_key",
+          "google_api_key",
+          "github_token",
+          "gitlab_token",
+          "slack_token",
+          "slack_webhook",
+          "stripe_key",
+          "private_key",
+          "credential_url"
+        ],
+        "min_matches": 1,
+        "action": "alert",
+        "severity": "high",
+        "channels": []
+      },
+      {
+        "id": "dlp_financial",
+        "name": "Card and bank data leaving devices",
+        "detectors": [
+          "credit_card",
+          "iban",
+          "aba_routing",
+          "bank_account"
+        ],
+        "min_matches": 1,
+        "action": "alert",
+        "severity": "medium",
+        "channels": []
+      },
+      {
+        "id": "dlp_personal",
+        "name": "Personal identifiers leaving devices",
+        "detectors": [
+          "us_ssn",
+          "us_passport",
+          "us_itin"
+        ],
+        "min_matches": 1,
+        "action": "audit",
+        "severity": "low",
+        "channels": []
+      }
+    ],
     "notes": {
       "firewall": [
         "CC6.1",
@@ -587,6 +637,17 @@
       ],
       "max_screen_lock_secs": [
         "CC6.1"
+      ],
+      "dlp_secrets": [
+        "CC6.1",
+        "CC6.7",
+        "CC7.2"
+      ],
+      "dlp_financial": [
+        "CC6.7"
+      ],
+      "dlp_personal": [
+        "CC6.7"
       ]
     }
   },
@@ -658,7 +719,7 @@
       {
         "id": "164.310(d)(1)",
         "title": "Device and media controls",
-        "how": "Disks are encrypted, so lost or stolen devices don't expose ePHI."
+        "how": "Disks are encrypted, so lost or stolen devices don't expose ePHI. ePHI and identifiers copied to removable media are recorded and raise alerts."
       },
       {
         "id": "164.312(a)(1)",
@@ -688,7 +749,7 @@
       {
         "id": "164.312(e)(1)",
         "title": "Transmission security",
-        "how": "The host firewall must be on."
+        "how": "The host firewall must be on. ePHI and card data sent off devices (cloud sync, uploads, email) raise alerts."
       }
     ],
     "compliance": {
@@ -1066,6 +1127,70 @@
         }
       ]
     },
+    "dlp_rules": [
+      {
+        "id": "dlp_ephi",
+        "name": "ePHI leaving devices",
+        "detectors": [
+          "us_ssn",
+          "medicare_mbi",
+          "medical_record_number"
+        ],
+        "min_matches": 1,
+        "action": "alert",
+        "severity": "high",
+        "channels": []
+      },
+      {
+        "id": "dlp_secrets",
+        "name": "Keys and tokens leaving devices",
+        "detectors": [
+          "aws_access_key",
+          "aws_secret_key",
+          "azure_storage_key",
+          "google_api_key",
+          "github_token",
+          "gitlab_token",
+          "slack_token",
+          "slack_webhook",
+          "stripe_key",
+          "private_key",
+          "credential_url",
+          "password_assignment"
+        ],
+        "min_matches": 1,
+        "action": "alert",
+        "severity": "high",
+        "channels": []
+      },
+      {
+        "id": "dlp_financial",
+        "name": "Card and bank data leaving devices",
+        "detectors": [
+          "credit_card",
+          "iban",
+          "aba_routing",
+          "bank_account"
+        ],
+        "min_matches": 1,
+        "action": "alert",
+        "severity": "medium",
+        "channels": []
+      },
+      {
+        "id": "dlp_personal",
+        "name": "Personal identifiers leaving devices",
+        "detectors": [
+          "us_ssn",
+          "us_passport",
+          "us_itin"
+        ],
+        "min_matches": 1,
+        "action": "alert",
+        "severity": "medium",
+        "channels": []
+      }
+    ],
     "notes": {
       "firewall": [
         "164.310(c)",
@@ -1191,6 +1316,23 @@
       "max_screen_lock_secs": [
         "164.312(a)(2)(iii)",
         "164.310(b)"
+      ],
+      "dlp_ephi": [
+        "164.308(a)(1)(ii)(D)",
+        "164.310(d)(1)",
+        "164.312(b)",
+        "164.312(e)(1)"
+      ],
+      "dlp_secrets": [
+        "164.308(a)(5)(ii)(D)",
+        "164.312(a)(1)"
+      ],
+      "dlp_financial": [
+        "164.312(e)(1)"
+      ],
+      "dlp_personal": [
+        "164.310(d)(1)",
+        "164.312(e)(1)"
       ]
     }
   }
