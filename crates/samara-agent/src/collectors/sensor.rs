@@ -365,14 +365,13 @@ impl Emitter {
     }
 
     fn send_event(&mut self, ev: samara_proto::v1::Event) -> bool {
-        use tokio::sync::mpsc::error::TrySendError;
         match self.sink.try_send(ev) {
             Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
+            Err(super::Refused::Full) => {
                 self.status.count_dropped();
                 true
             }
-            Err(TrySendError::Closed(_)) => false,
+            Err(super::Refused::Closed) => false,
         }
     }
 
@@ -385,7 +384,6 @@ impl Emitter {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
-    use tokio::sync::mpsc;
 
     #[test]
     fn argv_is_bounded_and_cleaned() {
@@ -442,7 +440,7 @@ mod tests {
 
     #[test]
     fn a_full_queue_drops_rather_than_blocks() {
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = crate::collectors::queue(1);
         let status = SensorStatus::default();
         status.set("ETW");
         let mut e = Emitter::new(tx, status.clone());
@@ -459,7 +457,7 @@ mod tests {
 
     #[test]
     fn rapid_identical_starts_are_counted_not_sent() {
-        let (tx, mut rx) = mpsc::channel(1_000);
+        let (tx, mut rx) = crate::collectors::queue(1_000);
         let status = SensorStatus::default();
         let mut e = Emitter::new(tx, status.clone());
         let looped = |pid| samara_proto::v1::ProcessInfo {
@@ -477,7 +475,7 @@ mod tests {
         assert!(e.emit(other));
         let mut sent = 0;
         let mut saw_other = false;
-        while let Ok(ev) = rx.try_recv() {
+        while let Some(ev) = rx.try_recv() {
             sent += 1;
             if let Some(samara_proto::v1::event::Kind::ProcessStart(p)) = ev.kind {
                 saw_other |= p.process.unwrap().pid == 9_999;
@@ -494,7 +492,7 @@ mod tests {
     #[test]
     fn repeated_sign_ins_are_capped_but_enough_get_through() {
         use samara_proto::v1::{SessionEvent, session_event::Kind};
-        let (tx, mut rx) = mpsc::channel(1_000);
+        let (tx, mut rx) = crate::collectors::queue(1_000);
         let mut e = Emitter::new(tx, SensorStatus::default());
         let fail = |user: &str| SessionEvent {
             kind: Kind::LogonFailed as i32,
@@ -507,7 +505,7 @@ mod tests {
         }
         assert!(e.emit_session(fail("root")));
         let mut users = vec![];
-        while let Ok(ev) = rx.try_recv() {
+        while let Some(ev) = rx.try_recv() {
             let Some(samara_proto::v1::event::Kind::Session(s)) = ev.kind else {
                 panic!("not a sign-in event");
             };
@@ -524,7 +522,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unavailable_native_sensor_falls_back_to_polling_at_once() {
-        let (tx, mut rx) = mpsc::channel(10);
+        let (tx, mut rx) = crate::collectors::queue(10);
         let status = SensorStatus::default();
         let calls = Arc::new(AtomicU32::new(0));
         let c = calls.clone();
@@ -551,7 +549,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failing_native_sensor_is_retried_then_abandoned() {
-        let (tx, _rx) = mpsc::channel(10);
+        let (tx, _rx) = crate::collectors::queue(10);
         let status = SensorStatus::default();
         let calls = Arc::new(AtomicU32::new(0));
         let c = calls.clone();
@@ -572,7 +570,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_native_sensor_is_tried_again_later() {
-        let (tx, _rx) = mpsc::channel(10);
+        let (tx, _rx) = crate::collectors::queue(10);
         let status = SensorStatus::default();
         let calls = Arc::new(AtomicU32::new(0));
         let c = calls.clone();
@@ -604,7 +602,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_sensor_that_ran_for_a_while_is_restarted() {
-        let (tx, _rx) = mpsc::channel(10);
+        let (tx, _rx) = crate::collectors::queue(10);
         let status = SensorStatus::default();
         let calls = Arc::new(AtomicU32::new(0));
         let c = calls.clone();

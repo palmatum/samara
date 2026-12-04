@@ -716,10 +716,15 @@ alters its state, or silences it.
   and the program path are read. **The environment `su` carries is never
   read**, and `sudo` reports only the program, not its arguments.
   Authentication events are kept only for failures, and only from
-  directory checks not made by `sshd`, `su`, `sudo` or `login` (those
-  report their own), so one wrong password counts once. Strings are
-  `display_safe` and capped like process fields, and identical sign-in
-  events are counted after the first 10 in 10 s like process starts.
+  directory checks not made by `sshd`, `su`, `sudo`, `login` or Screen
+  Sharing (those report their own, matched by full path), so one wrong
+  password counts once. Strings are `display_safe` and capped like
+  process fields, and identical sign-in events are counted after the
+  first 10 in 10 s like process starts. **Sign-ins have their own queue
+  lane** (1,000 events, `collectors::EventSink`), uploaded first, so a
+  user who fills the process queue with starts can't make the agent drop
+  the failed sign-ins it is hiding (`a_process_flood_cannot_crowd_out_sign_ins`,
+  `sign_ins_go_up_first_even_behind_a_full_queue`).
 - **Event floods** (`sensor::Emitter`, `service.rs`). Sensors never block.
   Identical starts (same parent, executable, arguments and user) after the
   first 10 in 10 s are counted, not sent; identities are hashed with a
@@ -807,7 +812,13 @@ alters its state, or silences it.
   log, which needs "Audit Logon" and "Other Logon/Logoff Events"
   auditing on). On macOS a failed SSH key offer isn't reported (only
   password, keyboard-interactive and other failures are), so a key
-  scanner raises no alert.
+  scanner raises no alert. `sudo` reports one failure after up to three
+  wrong passwords, so the repeated-failure rule needs up to 15 guesses
+  there. Distinct failed sign-ins faster than 1,000 per sync fill the
+  sign-in lane and further ones are dropped (counted in `status`).
+- An agent with a clock running fast has its timestamps clamped to when
+  they arrived, so failures queued during an outage and sent together can
+  look like a burst and raise an alert. That errs toward alerting.
 - No file hash (`sha256`) yet. No Windows signer. Windows users resolve to
   a name for local accounts only; domain accounts show as a SID. A Windows
   process that exits before it's looked up is reported with its image file

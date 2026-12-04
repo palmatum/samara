@@ -188,13 +188,16 @@ pub const SESSION_EVENTS: &[&str] = &[
 ];
 
 /// Programs whose failed authentications have an event of their own
-/// (`openssh_login`, `su`, `sudo`, `login_login`): not reported twice.
+/// (`openssh_login`, `su`, `sudo`, `login_login`, `screensharing_attach`):
+/// not reported twice. Full paths, so another program can't hide its own
+/// failures by taking one of these names.
 const OWN_EVENT: &[&str] = &[
     "/usr/libexec/sshd-session",
     "/usr/sbin/sshd",
     "/usr/bin/su",
     "/usr/bin/sudo",
     "/usr/bin/login",
+    "/System/Library/CoreServices/RemoteManagement/screensharingd.bundle/Contents/MacOS/screensharingd",
 ];
 
 /// One parsed `eslogger` line.
@@ -402,7 +405,7 @@ fn session(b: Body) -> Option<SessionEvent> {
         });
     }
     // Other failed password checks: the login window, the screen saver,
-    // Screen Sharing, `dscl -authonly`, ... Successes are left out: each
+    // `dscl -authonly`, ... Successes are left out: each
     // has its own event above, or is routine (an app unlocking a keychain).
     if let Some(a) = b.authentication {
         if a.success {
@@ -419,7 +422,6 @@ fn session(b: Body) -> Option<SessionEvent> {
         }
         let method = match by.rsplit('/').next().unwrap_or("") {
             "loginwindow" | "ScreenSaverEngine" => "console",
-            "screensharingd" => "screen_sharing",
             _ => "other",
         };
         return Some(SessionEvent {
@@ -899,6 +901,16 @@ mod tests {
         // Not twice for SSH, su or sudo; successes aren't news.
         assert!(auth("/usr/libexec/sshd-session", false).is_none());
         assert!(auth("/usr/bin/sudo", false).is_none());
+        // Nor for Screen Sharing (`screensharing_attach` reports it), but
+        // only the real one: a look-alike name elsewhere still counts.
+        assert!(
+            auth(
+                "/System/Library/CoreServices/RemoteManagement/screensharingd.bundle/Contents/MacOS/screensharingd",
+                false
+            )
+            .is_none()
+        );
+        assert_eq!(auth("/tmp/sshd", false).unwrap().method, "other");
         assert!(auth("/usr/bin/dscl", true).is_none());
         // Touch ID and other kinds without directory data are left out.
         assert!(
@@ -1019,7 +1031,7 @@ mod tests {
         if std::env::var("SAMARA_NATIVE_SENSOR_TEST").as_deref() != Ok("1") {
             return;
         }
-        let (tx, mut rx) = tokio::sync::mpsc::channel(10_000);
+        let (tx, mut rx) = crate::collectors::queue(10_000);
         let status = sensor::SensorStatus::default();
         let task = tokio::spawn(run(tx, status.clone()));
         // Listing the events, then a few seconds of running.

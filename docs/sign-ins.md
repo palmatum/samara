@@ -41,7 +41,8 @@ Each sign-in also appears in the event log as one line.
   installed macOS offers. Failed password checks at the login window,
   the screen saver and screen sharing come from authentication events. A
   refused SSH key isn't counted as a failure: clients offer keys in turn,
-  so a key that doesn't fit is normal.
+  so a key that doesn't fit is normal. A failed `sudo` counts once,
+  however many of its three tries were wrong.
 - **Windows:** not yet. Planned from the Security event log, which needs
   the "Audit Logon" and "Other Logon/Logoff Events" audit policies on.
 
