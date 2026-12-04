@@ -250,6 +250,11 @@ scoped to one organization reaching another.
   organizations). Owners are always global; other roles may be limited to
   organization ids with `orgs`. An organization outside the admin's scope
   answers 404 like an unknown one, and the organization list is filtered.
+  `GET /baselines` (the compiled-in framework starter rulesets,
+  docs/baselines.md) is readable by any signed-in admin: it holds no tenant
+  data and has no write route. Reading one changes nothing. A baseline
+  reaches an organization only when a policy admin saves the forms through
+  the usual validated PUTs.
 - **TLS on the admin listener** (`[admin_tls]`): rustls with TLS 1.3 and
   1.2, HTTP/1.1 only (HTTP/2 isn't offered). Connection limits
   (`admin::ConnLimits`): 10 s for the handshake and 10 s for request
@@ -284,7 +289,10 @@ scoped to one organization reaching another.
   refused). Only the latest load renders, so a slow reload can't show,
   and a later save restore, an older policy. The
   sections are tabs, which are page state only (never in the URL); the
-  Policies tab is hidden below policy admin, as a convenience. Server error text (for example why a policy was rejected) is
+  Policies tab is hidden below policy admin, as a convenience. Loading a
+  framework baseline only fills the forms. Its "in place" status for each
+  requirement is computed in the page from the policy shown and is
+  informational: the server's compliance evaluation is authoritative. Server error text (for example why a policy was rejected) is
   shown as text, capped at 300 characters. Endpoint-controlled strings (hostnames, OS versions, check
   titles and details) are rendered only as text nodes, never parsed as
   HTML. The page's one link is the sign-on link to `/auth/login`. The
@@ -421,6 +429,10 @@ every endpoint-controlled field. The browser test checks:
 - there is no password field;
 - nothing is in storage or cookies;
 - one tab panel is shown at a time, by click or arrow key;
+- a framework's requirements are listed with what covers them; loading
+  its ruleset fills the forms without saving (the server still has the
+  old policy), every requirement is then in place, weakening one check
+  makes its requirement "partly", and saving deploys it;
 - as owner, every admin action works through the UI (acknowledge, resolve
   a detection alert (and no Resolve button on posture alerts), save
   compliance and detection rules through the forms (a rule whose title is

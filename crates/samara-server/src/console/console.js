@@ -418,6 +418,17 @@
   // can't overwrite a newer one (e.g. the reload after a save).
   let compLoads = 0;
   let detLoads = 0;
+  let baselines = []; // starter rulesets, from the server
+  // Which framework controls each check or rule supports, while a loaded
+  // baseline is being edited. A Map: keys are rule ids, which could be
+  // "constructor" and the like.
+  let notes = new Map();
+
+  // The "supports" line under a check or rule a loaded baseline explains.
+  function supports(id) {
+    const refs = notes.get(id);
+    return Array.isArray(refs) ? el("div", "muted", "Supports " + refs.join(", ")) : "";
+  }
 
   function setMsg(id, text, cls) {
     $(id).className = cls || "muted";
@@ -511,6 +522,7 @@
 
   function detChanged() {
     setMsg("detections-msg", "Unsaved changes: Save to deploy them.", "warn");
+    renderFramework();
   }
 
   function renderDetections() {
@@ -532,7 +544,7 @@
         el("td", "detail", matchSummary(r)));
     }), 4, "No built-in rules.");
     fill($("det-rules").tBodies[0], det.rules.map((r, i) => el("tr", i === detEditing ? "selected" : null,
-      el("td", null, r.title),
+      el("td", null, r.title, supports(r.id)),
       el("td", null, r.id),
       el("td", null, r.severity),
       el("td", "detail", matchSummary(r)),
@@ -544,6 +556,7 @@
           renderDetections();
         })))), 5, "No rules of your own yet.");
     $("det-add").disabled = busy;
+    renderFramework();
   }
 
   // Lines are not trimmed: a space can matter in a pattern, and silently
@@ -688,6 +701,7 @@
 
   function compChanged() {
     setMsg("compliance-msg", "Unsaved changes: Save to apply them.", "warn");
+    renderFramework();
   }
 
   // A compliance policy in the shape the form edits; throws on anything it
@@ -762,7 +776,7 @@
       };
       compRows.push(row);
       return el("tr", null,
-        el("td", null, title, el("div", "muted", id)),
+        el("td", null, title, el("div", "muted", id), supports(id)),
         cell("", "Default", "all platforms"),
         cell("windows", "Same as all", "Windows"),
         cell("macos", "Same as all", "macOS"));
@@ -773,6 +787,7 @@
     $("comp-lock").value = inUnits(comp.max_screen_lock_secs, 60);
     $("comp-stale").value = inUnits(comp.stale_after_secs, 3600);
     $("comp-unknown").checked = comp.unknown_is_noncompliant;
+    renderFramework();
   }
 
   function compFromForm() {
@@ -831,10 +846,12 @@
     detBuiltin = [];
     comp = null;
     compRows = [];
+    notes = new Map();
+    $("baseline-msg").textContent = "";
     clearEditor();
     setDetJsonView(false);
     setCompJsonView(false);
-    for (const id of ["det-builtin", "det-rules", "comp-checks"]) $(id).tBodies[0].replaceChildren();
+    for (const id of ["det-builtin", "det-rules", "comp-checks", "fw-reqs"]) $(id).tBodies[0].replaceChildren();
     for (const id of ["compliance-json", "detections-json", "comp-min-windows", "comp-min-macos",
       "comp-lock", "comp-stale"]) {
       $(id).value = "";
@@ -856,6 +873,181 @@
     $("compliance-json").hidden = !on;
     $("compliance-form").hidden = on;
     $("compliance-mode").textContent = on ? "Back to the form" : "Edit as JSON (expert)";
+  }
+
+  // Loaded once per sign-in: the same for every organization.
+  async function loadBaselines() {
+    const ep = epoch;
+    try {
+      const got = await api("/baselines");
+      if (ep !== epoch) return;
+      baselines = got;
+      $("baseline").replaceChildren(...got.map((b, i) => {
+        const o = el("option", null, b.title);
+        o.value = String(i);
+        return o;
+      }));
+      baselineChosen();
+      $("baselines").hidden = got.length === 0;
+    } catch (e) {
+      if (ep !== epoch) return;
+      if (e instanceof AuthError) return signOut(rejected());
+      setMsg("baseline-msg", "Couldn't load baselines: " + e.message, "error");
+      $("baselines").hidden = false;
+    }
+  }
+
+  function baselineChosen() {
+    const b = baselines[Number($("baseline").value)];
+    $("baseline-desc").textContent = b ? b.framework + ". " + b.description : "";
+    renderFramework();
+  }
+
+  const SETTING_LABELS = new Map([
+    ["min_os_version", "Minimum OS version"],
+    ["max_screen_lock_secs", "Screen lock time limit"],
+    ["unknown_is_noncompliant", "Undetermined checks fail"],
+    ["stale_after_secs", "Stale device limit"],
+  ]);
+
+  // The compliance policy as the form currently shows it (unsaved edits
+  // included), or as loaded if the form can't be read.
+  function currentComp() {
+    if (compJson || !compRows.length) return comp;
+    try {
+      return compFromForm();
+    } catch {
+      return comp;
+    }
+  }
+
+  function modeIn(policy, check, platform) {
+    const r = policy.rules.find((x) => x.check === check && x.platform === platform) ||
+      policy.rules.find((x) => x.check === check && !x.platform);
+    return r ? r.mode : null;
+  }
+
+  function versionAtLeast(have, want) {
+    const parse = (v) => (/^\d+(\.\d+)*$/.test(v || "") ? v.split(".").map(Number) : null);
+    const a = parse(have);
+    const w = parse(want);
+    if (!a || !w) return false;
+    for (let i = 0; i < Math.max(a.length, w.length); i++) {
+      if ((a[i] || 0) !== (w[i] || 0)) return (a[i] || 0) > (w[i] || 0);
+    }
+    return true;
+  }
+
+  // Whether the organization's policy has baseline item `k` (a check, a
+  // setting or a rule id) at least as strictly as the baseline does.
+  function inPlace(b, k, c) {
+    const bc = b.compliance;
+    const want = (bc.rules || []).filter((r) => r.check === k);
+    if (want.length) {
+      return want.every((r) => {
+        // Only a per-platform required rule makes a check the device didn't
+        // report count as unknown (compliance.rs), so a general rule
+        // doesn't stand in for one.
+        if (r.platform && r.mode === "required") {
+          return c.rules.some((x) => x.check === k && x.platform === r.platform && x.mode === "required");
+        }
+        const m = modeIn(c, k, r.platform);
+        return m === r.mode || (r.mode === "advisory" && m === "required");
+      });
+    }
+    const rule = (b.detections.rules || []).find((r) => r.id === k);
+    if (rule) {
+      // The same rule, not just the same id.
+      const same = (r) => JSON.stringify(normalizeDetections({ rules: [r] }).rules[0]);
+      return det.rules.some((r) => r.id === k && same(r) === same(rule));
+    }
+    const day = 86400;
+    switch (k) {
+      case "min_os_version":
+        return ["windows", "macos"].every((p) => !(bc.min_os_version || {})[p] ||
+          versionAtLeast(c.min_os_version[p], bc.min_os_version[p]));
+      case "max_screen_lock_secs":
+        return c.max_screen_lock_secs !== undefined && c.max_screen_lock_secs <= bc.max_screen_lock_secs;
+      case "unknown_is_noncompliant":
+        return !bc.unknown_is_noncompliant || c.unknown_is_noncompliant;
+      case "stale_after_secs":
+        return (c.stale_after_secs || day) <= (bc.stale_after_secs || day);
+      default:
+        return false;
+    }
+  }
+
+  function itemLabel(b, k) {
+    const check = CHECKS.find(([id]) => id === k);
+    if (check) return check[1];
+    const rule = (b.detections.rules || []).find((r) => r.id === k);
+    if (rule) return rule.title;
+    return SETTING_LABELS.get(k) || k;
+  }
+
+  // The chosen framework's requirements, each with what covers it and
+  // whether the organization's policy has it in place.
+  function renderFramework() {
+    const body = $("fw-reqs").tBodies[0];
+    const b = baselines[Number($("baseline").value)];
+    if (!b) return body.replaceChildren();
+    const c = comp && det ? currentComp() : null;
+    const items = new Map(); // requirement id -> the keys that support it
+    for (const [k, refs] of Object.entries(b.notes || {})) {
+      for (const r of refs) items.set(r, [...(items.get(r) || []), k]);
+    }
+    fill(body, b.requirements.map((q) => {
+      const keys = items.get(q.id) || [];
+      const met = c ? keys.filter((k) => inPlace(b, k, c)) : [];
+      const state = !c ? null
+        : met.length === keys.length ? ["good", "In place"]
+        : met.length ? ["warn", "Partly: " + met.length + " of " + keys.length]
+        : ["bad", "Not set up"];
+      return el("tr", null,
+        el("td", null, q.id, el("div", "muted", q.title)),
+        el("td", "detail", q.how),
+        el("td", null, ...keys.map((k) => el("div", met.includes(k) ? null : "muted",
+          (met.includes(k) ? "\u2713 " : "\u2013 ") + itemLabel(b, k)))),
+        el("td", null, state ? el("span", "badge " + state[0], state[1]) : ""));
+    }), 4, "");
+  }
+
+  // Fill both forms from a baseline. Compliance is replaced; detection
+  // rules are added to the organization's own (an existing rule with the
+  // same id is kept), and built-in rules turned off stay off. Nothing is
+  // saved here.
+  function loadBaseline() {
+    const b = baselines[Number($("baseline").value)];
+    if (!b || !comp || !det) return;
+    let c;
+    let d;
+    try {
+      c = normalizeCompliance(b.compliance);
+      d = normalizeDetections(b.detections);
+    } catch (e) {
+      return setMsg("baseline-msg", "Can't load this baseline: " + e.message, "error");
+    }
+    clearEditor();
+    setCompJsonView(false);
+    setDetJsonView(false);
+    $("compliance-json").value = "";
+    $("detections-json").value = "";
+    comp = c;
+    const have = new Set(det.rules.map((r) => r.id));
+    const added = d.rules.filter((r) => !have.has(r.id));
+    det = {
+      disabled_builtin: [...new Set([...det.disabled_builtin, ...d.disabled_builtin])],
+      rules: [...det.rules, ...added],
+    };
+    notes = new Map(Object.entries(b.notes || {}));
+    renderCompliance();
+    renderDetections();
+    compChanged();
+    detChanged();
+    setMsg("baseline-msg", "Loaded " + b.title + ": compliance settings replaced, " +
+      added.length + " detection rules added" +
+      (added.length < d.rules.length ? " (" + (d.rules.length - added.length) + " already present)" : "") +
+      ". Review, then save each section.", "warn");
   }
 
   // Per-organization state that must not carry over to another one.
@@ -881,6 +1073,7 @@
       const policy = await api("/orgs/" + enc(o) + "/compliance");
       if (ep !== epoch || o !== org || n !== compLoads) return;
       comp = normalizeCompliance(policy);
+      notes = new Map();
       if (compJson) $("compliance-json").value = JSON.stringify(comp, null, 2);
       else renderCompliance();
       setMsg("compliance-msg", "Version " + policy.version + ".");
@@ -901,6 +1094,7 @@
       if (ep !== epoch || o !== org || n !== detLoads) return;
       detBuiltin = got.builtin.map((r) => normalizeDetections({ rules: [r] }).rules[0]);
       det = normalizeDetections(got.policy);
+      notes = new Map();
       clearEditor();
       if (detJson) $("detections-json").value = JSON.stringify(det, null, 2);
       else renderDetections();
@@ -932,6 +1126,7 @@
       $("tabbtn-policies").hidden = !can("policy_admin");
       showTab("devices");
       orgChanged();
+      if (can("policy_admin")) loadBaselines();
       $("login").hidden = true;
       $("dashboard").hidden = false;
       $("org-picker").hidden = false;
@@ -965,8 +1160,11 @@
       $(id).value = "";
     }
     resetPolicies();
+    baselines = [];
+    $("baseline").replaceChildren();
+    $("baseline-desc").textContent = "";
     for (const id of ["detail", "enroll-result", "enroll-controls", "compliance", "detections",
-      "new-org", "tabbtn-policies"]) {
+      "new-org", "tabbtn-policies", "baselines"]) {
       $(id).hidden = true;
     }
     showTab("devices");
@@ -1110,6 +1308,8 @@
         return "Detection rules saved.";
       });
     });
+    $("baseline").addEventListener("change", baselineChosen);
+    $("baseline-load").addEventListener("click", loadBaseline);
     $("tabs").addEventListener("keydown", tabKey);
     for (const b of tabButtons()) b.addEventListener("click", () => showTab(b.dataset.tab));
     $("new-org-create").addEventListener("click", (ev) => {

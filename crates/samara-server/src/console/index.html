@@ -120,6 +120,28 @@
     </div>
 
     <div id="tab-policies" role="tabpanel" aria-labelledby="tabbtn-policies" hidden>
+      <section id="baselines" hidden>
+        <h2>Frameworks</h2>
+        <p class="muted">Each framework's requirements that endpoints can support, the checks
+          and rules that cover them, and whether this organization's policy (including
+          unsaved form edits below) has them in place. Loading a framework's ruleset fills in the
+          forms below; nothing changes until you review them and save each one.</p>
+        <div class="controls">
+          <label for="baseline">Framework</label>
+          <select id="baseline"></select>
+          <button id="baseline-load" type="button">Load its ruleset into the forms</button>
+        </div>
+        <p id="baseline-desc" class="muted"></p>
+        <p id="baseline-msg" role="status"></p>
+        <table id="fw-reqs">
+          <thead><tr>
+            <th>Requirement</th><th>How Samara supports it</th><th>Checks and rules</th>
+            <th>This organization</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </section>
+
       <section id="compliance" hidden>
         <h2>Compliance rules</h2>
         <p class="muted">Which posture checks a device must pass. Saving re-evaluates every

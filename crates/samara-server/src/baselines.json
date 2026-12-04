@@ -1,0 +1,1197 @@
+[
+  {
+    "id": "soc2",
+    "title": "SOC 2 (Security) endpoint baseline",
+    "framework": "SOC 2 (Trust Services Criteria, Security)",
+    "description": "Laptop and desktop hardening and tamper detection that supports SOC 2 Security criteria: encryption, firewall, malware protection, patching, screen lock.",
+    "framework_refs": [
+      "CC6.1",
+      "CC6.6",
+      "CC6.7",
+      "CC6.8",
+      "CC7.1",
+      "CC7.2",
+      "CC8.1"
+    ],
+    "requirements": [
+      {
+        "id": "CC4.1",
+        "title": "Ongoing evaluation of controls",
+        "how": "Every device is re-evaluated continuously against a versioned policy."
+      },
+      {
+        "id": "CC6.1",
+        "title": "Logical access security",
+        "how": "Encryption, screen lock and firewall are required; credential theft raises an alert."
+      },
+      {
+        "id": "CC6.3",
+        "title": "Least privilege",
+        "how": "Admin rights need an explicit elevation (UAC)."
+      },
+      {
+        "id": "CC6.6",
+        "title": "Protection at the system boundary",
+        "how": "The host firewall must be on; turning it off raises an alert."
+      },
+      {
+        "id": "CC6.7",
+        "title": "Protecting data in transit and on devices",
+        "how": "Disks are encrypted; removing encryption raises an alert."
+      },
+      {
+        "id": "CC6.8",
+        "title": "Preventing malicious software",
+        "how": "Anti-malware and platform protections are required; tampering raises an alert."
+      },
+      {
+        "id": "CC7.1",
+        "title": "Detecting configuration changes",
+        "how": "Security settings are checked continuously; weakening them raises an alert."
+      },
+      {
+        "id": "CC7.2",
+        "title": "Monitoring for anomalies",
+        "how": "Detections for attacker behaviour, routed to your alert destinations."
+      },
+      {
+        "id": "CC7.3",
+        "title": "Evaluating security events",
+        "how": "Alerts carry the evidence (device, process, command line) for triage."
+      },
+      {
+        "id": "CC7.5",
+        "title": "Recovery from incidents",
+        "how": "Deleting backups or shadow copies raises an alert."
+      },
+      {
+        "id": "CC8.1",
+        "title": "Change management (patching)",
+        "how": "OS updates and a minimum OS version are enforced."
+      }
+    ],
+    "compliance": {
+      "rules": [
+        {
+          "check": "firewall",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "disk_encryption",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "os_version",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "os_updates",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "screen_lock",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "firewall",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "disk_encryption",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "os_version",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "os_updates",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "screen_lock",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "antivirus",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "uac",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "secure_boot",
+          "platform": "windows",
+          "mode": "advisory"
+        },
+        {
+          "check": "tpm",
+          "platform": "windows",
+          "mode": "advisory"
+        },
+        {
+          "check": "firewall_third_party",
+          "platform": "windows",
+          "mode": "advisory"
+        },
+        {
+          "check": "sip",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "gatekeeper",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "firewall_stealth",
+          "platform": "macos",
+          "mode": "advisory"
+        }
+      ],
+      "min_os_version": {
+        "windows": "10.0.26100",
+        "macos": "15.0"
+      },
+      "max_screen_lock_secs": 900,
+      "unknown_is_noncompliant": false,
+      "stale_after_secs": 86400
+    },
+    "detections": {
+      "disabled_builtin": [],
+      "rules": [
+        {
+          "id": "cred_tool_cmdline",
+          "title": "Credential theft tool or command (Mimikatz, LaZagne, Kerberoasting)",
+          "severity": "critical",
+          "process": {
+            "command_line": [
+              "*mimikatz*",
+              "*sekurlsa::*",
+              "*lsadump::*",
+              "*kerberos::golden*",
+              "*kerberos::ptt*",
+              "*privilege::debug*",
+              "*lazagne*",
+              "*kerberoast*",
+              "*asreproast*"
+            ]
+          }
+        },
+        {
+          "id": "lsass_dump_comsvcs",
+          "title": "LSASS memory dump via comsvcs.dll MiniDump",
+          "severity": "critical",
+          "process": {
+            "executable": [
+              "*\\rundll32.exe"
+            ],
+            "command_line": [
+              "*minidump*",
+              "*comsvcs.dll,#24*",
+              "*comsvcs.dll, #24*",
+              "*comsvcs.dll #24*",
+              "*comsvcs #24*"
+            ]
+          }
+        },
+        {
+          "id": "lsass_dump_procdump",
+          "title": "ProcDump run against LSASS",
+          "severity": "critical",
+          "process": {
+            "executable": [
+              "*\\procdump.exe",
+              "*\\procdump64.exe",
+              "*\\procdump64a.exe"
+            ],
+            "command_line": [
+              "*lsass*"
+            ]
+          }
+        },
+        {
+          "id": "sam_hive_export",
+          "title": "SAM or SECURITY registry hive saved to a file",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\reg.exe"
+            ],
+            "command_line": [
+              "* save hklm\\sam*",
+              "* save hklm\\security*",
+              "* save hkey_local_machine\\sam*",
+              "* save hkey_local_machine\\security*"
+            ]
+          }
+        },
+        {
+          "id": "defender_realtime_disabled",
+          "title": "Microsoft Defender protection turned off via PowerShell",
+          "severity": "high",
+          "process": {
+            "command_line": [
+              "*-disablerealtimemonitoring $true*",
+              "*-disablerealtimemonitoring:$true*",
+              "*-disablerealtimemonitoring 1*",
+              "*-disablebehaviormonitoring $true*",
+              "*-disableioavprotection $true*",
+              "*-disablescriptscanning $true*"
+            ]
+          }
+        },
+        {
+          "id": "defender_exclusion_added",
+          "title": "Microsoft Defender exclusion added",
+          "severity": "medium",
+          "process": {
+            "command_line": [
+              "*add-mppreference -exclusion*"
+            ]
+          }
+        },
+        {
+          "id": "defender_service_stopped",
+          "title": "Microsoft Defender service stopped or reconfigured",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\sc.exe",
+              "*\\net.exe",
+              "*\\net1.exe"
+            ],
+            "command_line": [
+              "* stop windefend*",
+              "* config windefend*",
+              "* delete windefend*"
+            ]
+          }
+        },
+        {
+          "id": "windows_firewall_disabled",
+          "title": "Windows Firewall turned off with netsh",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\netsh.exe"
+            ],
+            "command_line": [
+              "* state off*",
+              "*opmode disable*"
+            ]
+          }
+        },
+        {
+          "id": "bitlocker_decrypt",
+          "title": "BitLocker turned off (drive decryption started)",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\manage-bde.exe"
+            ],
+            "command_line": [
+              "* -off*"
+            ]
+          }
+        },
+        {
+          "id": "bitlocker_disable_powershell",
+          "title": "BitLocker turned off via PowerShell",
+          "severity": "high",
+          "process": {
+            "command_line": [
+              "*disable-bitlocker*"
+            ]
+          }
+        },
+        {
+          "id": "powershell_event_log_cleared",
+          "title": "Windows event log cleared via PowerShell",
+          "severity": "high",
+          "process": {
+            "command_line": [
+              "*clear-eventlog*"
+            ]
+          }
+        },
+        {
+          "id": "audit_policy_cleared",
+          "title": "Windows audit policy cleared",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\auditpol.exe"
+            ],
+            "command_line": [
+              "* /clear*",
+              "* /remove*",
+              "* -clear*",
+              "* -remove*"
+            ]
+          }
+        },
+        {
+          "id": "backup_catalog_deleted",
+          "title": "Windows backups or backup catalog deleted (wbadmin)",
+          "severity": "critical",
+          "process": {
+            "executable": [
+              "*\\wbadmin.exe"
+            ],
+            "command_line": [
+              "* delete catalog*",
+              "* delete systemstatebackup*",
+              "* delete backup*"
+            ]
+          }
+        },
+        {
+          "id": "macos_filevault_disabled",
+          "title": "FileVault turned off",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*/fdesetup"
+            ],
+            "command_line": [
+              "* disable*"
+            ]
+          }
+        },
+        {
+          "id": "macos_firewall_disabled",
+          "title": "macOS application firewall turned off",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*/socketfilterfw"
+            ],
+            "command_line": [
+              "*--setglobalstate off*"
+            ]
+          }
+        },
+        {
+          "id": "macos_keychain_dump",
+          "title": "Keychain dumped or browser storage key read",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*/security"
+            ],
+            "command_line": [
+              "* dump-keychain*",
+              "*safe storage*"
+            ]
+          }
+        },
+        {
+          "id": "macos_fake_password_prompt",
+          "title": "AppleScript dialog asking for a hidden answer (password phishing)",
+          "severity": "medium",
+          "process": {
+            "executable": [
+              "*/osascript"
+            ],
+            "command_line": [
+              "*with hidden answer*"
+            ]
+          }
+        },
+        {
+          "id": "macos_quarantine_disabled",
+          "title": "macOS download quarantine turned off",
+          "severity": "medium",
+          "process": {
+            "executable": [
+              "*/defaults"
+            ],
+            "command_line": [
+              "*lsquarantine -bool false*",
+              "*lsquarantine -bool no*",
+              "*lsquarantine -bool 0*"
+            ]
+          }
+        },
+        {
+          "id": "samara_agent_killed",
+          "title": "Samara agent process killed",
+          "severity": "medium",
+          "process": {
+            "executable": [
+              "*/pkill",
+              "*/killall",
+              "*\\taskkill.exe"
+            ],
+            "command_line": [
+              "*samara-agent*"
+            ]
+          }
+        }
+      ]
+    },
+    "notes": {
+      "firewall": [
+        "CC6.1",
+        "CC6.6"
+      ],
+      "firewall_third_party": [
+        "CC6.6"
+      ],
+      "firewall_stealth": [
+        "CC6.6"
+      ],
+      "disk_encryption": [
+        "CC6.1",
+        "CC6.7"
+      ],
+      "antivirus": [
+        "CC6.8"
+      ],
+      "uac": [
+        "CC6.3",
+        "CC6.8"
+      ],
+      "secure_boot": [
+        "CC6.8",
+        "CC7.1"
+      ],
+      "tpm": [
+        "CC6.1"
+      ],
+      "sip": [
+        "CC6.8",
+        "CC7.1"
+      ],
+      "gatekeeper": [
+        "CC6.8"
+      ],
+      "os_version": [
+        "CC7.1",
+        "CC8.1"
+      ],
+      "os_updates": [
+        "CC7.1",
+        "CC8.1"
+      ],
+      "screen_lock": [
+        "CC6.1"
+      ],
+      "unknown_is_noncompliant": [
+        "CC4.1",
+        "CC7.1"
+      ],
+      "stale_after_secs": [
+        "CC4.1",
+        "CC7.1"
+      ],
+      "cred_tool_cmdline": [
+        "CC6.1",
+        "CC6.8",
+        "CC7.2"
+      ],
+      "lsass_dump_comsvcs": [
+        "CC6.1",
+        "CC7.2"
+      ],
+      "lsass_dump_procdump": [
+        "CC6.1",
+        "CC7.2"
+      ],
+      "sam_hive_export": [
+        "CC6.1",
+        "CC7.2"
+      ],
+      "defender_realtime_disabled": [
+        "CC6.8",
+        "CC7.1",
+        "CC7.2"
+      ],
+      "defender_exclusion_added": [
+        "CC6.8",
+        "CC7.1"
+      ],
+      "defender_service_stopped": [
+        "CC6.8",
+        "CC7.2"
+      ],
+      "windows_firewall_disabled": [
+        "CC6.6",
+        "CC7.1"
+      ],
+      "bitlocker_decrypt": [
+        "CC6.1",
+        "CC6.7",
+        "CC7.1"
+      ],
+      "bitlocker_disable_powershell": [
+        "CC6.1",
+        "CC6.7",
+        "CC7.1"
+      ],
+      "powershell_event_log_cleared": [
+        "CC7.2",
+        "CC7.3"
+      ],
+      "audit_policy_cleared": [
+        "CC7.2",
+        "CC7.3"
+      ],
+      "backup_catalog_deleted": [
+        "CC7.2",
+        "CC7.5"
+      ],
+      "macos_filevault_disabled": [
+        "CC6.1",
+        "CC6.7",
+        "CC7.1"
+      ],
+      "macos_firewall_disabled": [
+        "CC6.6",
+        "CC7.1"
+      ],
+      "macos_keychain_dump": [
+        "CC6.1",
+        "CC7.2"
+      ],
+      "macos_fake_password_prompt": [
+        "CC6.8",
+        "CC7.2"
+      ],
+      "macos_quarantine_disabled": [
+        "CC6.8",
+        "CC7.1"
+      ],
+      "samara_agent_killed": [
+        "CC7.1",
+        "CC7.2"
+      ],
+      "min_os_version": [
+        "CC7.1",
+        "CC8.1"
+      ],
+      "max_screen_lock_secs": [
+        "CC6.1"
+      ]
+    }
+  },
+  {
+    "id": "hipaa",
+    "title": "HIPAA Security Rule endpoint baseline",
+    "framework": "HIPAA Security Rule (45 CFR Part 164, Subpart C)",
+    "description": "Stricter baseline for workstations that handle ePHI: encryption and malware protection on every platform, 10-minute screen lock, undetermined checks fail.",
+    "framework_refs": [
+      "164.308(a)(1)(ii)(D)",
+      "164.308(a)(5)(ii)(B)",
+      "164.310(c)",
+      "164.312(a)(2)(iii)",
+      "164.312(a)(2)(iv)",
+      "164.312(b)",
+      "164.312(c)(1)"
+    ],
+    "requirements": [
+      {
+        "id": "164.308(a)(1)(ii)(B)",
+        "title": "Risk management",
+        "how": "Patch level and supported OS versions are enforced on every device."
+      },
+      {
+        "id": "164.308(a)(1)(ii)(D)",
+        "title": "Information system activity review",
+        "how": "Detections raise alerts for review; devices that stop reporting go stale; undetermined checks count as failures."
+      },
+      {
+        "id": "164.308(a)(3)(i)",
+        "title": "Workforce security",
+        "how": "Admin rights need an explicit elevation (UAC)."
+      },
+      {
+        "id": "164.308(a)(5)(ii)(A)",
+        "title": "Security reminders",
+        "how": "Pending OS updates are flagged on each device."
+      },
+      {
+        "id": "164.308(a)(5)(ii)(B)",
+        "title": "Protection from malicious software",
+        "how": "Anti-malware and platform protections are required; tampering with them raises an alert."
+      },
+      {
+        "id": "164.308(a)(5)(ii)(D)",
+        "title": "Password management",
+        "how": "Attempts to steal stored passwords (keychain dumps, fake password prompts) raise alerts."
+      },
+      {
+        "id": "164.308(a)(7)(ii)(A)",
+        "title": "Data backup plan",
+        "how": "Deleting backups or shadow copies raises an alert."
+      },
+      {
+        "id": "164.308(a)(8)",
+        "title": "Evaluation",
+        "how": "Every device is re-evaluated continuously against a versioned policy."
+      },
+      {
+        "id": "164.310(b)",
+        "title": "Workstation use",
+        "how": "Workstations lock when idle."
+      },
+      {
+        "id": "164.310(c)",
+        "title": "Workstation security",
+        "how": "Host firewall and platform integrity are required on workstations."
+      },
+      {
+        "id": "164.310(d)(1)",
+        "title": "Device and media controls",
+        "how": "Disks are encrypted, so lost or stolen devices don't expose ePHI."
+      },
+      {
+        "id": "164.312(a)(1)",
+        "title": "Access control",
+        "how": "Least privilege is enforced, and credential theft attempts raise alerts."
+      },
+      {
+        "id": "164.312(a)(2)(iii)",
+        "title": "Automatic logoff",
+        "how": "The screen locks after at most 10 minutes idle."
+      },
+      {
+        "id": "164.312(a)(2)(iv)",
+        "title": "Encryption and decryption",
+        "how": "Full-disk encryption is required; turning it off raises an alert."
+      },
+      {
+        "id": "164.312(b)",
+        "title": "Audit controls",
+        "how": "Process activity is recorded; clearing logs or killing the agent raises an alert."
+      },
+      {
+        "id": "164.312(c)(1)",
+        "title": "Integrity",
+        "how": "Platform integrity protections are required; destroying backups raises an alert."
+      },
+      {
+        "id": "164.312(e)(1)",
+        "title": "Transmission security",
+        "how": "The host firewall must be on."
+      }
+    ],
+    "compliance": {
+      "rules": [
+        {
+          "check": "firewall",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "disk_encryption",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "os_version",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "os_updates",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "screen_lock",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "firewall",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "disk_encryption",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "os_version",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "os_updates",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "screen_lock",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "antivirus",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "uac",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "secure_boot",
+          "platform": "windows",
+          "mode": "required"
+        },
+        {
+          "check": "tpm",
+          "platform": "windows",
+          "mode": "advisory"
+        },
+        {
+          "check": "firewall_third_party",
+          "platform": "windows",
+          "mode": "advisory"
+        },
+        {
+          "check": "sip",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "gatekeeper",
+          "platform": "macos",
+          "mode": "required"
+        },
+        {
+          "check": "firewall_stealth",
+          "platform": "macos",
+          "mode": "advisory"
+        }
+      ],
+      "min_os_version": {
+        "windows": "10.0.26100",
+        "macos": "15.0"
+      },
+      "max_screen_lock_secs": 600,
+      "unknown_is_noncompliant": true,
+      "stale_after_secs": 86400
+    },
+    "detections": {
+      "disabled_builtin": [],
+      "rules": [
+        {
+          "id": "cred_tool_cmdline",
+          "title": "Credential theft tool or command (Mimikatz, LaZagne, Kerberoasting)",
+          "severity": "critical",
+          "process": {
+            "command_line": [
+              "*mimikatz*",
+              "*sekurlsa::*",
+              "*lsadump::*",
+              "*kerberos::golden*",
+              "*kerberos::ptt*",
+              "*privilege::debug*",
+              "*lazagne*",
+              "*kerberoast*",
+              "*asreproast*"
+            ]
+          }
+        },
+        {
+          "id": "lsass_dump_comsvcs",
+          "title": "LSASS memory dump via comsvcs.dll MiniDump",
+          "severity": "critical",
+          "process": {
+            "executable": [
+              "*\\rundll32.exe"
+            ],
+            "command_line": [
+              "*minidump*",
+              "*comsvcs.dll,#24*",
+              "*comsvcs.dll, #24*",
+              "*comsvcs.dll #24*",
+              "*comsvcs #24*"
+            ]
+          }
+        },
+        {
+          "id": "lsass_dump_procdump",
+          "title": "ProcDump run against LSASS",
+          "severity": "critical",
+          "process": {
+            "executable": [
+              "*\\procdump.exe",
+              "*\\procdump64.exe",
+              "*\\procdump64a.exe"
+            ],
+            "command_line": [
+              "*lsass*"
+            ]
+          }
+        },
+        {
+          "id": "sam_hive_export",
+          "title": "SAM or SECURITY registry hive saved to a file",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\reg.exe"
+            ],
+            "command_line": [
+              "* save hklm\\sam*",
+              "* save hklm\\security*",
+              "* save hkey_local_machine\\sam*",
+              "* save hkey_local_machine\\security*"
+            ]
+          }
+        },
+        {
+          "id": "defender_realtime_disabled",
+          "title": "Microsoft Defender protection turned off via PowerShell",
+          "severity": "high",
+          "process": {
+            "command_line": [
+              "*-disablerealtimemonitoring $true*",
+              "*-disablerealtimemonitoring:$true*",
+              "*-disablerealtimemonitoring 1*",
+              "*-disablebehaviormonitoring $true*",
+              "*-disableioavprotection $true*",
+              "*-disablescriptscanning $true*"
+            ]
+          }
+        },
+        {
+          "id": "defender_exclusion_added",
+          "title": "Microsoft Defender exclusion added",
+          "severity": "medium",
+          "process": {
+            "command_line": [
+              "*add-mppreference -exclusion*"
+            ]
+          }
+        },
+        {
+          "id": "defender_service_stopped",
+          "title": "Microsoft Defender service stopped or reconfigured",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\sc.exe",
+              "*\\net.exe",
+              "*\\net1.exe"
+            ],
+            "command_line": [
+              "* stop windefend*",
+              "* config windefend*",
+              "* delete windefend*"
+            ]
+          }
+        },
+        {
+          "id": "windows_firewall_disabled",
+          "title": "Windows Firewall turned off with netsh",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\netsh.exe"
+            ],
+            "command_line": [
+              "* state off*",
+              "*opmode disable*"
+            ]
+          }
+        },
+        {
+          "id": "bitlocker_decrypt",
+          "title": "BitLocker turned off (drive decryption started)",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\manage-bde.exe"
+            ],
+            "command_line": [
+              "* -off*"
+            ]
+          }
+        },
+        {
+          "id": "bitlocker_disable_powershell",
+          "title": "BitLocker turned off via PowerShell",
+          "severity": "high",
+          "process": {
+            "command_line": [
+              "*disable-bitlocker*"
+            ]
+          }
+        },
+        {
+          "id": "powershell_event_log_cleared",
+          "title": "Windows event log cleared via PowerShell",
+          "severity": "high",
+          "process": {
+            "command_line": [
+              "*clear-eventlog*"
+            ]
+          }
+        },
+        {
+          "id": "audit_policy_cleared",
+          "title": "Windows audit policy cleared",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*\\auditpol.exe"
+            ],
+            "command_line": [
+              "* /clear*",
+              "* /remove*",
+              "* -clear*",
+              "* -remove*"
+            ]
+          }
+        },
+        {
+          "id": "backup_catalog_deleted",
+          "title": "Windows backups or backup catalog deleted (wbadmin)",
+          "severity": "critical",
+          "process": {
+            "executable": [
+              "*\\wbadmin.exe"
+            ],
+            "command_line": [
+              "* delete catalog*",
+              "* delete systemstatebackup*",
+              "* delete backup*"
+            ]
+          }
+        },
+        {
+          "id": "macos_filevault_disabled",
+          "title": "FileVault turned off",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*/fdesetup"
+            ],
+            "command_line": [
+              "* disable*"
+            ]
+          }
+        },
+        {
+          "id": "macos_firewall_disabled",
+          "title": "macOS application firewall turned off",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*/socketfilterfw"
+            ],
+            "command_line": [
+              "*--setglobalstate off*"
+            ]
+          }
+        },
+        {
+          "id": "macos_keychain_dump",
+          "title": "Keychain dumped or browser storage key read",
+          "severity": "high",
+          "process": {
+            "executable": [
+              "*/security"
+            ],
+            "command_line": [
+              "* dump-keychain*",
+              "*safe storage*"
+            ]
+          }
+        },
+        {
+          "id": "macos_fake_password_prompt",
+          "title": "AppleScript dialog asking for a hidden answer (password phishing)",
+          "severity": "medium",
+          "process": {
+            "executable": [
+              "*/osascript"
+            ],
+            "command_line": [
+              "*with hidden answer*"
+            ]
+          }
+        },
+        {
+          "id": "macos_quarantine_disabled",
+          "title": "macOS download quarantine turned off",
+          "severity": "medium",
+          "process": {
+            "executable": [
+              "*/defaults"
+            ],
+            "command_line": [
+              "*lsquarantine -bool false*",
+              "*lsquarantine -bool no*",
+              "*lsquarantine -bool 0*"
+            ]
+          }
+        },
+        {
+          "id": "samara_agent_killed",
+          "title": "Samara agent process killed",
+          "severity": "medium",
+          "process": {
+            "executable": [
+              "*/pkill",
+              "*/killall",
+              "*\\taskkill.exe"
+            ],
+            "command_line": [
+              "*samara-agent*"
+            ]
+          }
+        }
+      ]
+    },
+    "notes": {
+      "firewall": [
+        "164.310(c)",
+        "164.312(e)(1)"
+      ],
+      "firewall_third_party": [
+        "164.310(c)"
+      ],
+      "firewall_stealth": [
+        "164.310(c)"
+      ],
+      "disk_encryption": [
+        "164.312(a)(2)(iv)",
+        "164.310(d)(1)"
+      ],
+      "antivirus": [
+        "164.308(a)(5)(ii)(B)"
+      ],
+      "uac": [
+        "164.308(a)(3)(i)",
+        "164.312(a)(1)"
+      ],
+      "secure_boot": [
+        "164.312(c)(1)",
+        "164.310(c)"
+      ],
+      "tpm": [
+        "164.312(a)(2)(iv)"
+      ],
+      "sip": [
+        "164.312(c)(1)",
+        "164.308(a)(5)(ii)(B)"
+      ],
+      "gatekeeper": [
+        "164.308(a)(5)(ii)(B)"
+      ],
+      "os_version": [
+        "164.308(a)(1)(ii)(B)"
+      ],
+      "os_updates": [
+        "164.308(a)(1)(ii)(B)",
+        "164.308(a)(5)(ii)(A)"
+      ],
+      "screen_lock": [
+        "164.312(a)(2)(iii)",
+        "164.310(b)"
+      ],
+      "unknown_is_noncompliant": [
+        "164.308(a)(1)(ii)(D)",
+        "164.308(a)(8)"
+      ],
+      "stale_after_secs": [
+        "164.308(a)(1)(ii)(D)"
+      ],
+      "cred_tool_cmdline": [
+        "164.308(a)(5)(ii)(B)",
+        "164.312(a)(1)"
+      ],
+      "lsass_dump_comsvcs": [
+        "164.312(a)(1)",
+        "164.308(a)(1)(ii)(D)"
+      ],
+      "lsass_dump_procdump": [
+        "164.312(a)(1)",
+        "164.308(a)(1)(ii)(D)"
+      ],
+      "sam_hive_export": [
+        "164.312(a)(1)",
+        "164.308(a)(1)(ii)(D)"
+      ],
+      "defender_realtime_disabled": [
+        "164.308(a)(5)(ii)(B)"
+      ],
+      "defender_exclusion_added": [
+        "164.308(a)(5)(ii)(B)"
+      ],
+      "defender_service_stopped": [
+        "164.308(a)(5)(ii)(B)"
+      ],
+      "windows_firewall_disabled": [
+        "164.310(c)"
+      ],
+      "bitlocker_decrypt": [
+        "164.312(a)(2)(iv)"
+      ],
+      "bitlocker_disable_powershell": [
+        "164.312(a)(2)(iv)"
+      ],
+      "powershell_event_log_cleared": [
+        "164.312(b)"
+      ],
+      "audit_policy_cleared": [
+        "164.312(b)"
+      ],
+      "backup_catalog_deleted": [
+        "164.308(a)(7)(ii)(A)",
+        "164.312(c)(1)"
+      ],
+      "macos_filevault_disabled": [
+        "164.312(a)(2)(iv)"
+      ],
+      "macos_firewall_disabled": [
+        "164.310(c)"
+      ],
+      "macos_keychain_dump": [
+        "164.312(a)(1)",
+        "164.308(a)(5)(ii)(D)"
+      ],
+      "macos_fake_password_prompt": [
+        "164.308(a)(5)(ii)(B)",
+        "164.308(a)(5)(ii)(D)"
+      ],
+      "macos_quarantine_disabled": [
+        "164.308(a)(5)(ii)(B)"
+      ],
+      "samara_agent_killed": [
+        "164.312(b)",
+        "164.308(a)(1)(ii)(D)"
+      ],
+      "min_os_version": [
+        "164.308(a)(1)(ii)(B)"
+      ],
+      "max_screen_lock_secs": [
+        "164.312(a)(2)(iii)",
+        "164.310(b)"
+      ]
+    }
+  }
+]

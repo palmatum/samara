@@ -75,6 +75,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/orgs/{org}/events", get(list_events))
         .route("/orgs/{org}/audit", get(org_audit))
         .route("/audit", get(all_audit))
+        .route("/baselines", get(list_baselines))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let tls = state.admin_tls.is_some();
     let mut r = Router::new()
@@ -1018,6 +1019,12 @@ async fn resolve_alert(
         )
             .into()),
     }
+}
+
+/// The starter rulesets (no tenant data): loaded into the console's forms,
+/// never applied by themselves.
+async fn list_baselines() -> ApiResult<&'static [crate::baselines::Baseline]> {
+    Ok(Json(crate::baselines::BASELINES.as_slice()))
 }
 
 async fn get_detections(

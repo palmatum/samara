@@ -331,6 +331,82 @@ try {
   check(await click("#detections-mode") &&
     await evaluate(`${ruleRow}.children[1].textContent === "ncat"`), "JSON edits shown in the form");
 
+  // Baselines: loading one fills the forms (nothing saved) for review.
+  check(await evaluate(`!document.getElementById("baselines").hidden
+    && [...document.getElementById("baseline").options].map((o) => o.textContent).length === 2`), "baselines offered");
+  await setValue("baseline", "1", "change");
+  check((await text("baseline-desc")).startsWith("HIPAA Security Rule (45 CFR Part 164"), "framework named");
+  const reqState = (id) => evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")]
+    .find((r) => r.children[0].firstChild.textContent === ${JSON.stringify(id)})?.children[3].textContent`);
+  check(await evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")].some((r) =>
+    r.children[0].textContent === "164.312(a)(2)(iv)Encryption and decryption"
+    && r.children[2].textContent.includes("Disk encryption"))`), "requirements listed with the CFR section, title and what covers it");
+  // The org saved a 10 minute lock earlier, but doesn't require the check.
+  check((await reqState("164.312(a)(2)(iii)")).startsWith("Partly"), "requirement the org's policy half covers shown as partly in place");
+  check(await reqState("164.312(c)(1)") === "Not set up", "requirement the org's policy lacks shown as not set up");
+  const versionsBefore = [await text("compliance-msg"), await text("detections-msg")];
+  check(await click("#baseline-load"), "load baseline button shown");
+  check((await text("baseline-msg")).startsWith("Loaded HIPAA") &&
+    (await text("baseline-msg")).includes("19 detection rules added"), "baseline loaded into the forms");
+  check(await modeOf("Secure Boot, Windows") === "required" && await value("comp-lock") === "10" &&
+    await evaluate(`document.getElementById("comp-unknown").checked`), "baseline compliance settings in the form");
+  check(await evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")].every((r) => r.children[3].textContent === "In place")`),
+    "every requirement in place once the ruleset is loaded");
+  // Weakening one check in the form shows at once.
+  const sb = `document.querySelector("#comp-checks select[aria-label=" + JSON.stringify("Secure Boot, Windows") + "]")`;
+  await evaluate(`${sb}.value = "advisory"; ${sb}.dispatchEvent(new Event("change")); true`);
+  check((await reqState("164.312(c)(1)")).startsWith("Partly"), "a weakened check makes its requirement partly in place");
+  await evaluate(`${sb}.value = "required"; ${sb}.dispatchEvent(new Event("change")); true`);
+  check(await reqState("164.312(c)(1)") === "In place", "and restoring it puts it back in place");
+  // A general required rule doesn't stand in for a per-platform one: only the
+  // latter makes an unreported check count against the device.
+  const sbAll = `document.querySelector("#comp-checks select[aria-label=" + JSON.stringify("Secure Boot, all platforms") + "]")`;
+  await evaluate(`${sbAll}.value = "required"; ${sbAll}.dispatchEvent(new Event("change"));
+    ${sb}.value = ""; ${sb}.dispatchEvent(new Event("change")); true`);
+  check((await reqState("164.312(c)(1)")).startsWith("Partly"), "a general rule doesn't count for a per-platform one");
+  await evaluate(`${sbAll}.value = ""; ${sbAll}.dispatchEvent(new Event("change"));
+    ${sb}.value = "required"; ${sb}.dispatchEvent(new Event("change")); true`);
+  check(await reqState("164.312(c)(1)") === "In place", "per-platform rule restored");
+  // A rule with the baseline's id but different patterns isn't the baseline's rule.
+  const editRule = (id) => evaluate(`(() => { const r = [...document.querySelectorAll("#det-rules tbody tr")]
+    .find((r) => r.children[1].textContent === ${JSON.stringify(id)});
+    const b = r && [...r.querySelectorAll("button")].find((b) => b.textContent === "Edit");
+    if (!b) return false; b.click(); return true; })()`);
+  const killPats = await (editRule("samara_agent_killed").then(() => value("det-p-command_line")));
+  await setValue("det-p-command_line", "*never-matches*");
+  await click("#det-apply");
+  check((await reqState("164.312(b)")).startsWith("Partly"), "an edited baseline rule doesn't count as in place");
+  await editRule("samara_agent_killed");
+  await setValue("det-p-command_line", killPats);
+  await click("#det-apply");
+  check(await reqState("164.312(b)") === "In place", "and restoring its patterns does");
+  // Settings count too, not just checks.
+  await setValue("comp-lock", "", "input");
+  check((await reqState("164.312(a)(2)(iii)")).startsWith("Partly"), "clearing the screen lock makes automatic logoff partly in place");
+  await setValue("comp-lock", "10", "input");
+  check(await reqState("164.312(a)(2)(iii)") === "In place", "and setting it again puts it back");
+  const ruleIds = () => evaluate(`[...document.querySelectorAll("#det-rules tbody tr")].map((r) => r.children[1].textContent)`);
+  const ids = await ruleIds();
+  check(ids[0] === "ncat" && ids.includes("samara_agent_killed") && ids.length === 20,
+    "baseline rules added after the org's own");
+  check(await evaluate(`[...document.querySelectorAll("#det-rules tbody tr")].find((r) =>
+    r.children[1].textContent === "samara_agent_killed").children[0].textContent.includes("Supports 164.")`),
+    "rules show the controls they support");
+  check((await text("compliance-msg")).startsWith("Unsaved") && (await text("detections-msg")).startsWith("Unsaved")
+    && versionsBefore.every((v) => v.startsWith("Saved") || v.startsWith("Version")), "baseline not saved by loading");
+  check(await evaluate(`(async () => (await (await fetch("/api/v1/orgs/" + ${JSON.stringify(fx.org)} + "/detections",
+    { headers: { Authorization: "Bearer " + ${JSON.stringify(fx.token)} } })).json()).policy.rules.length)()`) === 1,
+    "server still has the org's own rules only");
+  await click("#compliance-save");
+  await sleep(1500);
+  await click("#detections-save");
+  await sleep(1500);
+  check((await text("compliance-msg")).startsWith("Saved as version") && await text("detections-msg") === "Saved as version 4.",
+    "baseline saved");
+  check((await ruleIds()).length === 20 && await modeOf("Secure Boot, Windows") === "required", "saved baseline reloads");
+  check(await evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")].every((r) => r.children[3].textContent === "In place")`),
+    "saved policy has every requirement in place");
+
   await tabTo("devices");
   await evaluate(`window.confirm = () => true; true`);
   check(await click("#revoke-agent"), "revoke device button shown");
@@ -391,7 +467,7 @@ try {
     && document.getElementById("enroll-url").value === ""
     && document.getElementById("compliance-json").value === ""
     && document.getElementById("detections-json").value === ""
-    && document.querySelectorAll("#det-builtin tr td, #det-rules tr td, #comp-checks tr td").length === 0
+    && document.querySelectorAll("#det-builtin tr td, #det-rules tr td, #comp-checks tr td, #fw-reqs tr td, #baseline option").length === 0
     && ["det-title", "det-p-executable", "comp-lock", "comp-min-windows"].every((id) => document.getElementById(id).value === "")
     && document.getElementById("alerts-count").textContent === ""
     && document.getElementById("tabbtn-policies").hidden`), "sign out clears the dashboard");
