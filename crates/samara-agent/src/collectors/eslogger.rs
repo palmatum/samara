@@ -423,7 +423,7 @@ mod tests {
         let status = sensor::SensorStatus::default();
         let task = tokio::spawn(run(tx, status.clone()));
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-        assert_eq!(status.get(), "Endpoint Security (eslogger)");
+        assert_eq!(status.label(), "Endpoint Security (eslogger)");
         let marker = format!("samara-sensor-test-{}", std::process::id());
         // Not our direct child (those are filtered): via sh.
         std::process::Command::new("/bin/sh")
