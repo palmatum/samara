@@ -35,7 +35,8 @@ pub async fn run(store: Store) -> Result<()> {
 
     let (tx, mut rx) = mpsc::channel::<Event>(QUEUE_CAPACITY);
     // TODO: start/stop collectors according to `Policy.collectors`.
-    tokio::spawn(collectors::process::run(tx.clone(), Duration::from_secs(2)));
+    let sensor_status = collectors::sensor::SensorStatus::default();
+    tokio::spawn(collectors::sensor::run(tx.clone(), sensor_status.clone()));
     let (posture_interval, posture_interval_rx) = watch::channel(0u32);
     let outbox = posture::Outbox::default();
     tokio::spawn(posture::run(
@@ -82,6 +83,8 @@ pub async fn run(store: Store) -> Result<()> {
                 client = None;
             }
         }
+        let sensor = sensor_status.get();
+        status.sensor = (!sensor.is_empty()).then_some(sensor);
         if let Err(e) = store.save_status(&status) {
             warn!("could not write status: {e:#}");
         }

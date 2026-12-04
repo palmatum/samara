@@ -123,21 +123,44 @@ only).
 | `identity.pem` | agent cert + intermediate + **private key** | Secret (0600) |
 | `roots.pem` | pinned root CA(s): the agent's only trust anchors | Integrity-critical |
 | `enrollment.toml` | agent id, org, server address | Low |
-| `status.toml` | last sync, policy version, cert expiry | Low (display only) |
+| `status.toml` | last sync, policy version, cert expiry, process sensor | Low (display only) |
 | `posture.toml` | latest device health snapshot | Low (display only) |
 
-## Platform sensors (roadmap)
+## Platform sensors
 
 | Capability | Windows | macOS |
 |---|---|---|
-| Process exec | ETW Kernel-Process | Endpoint Security `NOTIFY_EXEC` |
+| Process exec | ETW Kernel-Process ✔ | Endpoint Security exec via `eslogger` ✔ |
 | File activity | Minifilter driver | Endpoint Security file events |
 | Blocking | Minifilter pre-op | ES `AUTH_*` events |
 | Network | WFP callout | Network Extension |
 | Removable media | Minifilter + volume events | DiskArbitration + ES mount |
 
-macOS needs the `com.apple.developer.endpoint-security.client` entitlement
-(granted by Apple on request) and ships as a System Extension. Windows kernel
-components need an EV certificate and Microsoft attestation signing. The
-current process collector polls the process table on every OS, as a
-development fallback.
+Process starts use what each OS offers in user mode, with no driver or
+Apple entitlement:
+
+- **Windows:** a real-time ETW session named `Samara-Process` on
+  `Microsoft-Windows-Kernel-Process`. The agent must run as Administrator or
+  SYSTEM (the service does). Command line and user are looked up from the
+  process table as each start arrives.
+- **macOS 13+:** Apple's `/usr/bin/eslogger exec`, run by the agent as a
+  supervised child. It needs root and **Full Disk Access** for the agent:
+  grant it with an MDM PPPC profile, or by hand in System Settings → Privacy
+  & Security → Full Disk Access.
+- **Elsewhere, or when the native sensor can't run:** polling the process
+  table every 2 seconds, which misses short-lived processes.
+
+A native sensor that dies is restarted; after three failures within a minute
+each, or when it can't run at all, the agent falls back to polling. `status`
+shows which is running:
+
+```
+Process sensor  ETW (Microsoft-Windows-Kernel-Process)
+Process sensor  polling (native sensor unavailable: eslogger exited: ERR_NOT_PERMITTED ...)
+```
+
+Observing is all these do. Blocking and file, network and removable-media
+events need the macOS `com.apple.developer.endpoint-security.client`
+entitlement (granted by Apple on request) with a System Extension, and on
+Windows a kernel driver with an EV certificate and Microsoft attestation
+signing.

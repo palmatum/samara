@@ -55,6 +55,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+        env:
+          # Hosted Windows runners are elevated: exercise the real ETW sensor.
+          SAMARA_NATIVE_SENSOR_TEST: ${{ matrix.os == 'windows-latest' && '1' || '' }}
 
   deny:
     runs-on: ubuntu-latest

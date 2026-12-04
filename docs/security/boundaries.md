@@ -571,6 +571,31 @@ alters its state, or silences it.
   root/admin-only tree: `/Library/Samara` via a LaunchAgent in
   `/Library/LaunchAgents`, and a quoted `Program Files` path in
   `HKLM\...\Run` (the install script refuses anything else).
+- **Native process sensors are untrusted input** (`collectors/sensor.rs`,
+  `etw.rs`, `eslogger.rs`). They are user mode only: no driver, no
+  entitlement, no `unsafe` in Samara (ETW goes through `ferrisetw`'s safe
+  API). On macOS the agent runs `/usr/bin/script -q /dev/null
+  /usr/bin/eslogger exec` (the pseudo-terminal stops `eslogger` buffering
+  output) after checking that both are root-owned regular files that aren't
+  group- or world-writable, with a cleared environment, no shell and
+  kill-on-drop. Output lines are capped at 1 MiB (longer ones are discarded
+  without being buffered). Each line is parsed into a fixed serde shape
+  where unknown fields are ignored and out-of-range numbers reject the
+  event. **The event's `env` (environment variables, which can hold
+  secrets) is never read.** On Windows the agent runs its own real-time
+  session, `Samara-Process` on `Microsoft-Windows-Kernel-Process`
+  (keyword `PROCESS`), and takes over a leftover session with that name.
+  The ETW callback only copies pid, parent pid and image path into a
+  bounded queue. Command line and user come from the process table, and
+  are used only if that pid's parent still matches, so a reused pid can't
+  lend another process's command line. Every string from either sensor is
+  `display_safe`, and capped: 4,096 characters per field, at most 128
+  arguments and 32 KiB per process. Sensors never block: when a queue
+  fills, events are dropped and counted. Starts by the agent's own helper
+  processes are skipped. If the native sensor can't run (not
+  root/Administrator, no Full Disk Access, three failures within a minute
+  each), the agent falls back to polling. The sensor in use, and why the
+  native one isn't, appears as "Process sensor" in `status`.
 
 **Gaps**
 - **Windows: release blocker.** `%ProgramData%` default ACLs let ordinary
@@ -620,6 +645,18 @@ alters its state, or silences it.
   self-protection; a heartbeat-gap alert on the server so a silenced agent
   becomes visible.
 - Windows ACLs (see above and B5).
+- **Process telemetry is self-reported and best-effort.** Administrators can
+  stop the sensor (`logman stop Samara-Process -ets`, kill `eslogger`), or
+  starve it. An externally stopped session is noticed and restarted; after
+  three quick failures the agent falls back to polling, which misses
+  short-lived processes, and only `status` shows it. The server doesn't
+  alert on this yet. Dropped events (full queues) are only logged
+  locally. No file hash (`sha256`) yet. No Windows signer. A Windows user is
+  resolved to a name only for local accounts; domain accounts show as a
+  SID. ETW process starts don't carry the command line, so a process that
+  exits before it's looked up is reported with its image path only. On
+  macOS `eslogger` needs Full Disk Access for the agent under launchd.
+  Without it, the agent polls.
 
 ## B7: Tenant isolation
 

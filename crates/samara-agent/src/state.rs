@@ -59,6 +59,9 @@ pub struct Status {
     pub organization_name: Option<String>,
     /// The backend's compliance verdict from the last heartbeat.
     pub compliance: Option<Compliance>,
+    /// Which process sensor is running (native or polling, and why).
+    #[serde(default)]
+    pub sensor: Option<String>,
 }
 
 /// Display copy of the server's `ComplianceSummary`.
