@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Portable process-start collector that polls the process table.
 //!
-//! Polling misses short-lived processes, so this is a development fallback
-//! until the native ETW / Endpoint Security sensors exist.
+//! Polling misses short-lived processes, so this is only the fallback for
+//! when the native sensor ([`super::sensor`]) can't run.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -31,12 +31,11 @@ pub async fn run(sink: EventSink, interval: Duration) {
             let info = ProcessInfo {
                 pid: pid.as_u32(),
                 ppid: p.parent().map(|pp| pp.as_u32()).unwrap_or_default(),
-                executable: p.exe().map(|e| e.display().to_string()).unwrap_or_default(),
-                argv: p
-                    .cmd()
-                    .iter()
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect(),
+                executable: p
+                    .exe()
+                    .map(|e| super::sensor::field(&e.display().to_string()))
+                    .unwrap_or_default(),
+                argv: super::sensor::argv(p.cmd().iter().map(|a| a.to_string_lossy())),
                 ..Default::default()
             };
             let ev = Event {

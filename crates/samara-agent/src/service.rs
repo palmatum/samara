@@ -35,7 +35,8 @@ pub async fn run(store: Store) -> Result<()> {
 
     let (tx, mut rx) = mpsc::channel::<Event>(QUEUE_CAPACITY);
     // TODO: start/stop collectors according to `Policy.collectors`.
-    tokio::spawn(collectors::process::run(tx.clone(), Duration::from_secs(2)));
+    let sensor_status = collectors::sensor::SensorStatus::default();
+    tokio::spawn(collectors::sensor::run(tx.clone(), sensor_status.clone()));
     let (posture_interval, posture_interval_rx) = watch::channel(0u32);
     let outbox = posture::Outbox::default();
     tokio::spawn(posture::run(
@@ -82,6 +83,8 @@ pub async fn run(store: Store) -> Result<()> {
                 client = None;
             }
         }
+        let sensor = sensor_status.get();
+        status.sensor = (!sensor.is_empty()).then_some(sensor);
         if let Err(e) = store.save_status(&status) {
             warn!("could not write status: {e:#}");
         }
@@ -89,17 +92,51 @@ pub async fn run(store: Store) -> Result<()> {
             0 => DEFAULT_HEARTBEAT_SECS,
             s => s,
         };
-        // Sync early when a fresh posture report is waiting. After a failed
-        // sync keep the normal back-off so a broken server isn't hammered.
+        // Sync early when a fresh posture report is waiting or the event
+        // queue is filling up. After a failed sync keep the normal back-off
+        // so a broken server isn't hammered.
         if status.last_error.is_none() {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(secs.into())) => {}
                 _ = outbox.ready() => {}
+                _ = filling(&rx) => {}
             }
         } else {
             tokio::time::sleep(Duration::from_secs(secs.into())).await;
         }
     }
+}
+
+/// Resolves once the event queue is at least half full.
+async fn filling(rx: &mpsc::Receiver<Event>) {
+    while rx.len() < QUEUE_CAPACITY / 2 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Empty the queue, a batch per request, so a busy machine (or a user
+/// starting processes in a loop) can't outpace uploads. Bounded at one
+/// queue's worth, so a flood can't keep a sync going forever.
+async fn upload_queued(
+    rx: &mut mpsc::Receiver<Event>,
+    mut upload: impl AsyncFnMut(Vec<Event>) -> Result<()>,
+) -> Result<()> {
+    for _ in 0..QUEUE_CAPACITY.div_ceil(MAX_BATCH) {
+        let mut batch = Vec::new();
+        while batch.len() < MAX_BATCH {
+            match rx.try_recv() {
+                Ok(ev) => batch.push(ev),
+                Err(_) => break,
+            }
+        }
+        let n = batch.len();
+        if n == 0 {
+            break;
+        }
+        upload(batch).await?;
+        info!(events = n, "uploaded events");
+    }
+    Ok(())
 }
 
 /// One round-trip with the server. Returns true if the identity was rotated.
@@ -158,18 +195,11 @@ async fn sync_once(
     }
 
     // TODO: durable on-disk queue so events survive restarts and outages.
-    let mut batch = Vec::new();
-    while batch.len() < MAX_BATCH {
-        match rx.try_recv() {
-            Ok(ev) => batch.push(ev),
-            Err(_) => break,
-        }
-    }
-    if !batch.is_empty() {
-        let n = batch.len();
+    upload_queued(rx, async |batch| {
         client.report_events(tokio_stream::iter(batch)).await?;
-        info!(events = n, "uploaded events");
-    }
+        anyhow::Ok(())
+    })
+    .await?;
 
     renew_if_due(store, client, status).await
 }
@@ -200,4 +230,50 @@ async fn renew_if_due(
     )?;
     status.cert_not_after_ms = Some(new_not_after);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_sync_empties_the_queue_in_batches() {
+        let (tx, mut rx) = mpsc::channel(QUEUE_CAPACITY);
+        for _ in 0..QUEUE_CAPACITY {
+            tx.try_send(Event::default()).unwrap();
+        }
+        let mut sizes = Vec::new();
+        upload_queued(&mut rx, async |b: Vec<Event>| {
+            sizes.push(b.len());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(sizes, vec![MAX_BATCH; QUEUE_CAPACITY / MAX_BATCH]);
+        assert!(rx.is_empty());
+        // Refilled faster than it drains: still bounded to one queue's worth.
+        for _ in 0..2_500 {
+            tx.try_send(Event::default()).unwrap();
+        }
+        let mut sent = 0;
+        upload_queued(&mut rx, async |b: Vec<Event>| {
+            sent += b.len();
+            for _ in 0..b.len() {
+                let _ = tx.try_send(Event::default());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(sent, QUEUE_CAPACITY);
+        // A failed upload stops the sync.
+        let mut calls = 0;
+        let r = upload_queued(&mut rx, async |_| {
+            calls += 1;
+            anyhow::bail!("down")
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
+    }
 }

@@ -57,8 +57,11 @@ process.
 
 ## Roadmap
 
-1. **Native sensors**: Windows ETW + minifilter + WFP; macOS Endpoint Security
-   + Network Extension (see `crates/samara-agent/src/collectors/mod.rs`).
+1. **Native sensors**: process starts from ETW (Windows) and Endpoint
+   Security via `eslogger` (macOS), user mode with polling as the fallback,
+   done (boundary B6). Next: file hashes and signers, then minifilter + WFP
+   and a System Extension + Network Extension, which need Microsoft and
+   Apple sign-off (see `crates/samara-agent/src/collectors/mod.rs`).
 2. **Admin hardening**: TLS, OIDC SSO, per-org roles and a hash-chained,
    append-only audit log done. Next: signed audit checkpoints and export,
    re-authentication for sensitive operations (boundary B4 gaps).

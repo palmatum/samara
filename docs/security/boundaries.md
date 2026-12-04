@@ -571,6 +571,50 @@ alters its state, or silences it.
   root/admin-only tree: `/Library/Samara` via a LaunchAgent in
   `/Library/LaunchAgents`, and a quoted `Program Files` path in
   `HKLM\...\Run` (the install script refuses anything else).
+- **Native process sensors are untrusted input** (`collectors/sensor.rs`,
+  `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
+  driver, no entitlement, no `unsafe` in Samara (ETW goes through
+  `ferrisetw`'s safe API). On macOS the agent runs `/usr/bin/script -q
+  /dev/null /usr/bin/eslogger exec` (the pseudo-terminal stops `eslogger`
+  buffering output) after checking that both are root-owned regular files
+  that aren't group- or world-writable, with a cleared environment, no
+  shell and kill-on-drop. Output lines are capped at 16 MiB: above the
+  worst case an exec can produce, 1 MiB of arguments and environment
+  (`kern.argmax`) with six-fold JSON escaping. A longer line is still
+  reported, as a flagged "oversized event". Invalid UTF-8 is replaced, not
+  rejected. Each line is parsed into a fixed serde shape: unknown fields
+  are ignored, and an out-of-range pid, parent pid or uid rejects the
+  event. **The event's `env` (environment variables, which can hold
+  secrets) is never read.** On Windows the agent runs its own real-time
+  kernel session, `Samara-Process`, with the process provider (a private
+  system-logger session, not the shared NT Kernel Logger). It takes over
+  a leftover session with that name, which only administrators can
+  create. The ETW callback copies the event's pid, parent pid, command
+  line (at most 64 KiB), user SID and image name into a bounded queue. The
+  command line is split per Windows rules and the SID decoded in safe,
+  strict Rust. The full executable path comes from the process table, and
+  only when parent, start time (within 2 s) and image name match. The
+  image name is compared as raw code-page bytes, so non-ASCII names still
+  match, and below the kernel's 15-byte cut it must match in full.
+  Otherwise the image name stands in, with non-ASCII shown as `?`, or
+  `(unknown)` if there is none. Every string from either
+  sensor is `display_safe`, and capped: 4,096 characters per field, at
+  most 128 arguments and 32 KiB per process. **When the caps cut a
+  command line, a final `[samara: truncated]` argument marks it.** Starts
+  by the agent's own helper processes are skipped.
+- **Event floods** (`sensor::Emitter`, `service.rs`). Sensors never block.
+  Identical starts (same parent, executable, arguments and user) after the
+  first 10 in 10 s are counted, not sent; identities are hashed with a
+  per-run random key. On Windows only a start whose full path was proven
+  can count as a repeat: the command line and image name can be copied by
+  a different binary, so a start without a proven path is always sent. A full queue drops and counts. Each sync uploads
+  the whole queue (10,000 events, in batches of 1,000), and the agent syncs
+  early once the queue is half full. If the native sensor can't run (not
+  root/Administrator, no Full Disk Access, or three failures within a
+  minute each) the agent polls instead, and tries the native sensor again
+  every 10 minutes. `status` shows a "Process sensor" row: which sensor is
+  running, why the native one isn't, and how many starts were dropped or
+  not sent as repeats.
 
 **Gaps**
 - **Windows: release blocker.** `%ProgramData%` default ACLs let ordinary
@@ -620,6 +664,31 @@ alters its state, or silences it.
   self-protection; a heartbeat-gap alert on the server so a silenced agent
   becomes visible.
 - Windows ACLs (see above and B5).
+- **Process telemetry is self-reported and best-effort.** Administrators can
+  stop the sensor (`logman stop Samara-Process -ets`, kill `eslogger`). An
+  externally stopped session is noticed and restarted. After three quick
+  failures the agent polls, which misses short-lived processes, until its
+  next retry. The server doesn't hear about fallbacks, drops or repeat
+  suppression yet: they show only in local `status` and logs. Planned:
+  sensor health in the heartbeat, and a server alert.
+- Any user can make process starts faster than the agent uploads them, for
+  example many distinct commands in a tight loop over a slow or down link.
+  Once the queue is full, further starts, including ones that matter, are
+  dropped (and counted). Repeats of one command are suppressed instead, but
+  the first 10 per 10 s always go through. Events in memory are lost if the
+  agent restarts; there is no on-disk queue yet. On the server, one agent
+  can hold at most a fifth of its organization's stored events (20,000);
+  past that its own oldest go, so a flooding endpoint can't evict the
+  others' history. Detection still evaluates every event.
+- A process can pad its command line so the part after the caps isn't
+  sent. The `[samara: truncated]` marker shows this happened; detection
+  rules see only the kept part.
+- No file hash (`sha256`) yet. No Windows signer. Windows users resolve to
+  a name for local accounts only; domain accounts show as a SID. A Windows
+  process that exits before it's looked up is reported with its image file
+  name (up to 15 characters, no directory) instead of the full path. On
+  macOS, `eslogger` needs Full Disk Access for the agent under launchd;
+  without it the agent polls.
 
 ## B7: Tenant isolation
 
@@ -825,8 +894,10 @@ un-revoke a device, or move a device to another organization.
   strings read back from the database are mapped to the fixed sets the API
   documents, so a tampered row can't inject arbitrary strings there.
 - **Bounded growth and cost.** The per-org caps on events (100 000) and
-  alerts (10 000) apply on disk as they did in memory. A per-org event
-  count is kept in the same transaction, so trimming to the cap deletes
+  alerts (10 000) apply on disk as they did in memory. Within an org, each
+  agent keeps at most 20 000 events (its own oldest are trimmed first), so
+  one flooding endpoint can't evict the rest of the org's history.
+  Per-org and per-agent event counts are kept in the same transaction, so trimming to the cap deletes
   only the excess rather than scanning the org's events on every report.
   Heartbeats rewrite `last_seen` at most every 15 s unless host details
   changed, so they don't cost a durable write each. The alert journal is

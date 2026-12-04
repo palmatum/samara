@@ -88,6 +88,9 @@ fn build(
         status.last_sync_ms.map_or("never".into(), |t| ago(now - t)),
     ));
     rows.push(("Policy version", status.policy_version.to_string()));
+    if let Some(s) = &status.sensor {
+        rows.push(("Process sensor", safe(s, 200)));
+    }
     if let Some(t) = status.cert_not_after_ms {
         rows.push((
             "Cert expires",

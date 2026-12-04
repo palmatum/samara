@@ -36,5 +36,11 @@ pem = "4"
 base64 = "0.23.1"
 serde_json = "1.0.154"
 
+[target.'cfg(windows)'.dependencies]
+ferrisetw = "1.2.0"
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
