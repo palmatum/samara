@@ -309,7 +309,9 @@ mod walk {
             .read(true)
             // The user's own programs can still write or delete the file.
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            // Backup semantics: a directory opens too, and is then refused
+            // as not a file.
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(&at)
             .map_err(|_| Skip::Unreadable)?;
         // And where it really is: inside the volume, whatever happened to
