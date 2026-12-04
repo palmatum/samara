@@ -535,12 +535,27 @@ rotate keys without re-touching every endpoint.
 - The agent key and cert share one file (`identity.pem`), so rotation is one
   atomic rename. A crash cannot leave a mismatched key/cert pair.
 - Agents rotate their key at every renewal.
+- `reissue-server-cert` replaces the server leaf under the existing
+  intermediate, refusing an intermediate the pinned root didn't sign, whose
+  key doesn't match, or that expires within 7 days. The root (and so every
+  pin) is unchanged. It refuses to drop a name the current certificate has
+  (enrolled agents keep the name they enrolled with) unless told with
+  `--drop-name`, and names agents couldn't match.
+- At start the server refuses a server key that isn't the certificate's,
+  and an `agent_public_url` host the certificate doesn't cover (DNS names
+  matched as agents match them: case-insensitive, wildcard only as one
+  whole leftmost label).
 - Rotation runbooks: [pki.md](pki.md).
 
 **Code:** `crates/samara-server/src/pki.rs`, `crates/samara-agent/src/state.rs`,
 `crates/samara-agent/src/identity.rs`.
 
-**Tests:** `pki::tests::*`, `identity::tests::*`,
+**Tests:** `pki::tests::*` (including `reissue_keeps_the_root_and_changes_the_leaf`,
+`reissue_refuses_a_broken_pki`, `load_refuses_a_key_that_is_not_the_certificates`,
+`server_names_match_like_agents_check_them`, `reissue_refuses_to_drop_names_unless_told`,
+`names_agents_cannot_match_are_refused`, `reissue_refuses_an_intermediate_about_to_expire`),
+e2e `reissued_server_certificate_keeps_agents_and_pins` (real handshakes, old and new agents),
+`tests::agent_url_must_be_covered_by_the_server_certificate`, `identity::tests::*`,
 `state::tests::file_modes_are_exact_regardless_of_umask`,
 `renewal_rotates_key_and_keeps_identity`.
 
@@ -548,7 +563,8 @@ rotate keys without re-touching every endpoint.
 - `init-pki` writes the root key to disk, which is for development only. It
   warns at init and on every server start. Production tooling for an offline
   or HSM root is needed.
-- No tooling yet to rotate the intermediate or server leaf (manual).
+- No tooling yet to rotate the intermediate (manual). The server leaf has
+  `reissue-server-cert`, but nothing reminds you before it expires.
 - Windows: key files do not yet get restrictive ACLs. Planned: SYSTEM-only
   ACLs, then CNG/TPM-backed non-exportable keys. macOS: Keychain or Secure
   Enclave.
