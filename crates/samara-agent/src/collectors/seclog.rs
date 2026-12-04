@@ -356,18 +356,23 @@ pub async fn run(sink: super::EventSink, status: sensor::SensorStatus) {
     let wevtutil = crate::posture::exec::windows_root()
         .join("System32")
         .join("wevtutil.exe");
-    let read = async |args: Vec<String>| {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        match crate::posture::exec::run(&wevtutil, &args, std::time::Duration::from_secs(30)).await
-        {
-            Ok(o) if o.success => Some(o.stdout),
-            Ok(o) => {
-                tracing::warn!(error = %sensor::field(o.stderr.trim()), "reading the Security log failed");
-                None
-            }
-            Err(e) => {
-                tracing::warn!("reading the Security log failed: {e:#}");
-                None
+    // Each query's future owns what it uses, so the task stays `Send`.
+    let read = move |args: Vec<String>| {
+        let wevtutil = wevtutil.clone();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            match crate::posture::exec::run(&wevtutil, &args, std::time::Duration::from_secs(30))
+                .await
+            {
+                Ok(o) if o.success => Some(o.stdout),
+                Ok(o) => {
+                    tracing::warn!(error = %sensor::field(o.stderr.trim()), "reading the Security log failed");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("reading the Security log failed: {e:#}");
+                    None
+                }
             }
         }
     };
@@ -376,8 +381,8 @@ pub async fn run(sink: super::EventSink, status: sensor::SensorStatus) {
 
 /// The polling loop, over any way of running a `wevtutil` query (`read`
 /// returns its output, or `None` if it failed).
-pub async fn follow(
-    mut read: impl AsyncFnMut(Vec<String>) -> Option<String>,
+pub async fn follow<F: Future<Output = Option<String>>>(
+    mut read: impl FnMut(Vec<String>) -> F,
     sink: super::EventSink,
     status: sensor::SensorStatus,
 ) {
@@ -454,7 +459,9 @@ pub async fn follow(
 }
 
 /// The newest record number, if the query worked and returned one.
-async fn latest(read: &mut impl AsyncFnMut(Vec<String>) -> Option<String>) -> Option<u64> {
+async fn latest<F: Future<Output = Option<String>>>(
+    read: &mut impl FnMut(Vec<String>) -> F,
+) -> Option<u64> {
     let out = read(latest_args()).await?;
     parse(&out).last().map(|r| r.record_id)
 }
@@ -909,25 +916,27 @@ mod tests {
             Arc::new(Mutex::new(vec![logon(100, &[("LogonType", "2")])]));
         let asked: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
         let (l, a) = (log.clone(), asked.clone());
-        let read = async move |args: Vec<String>| {
-            a.lock().unwrap().push(args.clone());
-            let log = l.lock().unwrap();
-            let after: u64 = args[2]
-                .split("EventRecordID>")
-                .nth(1)
-                .map(|n| n.trim_end_matches("]]").parse().unwrap())
-                .unwrap_or(0);
-            let ids = |e: &&String| parse(e)[0].record_id;
-            if args == latest_args() {
-                return Some(log.last().cloned().unwrap_or_default());
-            }
-            Some(
-                log.iter()
-                    .filter(|e| ids(e) > after)
-                    .take(BATCH as usize)
-                    .cloned()
-                    .collect::<String>(),
-            )
+        let read = move |args: Vec<String>| {
+            std::future::ready((|| {
+                a.lock().unwrap().push(args.clone());
+                let log = l.lock().unwrap();
+                let after: u64 = args[2]
+                    .split("EventRecordID>")
+                    .nth(1)
+                    .map(|n| n.trim_end_matches("]]").parse().unwrap())
+                    .unwrap_or(0);
+                let ids = |e: &&String| parse(e)[0].record_id;
+                if args == latest_args() {
+                    return Some(log.last().cloned().unwrap_or_default());
+                }
+                Some(
+                    log.iter()
+                        .filter(|e| ids(e) > after)
+                        .take(BATCH as usize)
+                        .cloned()
+                        .collect::<String>(),
+                )
+            })())
         };
         let (tx, mut rx) = crate::collectors::queue(10_000);
         let task = tokio::spawn(follow(read, tx, sensor::SensorStatus::default()));
@@ -1007,28 +1016,30 @@ mod tests {
         let glitch = Arc::new(Mutex::new(true));
         let fresh = Arc::new(Mutex::new(String::new()));
         let (g, f) = (glitch.clone(), fresh.clone());
-        let read = async move |args: Vec<String>| {
-            if args == latest_args() {
-                return Some(if *g.lock().unwrap() {
-                    "<Event><<</Event>".to_string()
-                } else {
-                    logon(3, &[])
-                });
-            }
-            let after: u64 = args[2]
-                .split("EventRecordID>")
-                .nth(1)
-                .map(|n| n.trim_end_matches("]]").parse().unwrap())
-                .unwrap();
-            let all = format!("{old}{}", f.lock().unwrap());
-            Some(
-                parse(&all)
-                    .iter()
-                    .zip(all.split_inclusive("</Event>"))
-                    .filter(|(r, _)| r.record_id > after)
-                    .map(|(_, x)| x.to_string())
-                    .collect(),
-            )
+        let read = move |args: Vec<String>| {
+            std::future::ready((|| {
+                if args == latest_args() {
+                    return Some(if *g.lock().unwrap() {
+                        "<Event><<</Event>".to_string()
+                    } else {
+                        logon(3, &[])
+                    });
+                }
+                let after: u64 = args[2]
+                    .split("EventRecordID>")
+                    .nth(1)
+                    .map(|n| n.trim_end_matches("]]").parse().unwrap())
+                    .unwrap();
+                let all = format!("{old}{}", f.lock().unwrap());
+                Some(
+                    parse(&all)
+                        .iter()
+                        .zip(all.split_inclusive("</Event>"))
+                        .filter(|(r, _)| r.record_id > after)
+                        .map(|(_, x)| x.to_string())
+                        .collect(),
+                )
+            })())
         };
         let (tx, mut rx) = crate::collectors::queue(100);
         let _task = tokio::spawn(follow(read, tx, sensor::SensorStatus::default()));
