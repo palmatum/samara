@@ -228,7 +228,8 @@ pub fn check_path(path: &std::path::Path, me: &str, kind: Kind) -> anyhow::Resul
             Kind::Dir => format!(
                 "restrict it to SYSTEM, Administrators and the service account: \
                  icacls \"{}\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F \
-                 *S-1-5-32-544:(OI)(CI)F *{me}:(OI)(CI)F",
+                 *S-1-5-32-544:(OI)(CI)F *{me}:(OI)(CI)F (if someone else owns it, \
+                 delete it and create it again as an administrator)",
                 path.display()
             ),
             Kind::Ancestor => "move the database somewhere else, or remove the access".into(),

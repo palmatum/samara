@@ -897,6 +897,11 @@ un-revoke a device, or move a device to another organization.
     allowed (every user can, in `C:\` and `C:\ProgramData`), like a sticky
     `/tmp`.
 
+  The directory is resolved once (following symlinks and junctions) and
+  the resolved path is what's checked and opened, so a link in the path as
+  written, which its owner could retarget, can't redirect the open after
+  the check.
+
   A NULL DACL (everyone has full access), an unreadable owner or DACL, and
   any grant Samara can't evaluate (object, compound or conditional entries,
   unknown types) are refused. Denials are ignored, which can only make the
@@ -966,7 +971,9 @@ the restart is still detected after it, and the clone revocation persists).
   account and administrators can change the ACLs once the checks pass, so
   a change while running needs one of them. Group membership isn't
   expanded: a grant to a group the server's account belongs to counts as
-  someone else's, which can only refuse more.
+  someone else's, which can only refuse more. On a network share the
+  owner and DACL are the remote server's (its SYSTEM and Administrators),
+  and it enforces them; keep the database on a local disk.
 - **Database work runs on the async worker threads, behind one lock.**
   Each request does short synchronous SQLite work; a durable commit
   includes an fsync. A disk that stalls, or an external process holding

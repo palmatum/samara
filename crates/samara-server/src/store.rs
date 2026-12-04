@@ -750,14 +750,13 @@ impl Store {
     /// users could modify (see [`check_db_path`]) and a file that is not a
     /// Samara database or comes from a newer server version.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        check_db_path(path)?;
+        // Check and open the same resolved path: resolving the path again
+        // here would follow a link its owner could retarget in between.
+        let real = check_db_path(path)?;
         // No SQLITE_OPEN_CREATE (check_db_path created the file with safe
         // permissions), no SQLITE_OPEN_URI (the path is a plain path), and
-        // NOFOLLOW against a symlink swapped in after the check. NOFOLLOW
-        // refuses a symlink anywhere in the path (macOS's /var is one), so
-        // open the resolved path; check_db_path checked its ancestors too.
-        let real =
-            std::fs::canonicalize(path).with_context(|| format!("database {}", path.display()))?;
+        // NOFOLLOW against a symlink swapped in after the check (it refuses
+        // a symlink anywhere in the path, so the path must be resolved).
         let conn = Connection::open_with_flags(
             &real,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -1858,11 +1857,23 @@ impl Store {
 /// replaced). Windows: the same rules in terms of owners and DACLs (see
 /// [`crate::winacl`]); the directory also must not pass any access for
 /// others on to new files, since files inherit its ACL.
-pub fn check_db_path(path: &Path) -> anyhow::Result<()> {
-    let dir = match path.parent() {
+pub fn check_db_path(path: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let written = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => std::path::PathBuf::from("."),
     };
+    let name = path
+        .file_name()
+        .with_context(|| format!("database {}: no file name", path.display()))?;
+    // Resolve links in the directory once and check (and open) that: a link
+    // in the path as written (a junction pre-created under C:\ProgramData,
+    // a symlink in a sticky directory) can be retargeted by its owner
+    // between a check and a later resolution. The resolved path has no
+    // links, and the ancestor checks stop anyone else renaming its parts.
+    // The file itself isn't resolved; a link there is refused.
+    let dir = std::fs::canonicalize(&written)
+        .with_context(|| format!("database directory {}", written.display()))?;
+    let path = &dir.join(name);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1879,11 +1890,9 @@ pub fn check_db_path(path: &Path) -> anyhow::Result<()> {
         // Every ancestor, both as written and with symlinks resolved: one
         // that others can write (and isn't sticky) lets them rename the
         // database directory away and substitute their own.
-        let lexical = std::path::absolute(&dir)
-            .with_context(|| format!("database directory {}", dir.display()))?;
-        let real = std::fs::canonicalize(&dir)
-            .with_context(|| format!("database directory {}", dir.display()))?;
-        for a in lexical.ancestors().chain(real.ancestors()).skip(1) {
+        let lexical = std::path::absolute(&written)
+            .with_context(|| format!("database directory {}", written.display()))?;
+        for a in lexical.ancestors().skip(1).chain(dir.ancestors().skip(1)) {
             let m = std::fs::metadata(a)
                 .with_context(|| format!("database directory ancestor {}", a.display()))?;
             let others_write = m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0;
@@ -1909,7 +1918,7 @@ pub fn check_db_path(path: &Path) -> anyhow::Result<()> {
             }
             Ok(_) => {}
         }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.to_string_lossy();
         for (file, required) in [
             (path.to_path_buf(), true),
             (dir.join(format!("{name}-wal")), false),
@@ -1947,11 +1956,9 @@ pub fn check_db_path(path: &Path) -> anyhow::Result<()> {
         // The directory first: new files (this one, and SQLite's -wal and
         // -shm) inherit its ACL, which this limits to trusted accounts.
         check_path(&dir, &me, Kind::Dir)?;
-        let lexical = std::path::absolute(&dir)
-            .with_context(|| format!("database directory {}", dir.display()))?;
-        let real = std::fs::canonicalize(&dir)
-            .with_context(|| format!("database directory {}", dir.display()))?;
-        for a in lexical.ancestors().chain(real.ancestors()).skip(1) {
+        let lexical = std::path::absolute(&written)
+            .with_context(|| format!("database directory {}", written.display()))?;
+        for a in lexical.ancestors().skip(1).chain(dir.ancestors().skip(1)) {
             check_path(a, &me, Kind::Ancestor)?;
         }
         match std::fs::symlink_metadata(path) {
@@ -1967,7 +1974,7 @@ pub fn check_db_path(path: &Path) -> anyhow::Result<()> {
             }
             Ok(_) => {}
         }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.to_string_lossy();
         for (file, required) in [
             (path.to_path_buf(), true),
             (dir.join(format!("{name}-wal")), false),
@@ -1993,7 +2000,7 @@ pub fn check_db_path(path: &Path) -> anyhow::Result<()> {
         let _ = &dir;
         bail!("database permission checks aren't implemented on this platform");
     }
-    Ok(())
+    Ok(path.clone())
 }
 
 #[cfg(test)]
@@ -2971,6 +2978,12 @@ mod tests {
         assert!(msg.contains("ancestor"), "{msg}");
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o1777)).unwrap();
         assert!(Store::open(&ndb).is_ok(), "sticky ancestor refused");
+        // What's checked is the resolved path, and that's what is opened: a
+        // link in the path as written can be retargeted by its owner.
+        assert_eq!(
+            check_db_path(&via.join("samara.db")).unwrap(),
+            std::fs::canonicalize(&ndb).unwrap()
+        );
 
         // Read-only for us: refused at startup, not on every request. (Root
         // ignores permissions, so this can only be checked unprivileged.)
@@ -3051,6 +3064,8 @@ mod tests {
         for grant in ["(WD)", "(AD)", "(DC)", "(OI)(R)", "(OI)(IO)(R)"] {
             icacls(dir.path(), &["/grant", &format!("{USERS}:{grant}")]);
             refused(&db, "database directory");
+            let msg = format!("{:#}", Store::open(&db).err().unwrap());
+            assert!(!msg.contains("ancestor"), "{msg}");
             icacls(dir.path(), &["/remove:g", USERS]);
         }
         // Listing it is fine.
@@ -3071,6 +3086,16 @@ mod tests {
         }
         icacls(&a, &["/grant", &format!("{USERS}:(WD,AD)")]);
         assert!(Store::open(&ndb).is_ok());
+        // What's checked is the resolved path, and that's what is opened: a
+        // junction or symlink in the path as written can be retargeted by
+        // its owner (creating a symlink may need privileges).
+        let via = dir.path().join("via");
+        if std::os::windows::fs::symlink_dir(&nested, &via).is_ok() {
+            assert_eq!(
+                check_db_path(&via.join("samara.db")).unwrap(),
+                std::fs::canonicalize(&ndb).unwrap()
+            );
+        }
     }
 
     /// A tampered row can't put an arbitrary string where the API promises
