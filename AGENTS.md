@@ -43,6 +43,8 @@ Copilot, Codex, etc.). They are in addition to
    your diff (for Claude Code: `/security-review`), address the findings,
    and summarize the review in the PR's Security review section, including
    anything you could not resolve.
+5. Check off what it delivers in `docs/roadmap.md`, with the PR number, and
+   add any follow-up work or gaps it leaves to the right section.
 
 ## Product constraints to respect
 
