@@ -453,6 +453,21 @@ async fn roles_gate_every_mutation() {
             Role::Owner,
             200,
         ),
+        // No such device / exception: the handler's 404, past the gate.
+        (
+            "POST",
+            format!("/api/v1/orgs/{o}/exceptions"),
+            Some(json!({"agent_id": "none", "check": "tpm", "reason": "r"})),
+            Role::PolicyAdmin,
+            404,
+        ),
+        (
+            "POST",
+            format!("/api/v1/orgs/{o}/exceptions/none/revoke"),
+            None,
+            Role::PolicyAdmin,
+            404,
+        ),
         (
             "POST",
             format!("/api/v1/orgs/{o}/agents/{agent_id}/revoke"),
@@ -471,6 +486,7 @@ async fn roles_gate_every_mutation() {
         format!("/api/v1/orgs/{o}/compliance"),
         format!("/api/v1/orgs/{o}/detections"),
         format!("/api/v1/orgs/{o}/settings"),
+        format!("/api/v1/orgs/{o}/exceptions"),
         format!("/api/v1/orgs/{o}/agents/{agent_id}/compliance"),
     ];
     // No posture reported yet: the handler's 404, past the gate.
@@ -557,6 +573,7 @@ async fn scoped_admins_see_and_change_only_their_orgs() {
         format!("/api/v1/orgs/{other}/alerts"),
         format!("/api/v1/orgs/{other}/enrollment-tokens"),
         format!("/api/v1/orgs/{other}/settings"),
+        format!("/api/v1/orgs/{other}/exceptions"),
     ] {
         assert_eq!(
             s.get(&server, &path).await.status,
@@ -580,6 +597,11 @@ async fn scoped_admins_see_and_change_only_their_orgs() {
             format!("/api/v1/orgs/{other}/agents/{}/revoke", agent_b.agent_id()),
             None,
         ),
+        (
+            "POST",
+            format!("/api/v1/orgs/{other}/exceptions"),
+            Some(json!({"agent_id": agent_b.agent_id(), "check": "secure_boot", "reason": "r"})),
+        ),
     ] {
         let p = s
             .send(&server, method, &path, &[(CSRF_HEADER, &csrf)], body)
@@ -587,6 +609,14 @@ async fn scoped_admins_see_and_change_only_their_orgs() {
         assert_eq!(p.status, StatusCode::NOT_FOUND, "{method} {path}");
     }
     assert!(!server.app.store.agents(other).unwrap()[0].revoked);
+    assert!(
+        server
+            .app
+            .store
+            .exceptions(other, None, 10)
+            .unwrap()
+            .is_empty()
+    );
     // Its own org works.
     let own = format!("/api/v1/orgs/{}/policy", a.id);
     let p = s

@@ -103,12 +103,7 @@ impl AgentApi {
     }
 
     fn compliance_summary(&self, agent: &Agent) -> Result<ComplianceSummary, Status> {
-        let eval = compliance::evaluate(
-            self.store.posture(&agent.org_id, &agent.id)?.as_ref(),
-            agent.platform,
-            &self.store.compliance(&agent.org_id)?,
-            samara_common::now_ms(),
-        );
+        let eval = compliance::evaluate_agent(&self.store, agent, samara_common::now_ms())?;
         Ok(ComplianceSummary {
             state: eval.proto_state() as i32,
             failing_check_ids: eval.failing.clone(),

@@ -12,7 +12,7 @@ use samara_proto::v1::{ComplianceState, Platform};
 use serde::{Deserialize, Serialize};
 
 use crate::posture::{Posture, valid_check_id};
-use crate::store::{Agent, Failing, Store};
+use crate::store::{Agent, CheckException, Failing, Store};
 
 pub const MAX_RULES: usize = 256;
 
@@ -223,8 +223,9 @@ pub struct EvaluatedCheck {
     pub mode: Mode,
     /// What the agent reported.
     pub reported: &'static str,
-    /// After org thresholds and modes: pass, fail, warn, unknown,
-    /// not_applicable or ignored.
+    /// After org thresholds, modes and exceptions: pass, fail, warn,
+    /// unknown, not_applicable, ignored or excepted (a required check that
+    /// fails or is undetermined, accepted on this device).
     pub outcome: &'static str,
     pub detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,6 +241,9 @@ pub struct Evaluation {
     /// Required checks counted as failures (alerts are opened for these).
     pub failing: Vec<String>,
     pub ignored: Vec<String>,
+    /// Required checks that would count against the device but are
+    /// accepted on it by an exception.
+    pub excepted: Vec<String>,
     pub checks: Vec<EvaluatedCheck>,
 }
 
@@ -259,10 +263,12 @@ impl Evaluation {
     }
 }
 
+/// `exceptions` are the device's; only those in force at `now_ms` count.
 pub fn evaluate(
     posture: Option<&Posture>,
     platform: i32,
     policy: &CompliancePolicy,
+    exceptions: &[CheckException],
     now_ms: i64,
 ) -> Evaluation {
     let Some(posture) = posture else {
@@ -272,11 +278,17 @@ pub fn evaluate(
             received_ms: None,
             failing: vec![],
             ignored: vec![],
+            excepted: vec![],
             checks: vec![],
         };
     };
+    let accepted = |id: &str| {
+        exceptions
+            .iter()
+            .find(|e| e.check_id == id && e.active(now_ms))
+    };
     let mut checks = Vec::with_capacity(posture.checks.len());
-    let (mut failing, mut ignored, mut any_unknown) = (vec![], vec![], false);
+    let (mut failing, mut ignored, mut excepted, mut any_unknown) = (vec![], vec![], vec![], false);
     for c in &posture.checks {
         let mode = policy.mode_for(&c.id, platform, c.severity);
         let (mut outcome, mut reason) = (c.state, None);
@@ -307,10 +319,16 @@ pub fn evaluate(
             }
             _ => {}
         }
+        let counts = mode == Mode::Required && matches!(outcome, "fail" | "unknown");
         match mode {
             Mode::Ignore => {
                 outcome = "ignored";
                 ignored.push(c.id.clone());
+            }
+            _ if counts && let Some(e) = accepted(&c.id) => {
+                outcome = "excepted";
+                reason = Some(excepted_reason(e, reason.as_deref()));
+                excepted.push(c.id.clone());
             }
             Mode::Required if outcome == "fail" => failing.push(c.id.clone()),
             Mode::Required if outcome == "unknown" => {
@@ -356,12 +374,21 @@ pub fn evaluate(
         {
             continue;
         }
-        let reason = if policy.unknown_is_noncompliant {
+        let (outcome, reason) = if let Some(e) = accepted(id) {
+            excepted.push(id.to_string());
+            (
+                "excepted",
+                excepted_reason(e, Some("required but not reported by the device")),
+            )
+        } else if policy.unknown_is_noncompliant {
             failing.push(id.to_string());
-            "required but not reported by the device; policy requires a result"
+            (
+                "unknown",
+                "required but not reported by the device; policy requires a result".into(),
+            )
         } else {
             any_unknown = true;
-            "required but not reported by the device"
+            ("unknown", "required but not reported by the device".into())
         };
         checks.push(EvaluatedCheck {
             id: id.to_string(),
@@ -369,9 +396,9 @@ pub fn evaluate(
             severity: "medium",
             mode: Mode::Required,
             reported: "not_reported",
-            outcome: "unknown",
+            outcome,
             detail: String::new(),
-            reason: Some(reason.into()),
+            reason: Some(reason),
         });
     }
     let stale_ms = i64::from(match policy.stale_after_secs {
@@ -393,16 +420,44 @@ pub fn evaluate(
         received_ms: Some(posture.received_ms),
         failing,
         ignored,
+        excepted,
         checks,
     }
+}
+
+/// "accepted on this device by alice@example.com: VM without Secure Boot
+/// (was: <why it would have failed>)". The text is shown as-is to admins.
+fn excepted_reason(e: &CheckException, was: Option<&str>) -> String {
+    let mut r = format!("accepted on this device by {}: {}", e.created_by, e.reason);
+    if let Some(w) = was {
+        r.push_str(&format!(" (was: {w})"));
+    }
+    r
+}
+
+/// Evaluate an agent with everything that applies to it: its latest
+/// posture, its org's policy and the exceptions in force on it.
+pub fn evaluate_agent(
+    store: &Store,
+    agent: &Agent,
+    now_ms: i64,
+) -> crate::store::Result<Evaluation> {
+    let policy = store.compliance(&agent.org_id)?;
+    let posture = store.posture(&agent.org_id, &agent.id)?;
+    let exceptions = store.active_exceptions(&agent.org_id, &agent.id, now_ms)?;
+    Ok(evaluate(
+        posture.as_ref(),
+        agent.platform,
+        &policy,
+        &exceptions,
+        now_ms,
+    ))
 }
 
 /// Evaluate an agent's latest posture against its org's policy and
 /// reconcile its alerts. Revoked agents have all their alerts resolved.
 pub fn reevaluate(store: &Store, agent: &Agent, now_ms: i64) -> crate::store::Result<Evaluation> {
-    let policy = store.compliance(&agent.org_id)?;
-    let posture = store.posture(&agent.org_id, &agent.id)?;
-    let eval = evaluate(posture.as_ref(), agent.platform, &policy, now_ms);
+    let eval = evaluate_agent(store, agent, now_ms)?;
     let failing: Vec<Failing> = if agent.revoked {
         vec![]
     } else {
@@ -460,13 +515,124 @@ mod tests {
         }
     }
 
+    fn exception(check: &str) -> CheckException {
+        CheckException {
+            id: "x1".into(),
+            org_id: "o".into(),
+            agent_id: "a".into(),
+            check_id: check.into(),
+            reason: "VM: no Secure Boot".into(),
+            created_by: "alice@example.com".into(),
+            created_ms: 0,
+            expires_ms: None,
+            revoked_ms: None,
+            revoked_by: None,
+        }
+    }
+
+    #[test]
+    fn exceptions_accept_only_what_would_count_against_the_device() {
+        let pol = CompliancePolicy::default();
+        let p = posture(vec![
+            check("secure_boot", "fail", "high", ""),
+            check("firewall", "fail", "high", ""),
+            check("gatekeeper", "pass", "high", ""),
+            check("os_updates", "fail", "low", ""), // advisory by default
+        ]);
+        let ex = [
+            exception("secure_boot"),
+            exception("gatekeeper"),
+            exception("os_updates"),
+        ];
+        let e = evaluate(Some(&p), WIN, &pol, &ex, 1_000_000);
+        // The accepted failure no longer counts; the other one still does.
+        assert_eq!(e.failing, ["firewall"]);
+        assert_eq!(e.excepted, ["secure_boot"]);
+        assert_eq!(e.state, "noncompliant");
+        let sb = e.checks.iter().find(|c| c.id == "secure_boot").unwrap();
+        assert_eq!((sb.reported, sb.outcome), ("fail", "excepted"));
+        assert!(
+            sb.reason
+                .as_deref()
+                .unwrap()
+                .contains("alice@example.com: VM: no Secure Boot")
+        );
+        // A passing check shows as passing, so a fixed device is visible;
+        // an advisory one never counted, so there is nothing to accept.
+        let outcome = |id: &str| e.checks.iter().find(|c| c.id == id).unwrap().outcome;
+        assert_eq!(outcome("gatekeeper"), "pass");
+        assert_eq!(outcome("os_updates"), "fail");
+        // With the other failure accepted too, the device is compliant.
+        let ex = [exception("secure_boot"), exception("firewall")];
+        assert_eq!(
+            evaluate(Some(&p), WIN, &pol, &ex, 1_000_000).state,
+            "compliant"
+        );
+        // Exceptions only apply to the check they name.
+        assert_eq!(
+            evaluate(Some(&p), WIN, &pol, &[exception("sip")], 1_000_000).failing,
+            ["secure_boot", "firewall"]
+        );
+    }
+
+    #[test]
+    fn exceptions_cover_undetermined_and_missing_checks() {
+        let mut pol = CompliancePolicy {
+            rules: vec![rule("tpm", Some(PlatformName::Windows), Mode::Required)],
+            unknown_is_noncompliant: true,
+            ..Default::default()
+        };
+        let p = posture(vec![check("secure_boot", "unknown", "high", "")]);
+        let e = evaluate(Some(&p), WIN, &pol, &[], 1_000_000);
+        assert_eq!(e.failing, ["secure_boot", "tpm"]);
+        let ex = [exception("secure_boot"), exception("tpm")];
+        let e = evaluate(Some(&p), WIN, &pol, &ex, 1_000_000);
+        assert!(e.failing.is_empty(), "{:?}", e.failing);
+        assert_eq!(e.excepted, ["secure_boot", "tpm"]);
+        assert_eq!(e.state, "compliant");
+        let tpm = e.checks.iter().find(|c| c.id == "tpm").unwrap();
+        assert_eq!((tpm.reported, tpm.outcome), ("not_reported", "excepted"));
+        // Undetermined without the strict setting: unknown, unless accepted.
+        pol.unknown_is_noncompliant = false;
+        assert_eq!(
+            evaluate(Some(&p), WIN, &pol, &[], 1_000_000).state,
+            "unknown"
+        );
+        assert_eq!(
+            evaluate(Some(&p), WIN, &pol, &ex, 1_000_000).state,
+            "compliant"
+        );
+    }
+
+    #[test]
+    fn expired_and_revoked_exceptions_do_not_count() {
+        let pol = CompliancePolicy::default();
+        let p = posture(vec![check("secure_boot", "fail", "high", "")]);
+        let mut ex = exception("secure_boot");
+        ex.expires_ms = Some(1_000_001);
+        assert_eq!(
+            evaluate(Some(&p), WIN, &pol, &[ex.clone()], 1_000_000).state,
+            "compliant"
+        );
+        assert_eq!(
+            evaluate(Some(&p), WIN, &pol, &[ex.clone()], 1_000_001).state,
+            "noncompliant"
+        );
+        ex.expires_ms = None;
+        ex.revoked_ms = Some(5);
+        assert_eq!(
+            evaluate(Some(&p), WIN, &pol, &[ex], 1_000_000).state,
+            "noncompliant"
+        );
+    }
+
     #[test]
     fn default_modes_follow_severity() {
         let p = posture(vec![
             check("firewall", "fail", "high", ""),
             check("firewall_stealth", "fail", "low", ""),
         ]);
-        let e = evaluate(Some(&p), MAC, &CompliancePolicy::default(), 1_000_000);
+        let e = evaluate(Some(&p), MAC, &CompliancePolicy::default(), &[], 1_000_000);
         assert_eq!(e.state, "noncompliant");
         assert_eq!(e.failing, vec!["firewall"]);
         assert_eq!(e.checks[1].mode, Mode::Advisory);
@@ -479,10 +645,10 @@ mod tests {
             ..Default::default()
         };
         let p = posture(vec![check("firewall", "fail", "high", "")]);
-        let win = evaluate(Some(&p), WIN, &pol, 1_000_000);
+        let win = evaluate(Some(&p), WIN, &pol, &[], 1_000_000);
         assert_eq!((win.state, win.checks[0].outcome), ("compliant", "ignored"));
         assert_eq!(win.ignored, vec!["firewall"]);
-        let mac = evaluate(Some(&p), MAC, &pol, 1_000_000);
+        let mac = evaluate(Some(&p), MAC, &pol, &[], 1_000_000);
         assert_eq!(mac.state, "noncompliant");
     }
 
@@ -497,10 +663,13 @@ mod tests {
         };
         let p = posture(vec![check("tpm", "fail", "medium", "")]);
         assert_eq!(
-            evaluate(Some(&p), WIN, &pol, 1_000_000).state,
+            evaluate(Some(&p), WIN, &pol, &[], 1_000_000).state,
             "noncompliant"
         );
-        assert_eq!(evaluate(Some(&p), MAC, &pol, 1_000_000).state, "compliant");
+        assert_eq!(
+            evaluate(Some(&p), MAC, &pol, &[], 1_000_000).state,
+            "compliant"
+        );
     }
 
     #[test]
@@ -514,7 +683,7 @@ mod tests {
         };
         let eval = |v: &str, plat| {
             let p = posture(vec![check("os_version", "pass", "medium", v)]);
-            evaluate(Some(&p), plat, &pol, 1_000_000).checks[0].outcome
+            evaluate(Some(&p), plat, &pol, &[], 1_000_000).checks[0].outcome
         };
         assert_eq!(eval("10.0.26100.1", WIN), "pass");
         assert_eq!(eval("10.0.22631.4460", WIN), "pass");
@@ -545,7 +714,7 @@ mod tests {
             ..Default::default()
         };
         let p = posture(vec![check("disk_encryption", "pass", "high", "")]);
-        let e = evaluate(Some(&p), WIN, &pol, 1_000_000);
+        let e = evaluate(Some(&p), WIN, &pol, &[], 1_000_000);
         assert_eq!(e.state, "unknown");
         let missing: Vec<&str> = e
             .checks
@@ -554,7 +723,7 @@ mod tests {
             .map(|c| c.id.as_str())
             .collect();
         assert_eq!(missing, ["firewall_third_party", "screen_lock"]);
-        let e = evaluate(Some(&p), MAC, &pol, 1_000_000);
+        let e = evaluate(Some(&p), MAC, &pol, &[], 1_000_000);
         let missing: Vec<&str> = e
             .checks
             .iter()
@@ -564,19 +733,19 @@ mod tests {
         assert_eq!(missing, ["os_version", "screen_lock"]);
         // A Linux (or unspecified) platform has no desktop expectations.
         assert_eq!(
-            evaluate(Some(&p), Platform::Linux as i32, &pol, 1_000_000).state,
+            evaluate(Some(&p), Platform::Linux as i32, &pol, &[], 1_000_000).state,
             "compliant"
         );
         // Fail-closed when the org asks for it.
         pol.unknown_is_noncompliant = true;
-        let e = evaluate(Some(&p), MAC, &pol, 1_000_000);
+        let e = evaluate(Some(&p), MAC, &pol, &[], 1_000_000);
         assert_eq!(e.state, "noncompliant");
         assert_eq!(e.failing, ["os_version", "screen_lock"]);
         // Ignoring it removes the expectation.
         pol.rules
             .push(rule("screen_lock", Some(PlatformName::Macos), Mode::Ignore));
         assert_eq!(
-            evaluate(Some(&p), MAC, &pol, 1_000_000).failing,
+            evaluate(Some(&p), MAC, &pol, &[], 1_000_000).failing,
             ["os_version"]
         );
     }
@@ -604,7 +773,7 @@ mod tests {
         };
         let eval = |state, v: &str| {
             let p = posture(vec![check("screen_lock", state, "medium", v)]);
-            evaluate(Some(&p), WIN, &pol, 1_000_000).checks[0].outcome
+            evaluate(Some(&p), WIN, &pol, &[], 1_000_000).checks[0].outcome
         };
         assert_eq!(eval("pass", "600"), "fail"); // agent's 900 s default is laxer
         assert_eq!(eval("fail", "120"), "pass");
@@ -616,16 +785,19 @@ mod tests {
     fn unknown_and_stale_states() {
         let p = posture(vec![check("firewall", "unknown", "high", "")]);
         let mut pol = CompliancePolicy::default();
-        assert_eq!(evaluate(Some(&p), WIN, &pol, 1_000_000).state, "unknown");
+        assert_eq!(
+            evaluate(Some(&p), WIN, &pol, &[], 1_000_000).state,
+            "unknown"
+        );
         pol.unknown_is_noncompliant = true;
-        let e = evaluate(Some(&p), WIN, &pol, 1_000_000);
+        let e = evaluate(Some(&p), WIN, &pol, &[], 1_000_000);
         assert_eq!((e.state, e.failing.len()), ("noncompliant", 1));
         let day = 86_400_000;
         assert_eq!(
-            evaluate(Some(&p), WIN, &pol, 1_000_000 + day + 1).state,
+            evaluate(Some(&p), WIN, &pol, &[], 1_000_000 + day + 1).state,
             "stale"
         );
-        assert_eq!(evaluate(None, WIN, &pol, 0).state, "not_evaluated");
+        assert_eq!(evaluate(None, WIN, &pol, &[], 0).state, "not_evaluated");
     }
 
     #[test]
