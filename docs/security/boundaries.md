@@ -744,7 +744,17 @@ alters its state, or silences it.
   account SIDs (`S-1-5-21-*`) only; a failed sign-in's typed name (NULL
   SID) is kept as typed. System, virtual and machine accounts are skipped,
   and the elevated twin of a linked logon is dropped, so one sign-in is
-  reported once. Failed batch and service logons (types 4 and 5) count,
+  reported once. OpenSSH logs on twice per connection, tens of
+  milliseconds apart, from the connection's own `sshd` process: a second
+  OpenSSH logon by the same process ID and account, logged (by the log's
+  own `TimeCreated`, not when the agent reads it) within 2 s of the first,
+  is the same sign-in. Only logons are merged, never failures, and only
+  when the process ID, account SID and time are all present. The Security
+  log is written only by the system, so a second connection would need
+  Windows to reuse the first's process ID within those 2 s
+  (`event_times_are_read_exactly`,
+  `an_ssh_connection_is_known_by_its_process_for_a_moment`,
+  `one_ssh_connection_is_one_sign_in`). Failed batch and service logons (types 4 and 5) count,
   because any user can ask for one to guess another account's password;
   only those the system made (SYSTEM via `services.exe` or `svchost.exe`
   in System32, a misconfigured service or task retrying) are skipped. If

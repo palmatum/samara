@@ -71,6 +71,83 @@ pub struct Record {
     pub sign_in: Option<SessionEvent>,
     /// The account's SID, for resolving a name that didn't survive decoding.
     pub sid: String,
+    /// For an OpenSSH sign-in, the `sshd` process and account, and when
+    /// Windows logged it (ms). OpenSSH logs on twice per connection, from
+    /// that connection's own process, tens of milliseconds apart.
+    pub connection: Option<(String, i64)>,
+}
+
+/// How long after the first (by the log's own clock, not when the agent
+/// reads them) the second logon of one OpenSSH connection may be logged.
+const SAME_CONNECTION_MS: i64 = 2_000;
+
+/// Recent OpenSSH connections, by when they were logged.
+#[derive(Default)]
+struct Connections(std::collections::HashMap<String, i64>);
+
+impl Connections {
+    /// Whether this is a connection's first sign-in. Only ones logged
+    /// within [`SAME_CONNECTION_MS`] of it match, so a process ID reused
+    /// later is a new connection, however late the agent reads either.
+    fn first(&mut self, key: &str, at: i64) -> bool {
+        self.0
+            .retain(|_, t| at.saturating_sub(*t).abs() < SAME_CONNECTION_MS);
+        if self.0.contains_key(key) {
+            return false;
+        }
+        // At most a burst's worth: an older entry is just forgotten early,
+        // which can only report a connection twice.
+        if self.0.len() >= 1_000 {
+            self.0.clear();
+        }
+        self.0.insert(key.to_string(), at);
+        true
+    }
+}
+
+/// `TimeCreated/@SystemTime` (`2026-12-04T12:36:31.7876179Z`) as ms since
+/// 1970; `None` unless it is exactly that shape.
+fn logged_at(t: &str) -> Option<i64> {
+    let b = t.as_bytes();
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let d = b.get(r)?;
+        if d.is_empty() || !d.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(d).ok()?.parse().ok()
+    };
+    let shape = [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')];
+    if !shape.iter().all(|&(i, c)| b.get(i) == Some(&c)) || b.last() != Some(&b'Z') {
+        return None;
+    }
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let ms = match b.get(19) {
+        Some(b'Z') if b.len() == 20 => 0,
+        Some(b'.') => {
+            let frac = b.get(20..b.len() - 1)?;
+            if frac.is_empty() || !frac.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            // Milliseconds: the first three digits, padded.
+            frac.iter()
+                .chain(b"000")
+                .take(3)
+                .fold(0, |n, d| n * 10 + i64::from(d - b'0'))
+        }
+        _ => return None,
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    // Days from the civil date (H. Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1_000 + ms)
 }
 
 /// Parse `wevtutil /f:xml` output: one `<Event>` element after another.
@@ -134,9 +211,21 @@ fn record(xml: &str) -> Option<Record> {
     } else {
         None
     };
+    let (pid, sid) = (data.get("ProcessId"), data.get("TargetUserSid"));
+    let at = child(system, "TimeCreated")
+        .and_then(|t| t.attribute("SystemTime"))
+        .and_then(logged_at);
+    // Without all three, nothing to match on: report it.
+    let connection = sign_in
+        .as_ref()
+        .filter(|s| s.kind == Kind::Logon as i32 && s.method == "ssh")
+        .filter(|_| !pid.is_empty() && pid != "0x0" && !sid.is_empty())
+        .and(at)
+        .map(|at| (format!("{pid}|{sid}"), at));
     Some(Record {
         record_id,
         sign_in,
+        connection,
         sid: data.get("TargetUserSid").to_string(),
     })
 }
@@ -403,6 +492,7 @@ pub async fn follow<F: Future<Output = Option<String>>>(
     info!(after, "sign-ins: reading the Security log");
     let mut emitter = sensor::Emitter::new(sink, status);
     let mut names = sensor::UserNames::default();
+    let mut connections = Connections::default();
     let mut quiet = 0u32;
     loop {
         tokio::time::sleep(POLL).await;
@@ -421,6 +511,11 @@ pub async fn follow<F: Future<Output = Option<String>>>(
             }
             for r in &records {
                 after = after.max(r.record_id);
+                if let Some((c, at)) = &r.connection
+                    && !connections.first(c, *at)
+                {
+                    continue;
+                }
                 if let Some(mut s) = r.sign_in.clone() {
                     // A name that didn't survive the output's code page:
                     // the account's SID names it (not the NULL SID of a
@@ -1062,5 +1157,149 @@ mod tests {
             got,
             [(Kind::LogonFailed, "HOST\\adm\u{fffd}in".to_string())]
         );
+    }
+
+    /// An OpenSSH logon by `sshd` process `pid`, logged `ms` after the
+    /// fixtures' time.
+    fn ssh_logon(record: u64, pid: &str, ms: i64) -> String {
+        let at = logged_at("2026-12-04T12:36:31.787Z").unwrap() + ms;
+        let (secs, ms) = (at.div_euclid(1000), at.rem_euclid(1000));
+        let base = 1_796_387_791; // 2026-12-04T12:36:31Z
+        let (m, sec) = ((secs - base + 31) / 60, (secs - base + 31) % 60);
+        assert!(m < 23, "keep fixtures within the hour");
+        let time = format!("2026-12-04T12:{:02}:{sec:02}.{ms:03}0000Z", 36 + m);
+        logon(
+            record,
+            &[
+                ("TargetUserName", "bob"),
+                ("TargetDomainName", "HOST"),
+                ("LogonType", "3"),
+                ("LogonProcessName", "sshd"),
+                ("ProcessId", pid),
+                ("ProcessName", r"C:\Windows\System32\OpenSSH\sshd.exe"),
+                ("TargetLinkedLogonId", "0x0"),
+                ("ElevatedToken", "%%1842"),
+            ],
+        )
+        .replace("2026-12-04T12:36:31.7876179Z", &time)
+    }
+
+    #[test]
+    fn event_times_are_read_exactly() {
+        assert_eq!(logged_at("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            logged_at("2026-12-04T12:36:31.7876179Z"),
+            Some(1_796_387_791_787)
+        );
+        assert_eq!(logged_at("2000-02-29T23:59:59.5Z"), Some(951_868_799_500));
+        assert_eq!(logged_at("1969-12-31T23:59:59Z"), Some(-1_000));
+        for bad in [
+            "",
+            "2026-12-04 12:36:31Z",
+            "2026-12-04T12:36:31",
+            "2026-13-04T12:36:31Z",
+            "2026-12-04T24:00:00Z",
+            "2026-12-04T12:36:31.Z",
+            "2026-12-04T12:36:31.7x6Z",
+            "2026-12-04T12:36:31.787+01:00",
+            "+026-12-04T12:36:31Z",
+            "2026-12-04T12:36:31ZZ",
+        ] {
+            assert_eq!(logged_at(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_ssh_connection_is_known_by_its_process_for_a_moment() {
+        let key = |x: &str| parse(x)[0].connection.clone().map(|c| c.0);
+        let at = |x: &str| parse(x)[0].connection.clone().map(|c| c.1);
+        assert_eq!(key(&ssh_logon(1, "0x10", 0)), key(&ssh_logon(2, "0x10", 0)));
+        assert_ne!(key(&ssh_logon(1, "0x10", 0)), key(&ssh_logon(2, "0x11", 0)));
+        assert_eq!(at(&ssh_logon(1, "0x10", 25)), Some(1_796_387_791_787 + 25));
+        assert_eq!(
+            at(&ssh_logon(1, "0x10", 61_000)),
+            Some(1_796_387_791_787 + 61_000)
+        );
+        // Only OpenSSH sign-ins with a process, account and time have one.
+        assert_eq!(key(&logon(3, &[("LogonType", "2")])), None);
+        assert_eq!(
+            key(&failed(&[(
+                "ProcessName",
+                r"C:\Windows\System32\OpenSSH\sshd.exe"
+            )])),
+            None
+        );
+        for pid in ["", "-", "0x0"] {
+            assert_eq!(key(&ssh_logon(1, pid, 0)), None, "{pid:?}");
+            assert!(one(&ssh_logon(1, pid, 0)).is_some());
+        }
+        let no_sid = ssh_logon(1, "0x10", 0).replace(USER_SID, "-");
+        assert_eq!(key(&no_sid), None);
+        let no_time = ssh_logon(1, "0x10", 0).replace("SystemTime=", "Other=");
+        assert_eq!(key(&no_time), None);
+        assert!(one(&no_time).is_some());
+
+        let mut seen = Connections::default();
+        let t = 1_796_387_791_787;
+        assert!(seen.first("a", t));
+        assert!(!seen.first("a", t + SAME_CONNECTION_MS / 2));
+        assert!(seen.first("b", t + SAME_CONNECTION_MS / 2));
+        // A process ID reused later is a new connection.
+        assert!(seen.first("a", t + SAME_CONNECTION_MS));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_ssh_connection_is_one_sign_in() {
+        use std::sync::{Arc, Mutex};
+        let log = Arc::new(Mutex::new(logon(1, &[("LogonType", "2")])));
+        let l = log.clone();
+        let read = move |args: Vec<String>| {
+            let all = l.lock().unwrap().clone();
+            std::future::ready(Some(if args == latest_args() {
+                all.split_inclusive("</Event>").last().unwrap().to_string()
+            } else {
+                let after: u64 = args[2]
+                    .split("EventRecordID>")
+                    .nth(1)
+                    .map(|n| n.trim_end_matches("]]").parse().unwrap())
+                    .unwrap();
+                parse(&all)
+                    .iter()
+                    .zip(all.split_inclusive("</Event>"))
+                    .filter(|(r, _)| r.record_id > after)
+                    .map(|(_, x)| x.to_string())
+                    .collect()
+            }))
+        };
+        let (tx, mut rx) = crate::collectors::queue(100);
+        let _task = tokio::spawn(follow(read, tx, sensor::SensorStatus::default()));
+        tokio::time::sleep(POLL / 2).await;
+        // Two connections at once, each logged twice by its own process...
+        log.lock().unwrap().push_str(
+            &[
+                ssh_logon(2, "0x10", 0),
+                ssh_logon(3, "0x11", 10),
+                ssh_logon(4, "0x10", 25),
+            ]
+            .concat(),
+        );
+        tokio::time::sleep(POLL * 2).await;
+        // ...one of them read a poll later.
+        log.lock().unwrap().push_str(&ssh_logon(5, "0x11", 40));
+        tokio::time::sleep(POLL * 2).await;
+        // A minute later the same process ID is another connection, even
+        // when the agent reads both at once.
+        log.lock()
+            .unwrap()
+            .push_str(&[ssh_logon(6, "0x10", 60_000), ssh_logon(7, "0x10", 60_030)].concat());
+        tokio::time::sleep(POLL * 2).await;
+        let mut n = 0;
+        while let Some(ev) = rx.try_recv() {
+            if let Some(samara_proto::v1::event::Kind::Session(s)) = ev.kind {
+                assert_eq!((kind(&s), s.method.as_str()), (Kind::Logon, "ssh"));
+                n += 1;
+            }
+        }
+        assert_eq!(n, 3);
     }
 }

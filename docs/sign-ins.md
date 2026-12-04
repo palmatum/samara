@@ -47,8 +47,9 @@ Each sign-in also appears in the event log as one line.
   `wevtutil` (the agent runs as SYSTEM). Console, remote desktop and
   OpenSSH sign-ins, unlocks, failed sign-ins (with the reason, such as
   "wrong password" or "account locked out") and sign-outs are recorded.
-  Windows logs one sign-in several times (one per token); Samara reports
-  it once. Locks need the "Other Logon/Logoff Events" audit policy, which
+  Windows logs one sign-in several times (one per token, and twice per
+  OpenSSH connection); Samara reports it once. OpenSSH sign-outs aren't
+  reported on Windows. Locks need the "Other Logon/Logoff Events" audit policy, which
   is off by default:
 
   ```
