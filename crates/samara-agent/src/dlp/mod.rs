@@ -173,6 +173,10 @@ pub fn scan_open(
 
 /// Up to [`MAX_READ`] bytes of `file`, expected to hold `size`.
 fn read_at_most(file: File, size: u64) -> Result<Vec<u8>, Skip> {
+    // The thread's policy, for this thread: the read may run on another
+    // than the open did, and a file can be evicted in between.
+    #[cfg(unix)]
+    walk::do_not_download();
     let mut bytes = Vec::with_capacity(size.min(MAX_READ) as usize);
     file.take(MAX_READ)
         .read_to_end(&mut bytes)
@@ -209,19 +213,28 @@ pub fn open_inside(place: Place, path: &Path) -> Result<(File, u64), Skip> {
     let Some((last, dirs)) = names.split_last() else {
         return Err(Skip::NotAFile);
     };
-    let (file, device) = walk::open(place.anchor, dirs, last, depth)?;
-    let size = checked(&file, device)?;
+    let (file, bounds) = walk::open(place.anchor, dirs, last, depth)?;
+    let size = checked(&file, bounds)?;
     Ok((file, size))
 }
 
+/// What an opened file must agree with, found on the walk (Unix): the
+/// anchor's device, and the owner of the watched folder.
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bounds {
+    device: u64,
+    owner: u32,
+}
+
 /// The size of the opened `file` if it is a regular file with its content
-/// on the device (and, on Unix, on `device`, the anchor's).
-fn checked(file: &File, device: Option<u64>) -> Result<u64, Skip> {
+/// on the device (and, on Unix, within `bounds`).
+fn checked(file: &File, bounds: Option<Bounds>) -> Result<u64, Skip> {
     // What was opened, not what the path named a moment ago.
     let meta = file.metadata().map_err(|_| Skip::Unreadable)?;
     #[cfg(windows)]
     {
-        let _ = device;
+        let _ = bounds;
         let (attributes, tag) = walk::attributes(file).ok_or(Skip::Unreadable)?;
         if is_link(attributes, tag) || attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
             return Err(Skip::NotAFile);
@@ -238,10 +251,18 @@ fn checked(file: &File, device: Option<u64>) -> Result<u64, Skip> {
         }
         #[cfg(unix)]
         {
-            // Something mounted inside the folder is another disk.
             use std::os::unix::fs::MetadataExt;
-            if device.is_some_and(|d| d != meta.dev()) {
-                return Err(Skip::Outside);
+            if let Some(b) = bounds {
+                // Something mounted inside the folder is another disk.
+                if b.device != meta.dev() {
+                    return Err(Skip::Outside);
+                }
+                // A second name for someone else's file. macOS lets anyone
+                // link a file they can't read into their own folder (it has
+                // no protected hardlinks), and the agent could read it.
+                if meta.nlink() > 1 && meta.uid() != b.owner {
+                    return Err(Skip::Outside);
+                }
             }
         }
         #[cfg(target_os = "macos")]
@@ -284,7 +305,7 @@ mod walk {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
-    use super::Skip;
+    use super::{Bounds, Skip};
 
     /// Never follow a link; don't wait on a pipe or take a terminal.
     const FLAGS: i32 =
@@ -295,28 +316,36 @@ mod walk {
     pub const SF_DATALESS: u32 = 0x4000_0000;
 
     /// Open `anchor/dirs.../last`, each name relative to the directory
-    /// before it; with the anchor's device.
+    /// before it; with the anchor's device and the owner of the watched
+    /// folder, `depth` names below the anchor.
     pub fn open(
         anchor: &Path,
         dirs: &[&OsStr],
         last: &OsStr,
-        _depth: usize,
-    ) -> Result<(File, Option<u64>), Skip> {
-        never_download();
+        depth: usize,
+    ) -> Result<(File, Option<Bounds>), Skip> {
+        do_not_download();
         // The anchor was chosen by the agent, not named by the user.
         let top = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(anchor)
             .map_err(|_| Skip::Unreadable)?;
-        let device = top.metadata().map_err(|_| Skip::Unreadable)?.dev();
+        let meta = top.metadata().map_err(|_| Skip::Unreadable)?;
+        let device = meta.dev();
+        let mut owner = meta.uid();
         let mut dir = OwnedFd::from(top);
-        for d in dirs {
+        for (i, d) in dirs.iter().enumerate() {
             dir = at(&dir, d, FLAGS | libc::O_DIRECTORY).map_err(|e| match e.raw_os_error() {
                 // A link (or a file) where a directory was.
                 Some(libc::ELOOP | libc::ENOTDIR) => Skip::Outside,
                 _ => Skip::Unreadable,
             })?;
+            if i + 1 == depth {
+                let f = File::from(dir);
+                owner = f.metadata().map_err(|_| Skip::Unreadable)?.uid();
+                dir = OwnedFd::from(f);
+            }
         }
         let file = at(&dir, last, FLAGS).map_err(|e| {
             if e.raw_os_error() == Some(libc::ELOOP) {
@@ -325,7 +354,7 @@ mod walk {
                 Skip::Unreadable
             }
         })?;
-        Ok((File::from(file), Some(device)))
+        Ok((File::from(file), Some(Bounds { device, owner })))
     }
 
     pub(super) fn at(dir: &OwnedFd, name: &OsStr, flags: i32) -> io::Result<OwnedFd> {
@@ -346,7 +375,7 @@ mod walk {
     /// On macOS, make this thread's reads of a cloud-only (dataless) file
     /// fail instead of downloading it.
     #[cfg(target_os = "macos")]
-    fn never_download() {
+    pub fn do_not_download() {
         // <sys/resource.h>
         const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: libc::c_int = 3;
         const IOPOL_SCOPE_THREAD: libc::c_int = 1;
@@ -374,7 +403,7 @@ mod walk {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn never_download() {}
+    pub fn do_not_download() {}
 }
 
 #[cfg(windows)]
@@ -412,7 +441,7 @@ mod walk {
         dirs: &[&OsStr],
         last: &OsStr,
         depth: usize,
-    ) -> Result<(File, Option<u64>), Skip> {
+    ) -> Result<(File, Option<super::Bounds>), Skip> {
         let mut held = vec![dir(anchor)?];
         let mut at = anchor.to_path_buf();
         for d in dirs {

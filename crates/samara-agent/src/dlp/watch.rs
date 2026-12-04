@@ -81,12 +81,21 @@ impl<A: Discover, B: Discover> Discover for (A, B) {
 }
 
 /// Cloud-sync folders in users' homes, as the cloud-sync channel.
-#[derive(Default)]
-pub struct CloudSync;
+pub struct CloudSync {
+    homes: Option<PathBuf>,
+}
+
+impl Default for CloudSync {
+    fn default() -> Self {
+        Self {
+            homes: super::cloud::homes(),
+        }
+    }
+}
 
 impl Discover for CloudSync {
     async fn roots(&mut self) -> Vec<Root> {
-        let Some(homes) = super::cloud::homes() else {
+        let Some(homes) = self.homes.clone() else {
             return vec![];
         };
         tokio::task::spawn_blocking(move || {
@@ -457,6 +466,27 @@ mod tests {
             &missed,
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn sync_folders_are_walked_from_the_homes_as_cloud_sync() {
+        let homes = std::env::temp_dir().join(format!("samara-cs-{}", uuid::Uuid::new_v4()));
+        #[cfg(not(windows))]
+        let folder = homes.join("alice").join("Dropbox");
+        #[cfg(windows)]
+        let folder = homes.join("alice").join("OneDrive");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut d = CloudSync {
+            homes: Some(homes.clone()),
+        };
+        let roots = d.roots().await;
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, folder);
+        // The walk starts above the home the user controls.
+        assert_eq!(roots[0].anchor, homes);
+        assert_eq!(roots[0].channel, super::super::CLOUD_SYNC);
+        assert!(CloudSync { homes: None }.roots().await.is_empty());
+        std::fs::remove_dir_all(&homes).unwrap();
     }
 
     #[test]

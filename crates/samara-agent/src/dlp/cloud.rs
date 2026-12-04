@@ -121,6 +121,9 @@ mod tests {
     fn sync_folders_are_found_in_people_s_homes_without_following_links() {
         let homes = std::env::temp_dir().join(format!("samara-homes-{}", uuid::Uuid::new_v4()));
         let mk = |p: &str| std::fs::create_dir_all(homes.join(p)).unwrap();
+        // Hidden directories aren't anyone's home.
+        mk(".admin/Dropbox");
+        mk(".admin/OneDrive");
         #[cfg(not(windows))]
         let want = {
             mk("alice/Library/CloudStorage/OneDrive-Contoso");

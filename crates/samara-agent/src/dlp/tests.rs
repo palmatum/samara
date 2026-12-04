@@ -182,10 +182,14 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
         );
         // And a file on another device than the volume's is refused.
         use std::os::unix::fs::MetadataExt;
-        let dev = std::fs::metadata(&root).unwrap().dev();
+        let meta = std::fs::metadata(&root).unwrap();
+        let at = |device| Bounds {
+            device,
+            owner: meta.uid(),
+        };
         let f = std::fs::File::open(&doc).unwrap();
-        assert_eq!(checked(&f, Some(dev)), Ok(two.len() as u64));
-        assert_eq!(checked(&f, Some(dev ^ 1)), Err(Skip::Outside));
+        assert_eq!(checked(&f, Some(at(meta.dev()))), Ok(two.len() as u64));
+        assert_eq!(checked(&f, Some(at(meta.dev() ^ 1))), Err(Skip::Outside));
     }
     #[cfg(windows)]
     {
@@ -419,6 +423,11 @@ fn only_windows_links_are_refused_not_cloud_files() {
     // local; a file kept on the device is.
     assert_ne!(0x0040_1620 & NOT_LOCAL, 0);
     assert_eq!(0x0000_0420 & NOT_LOCAL, 0);
+    // Each way of being cloud-only counts on its own: offline, recall on
+    // open, recall on data access.
+    for bit in [0x1000, 0x0004_0000, 0x0040_0000] {
+        assert_ne!((0x420 | bit) & NOT_LOCAL, 0, "{bit:#x}");
+    }
 }
 
 #[test]
@@ -513,4 +522,34 @@ async fn files_saved_to_a_sync_folder_are_reported_as_cloud_sync() {
     );
     task.abort();
     std::fs::remove_dir_all(&homes).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_name_for_someone_else_s_file_is_refused() {
+    use std::os::unix::fs::MetadataExt;
+    let s = Scanner::new(&policy());
+    let root = tmp("hardlink");
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    std::fs::write(root.join("mine.txt"), &two).unwrap();
+    std::fs::hard_link(root.join("mine.txt"), root.join("also-mine.txt")).unwrap();
+    std::fs::write(root.join("single.txt"), &two).unwrap();
+    // A link to one's own file is read.
+    let v = scan_file(&s, Place::at(&root), &root.join("also-mine.txt"), "usb").unwrap();
+    assert_eq!(rules_of(&v), ["ssn_usb"]);
+    // A link to a file owned by someone other than the folder's owner (on
+    // macOS anyone can make one, even to a file they can't read) is not;
+    // the same user's single-name file is.
+    let meta = std::fs::metadata(&root).unwrap();
+    let foreign = Bounds {
+        device: meta.dev(),
+        owner: meta.uid().wrapping_add(1),
+    };
+    let open = |name: &str| File::open(root.join(name)).unwrap();
+    assert_eq!(
+        checked(&open("also-mine.txt"), Some(foreign)).unwrap_err(),
+        Skip::Outside
+    );
+    assert!(checked(&open("single.txt"), Some(foreign)).is_ok());
+    std::fs::remove_dir_all(&root).unwrap();
 }

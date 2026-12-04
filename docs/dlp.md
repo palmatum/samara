@@ -244,7 +244,9 @@ What the agent reads, and how much:
   the folder. So a directory swapped for a link between the write and the
   scan can't lead the read elsewhere, and on Windows a link to a network
   share can't make the device sign in to it. Pipes and devices aren't
-  opened. Other reparse points, such as OneDrive's own files, are read.
+  opened. On macOS and Linux, a hard link to a file owned by someone other
+  than the folder's owner is refused too, since macOS lets anyone link a
+  file they can't read into their own folder. Other reparse points, such as OneDrive's own files, are read.
 - Only content that is on the device. A cloud-only placeholder is skipped,
   never downloaded: on macOS a dataless file, which the agent's reads are
   set to fail on rather than download; on Windows a file marked offline or

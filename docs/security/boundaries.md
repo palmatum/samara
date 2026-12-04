@@ -981,8 +981,12 @@ surveillance store.
   - On Unix, each name is opened with `openat(O_NOFOLLOW)` relative to the
     directory before it, so a directory swapped for a link mid-walk is
     refused. The file is opened with `O_NONBLOCK`, so a pipe can't hang
-    the read, and must be on the anchor's device. On macOS a dataless
-    (cloud-only) file is skipped, and the scanning thread's I/O policy
+    the read, and must be on the anchor's device. A file with more than
+    one name that isn't owned by the watched folder's owner is refused:
+    macOS has no protected hardlinks, so any user can link a file they
+    can't read (another user's, or root's) into their own folder, and the
+    agent would read it as root. On macOS a dataless (cloud-only) file is
+    skipped, and the I/O policy of each thread that opens or reads a file
     makes reads of one fail rather than download it.
   - On Windows, each directory is opened as itself
     (`FILE_FLAG_OPEN_REPARSE_POINT`) and refused if it is a name-surrogate
