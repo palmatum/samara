@@ -970,28 +970,38 @@ surveillance store.
   to test and fuzz.
 - **The agent reads users' files with its privileges only where it must**
   (`samara-agent/src/dlp`). It watches removable drives only while a policy
-  rule covers `usb`. It reads a file only if it is a regular file inside
-  the drive, reached without following a link: the path is never resolved
-  as a whole. It is walked from the drive's root one name at a time, and
-  any name that is a link is refused.
+  rule covers `usb`, and cloud-sync folders in people's homes only while one
+  covers `cloud_sync` (a home or folder that is a link is skipped). It
+  reads a file only if it is a regular file inside the watched folder,
+  reached without following a link: the path is never resolved as a whole.
+  It is walked one name at a time from an anchor no user can replace (the
+  drive's root; for sync folders `/Users` or `C:\Users`, so a home or
+  folder swapped for a link is refused too), and any name that is a link
+  is refused.
   - On Unix, each name is opened with `openat(O_NOFOLLOW)` relative to the
     directory before it, so a directory swapped for a link mid-walk is
     refused. The file is opened with `O_NONBLOCK`, so a pipe can't hang
-    the read, and must be on the drive's device.
+    the read, and must be on the anchor's device. On macOS a dataless
+    (cloud-only) file is skipped, and the scanning thread's I/O policy
+    makes reads of one fail rather than download it.
   - On Windows, each directory is opened as itself
-    (`FILE_FLAG_OPEN_REPARSE_POINT`) and refused if it is a reparse point
-    (a junction or symbolic link). It is held open without sharing delete
-    until the file is open, so it can't be renamed or replaced mid-walk. A
-    link to a network share therefore can't make SYSTEM sign in to it.
-    The file's final path (`GetFinalPathNameByHandleW`) must still be
-    under the drive's root. The file shares read, write and delete, so the
+    (`FILE_FLAG_OPEN_REPARSE_POINT`) and refused if it is a name-surrogate
+    reparse point (a junction, mount point or symbolic link). Other
+    reparse points, like OneDrive's files, are read. It is held open
+    without sharing delete until the file is open, so it can't be renamed
+    or replaced mid-walk. A link to a network share therefore can't make
+    SYSTEM sign in to it. The file's final path (`GetFinalPathNameByHandleW`)
+    must still be under the watched folder. A cloud placeholder (offline,
+    recall on open or on access) is skipped, never read, so the agent
+    never downloads one. The file shares read, write and delete, so the
     user's program isn't blocked.
   - At most 64 MiB of a file is read (`truncated` beyond that), then
     extraction's limits apply.
   - Work is bounded: 10,000 files wait at most, each is scanned once per
     size and modification time (100,000 remembered), and one at a time
     by a worker of its own. Files dropped past the limit, or lost by the
-    system's file watcher, are reported as a gap (`unscanned`). The server
+    system's file watcher, are reported as a gap (`unscanned`, per
+    channel). The server
     alerts on a gap at medium whatever the policy, so a flood can't hide
     a copy unnoticed.
   - Only masked samples leave the device; file paths are sent as they

@@ -116,7 +116,7 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
     let two = format!("{}\n{}", ssn(1), ssn(2));
     let doc = root.join("patients.txt");
     std::fs::write(&doc, &two).unwrap();
-    let v = scan_file(&s, &root, &doc, USB).unwrap();
+    let v = scan_file(&s, Place::at(&root), &doc, USB).unwrap();
     assert_eq!(rules_of(&v), ["ssn_usb"]);
     assert_eq!(v[0].resource, doc.display().to_string());
     assert_eq!(v[0].size, two.len() as u64);
@@ -124,40 +124,49 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
     // A directory isn't a file.
     std::fs::create_dir(root.join("dir")).unwrap();
     assert_eq!(
-        scan_file(&s, &root, &root.join("dir"), USB),
+        scan_file(&s, Place::at(&root), &root.join("dir"), USB),
         Err(Skip::NotAFile)
     );
     assert_eq!(
-        scan_file(&s, &root, &root.join("gone"), USB),
+        scan_file(&s, Place::at(&root), &root.join("gone"), USB),
         Err(Skip::Unreadable)
     );
     // Nothing outside the volume, however the path is spelt.
     let secret = outside.join("secret.txt");
     std::fs::write(&secret, &two).unwrap();
-    assert_eq!(scan_file(&s, &root, &secret, USB), Err(Skip::Outside));
+    assert_eq!(
+        scan_file(&s, Place::at(&root), &secret, USB),
+        Err(Skip::Outside)
+    );
     let up = root
         .join("..")
         .join(outside.file_name().unwrap())
         .join("secret.txt");
-    assert_eq!(scan_file(&s, &root, &up, USB), Err(Skip::Outside));
+    assert_eq!(
+        scan_file(&s, Place::at(&root), &up, USB),
+        Err(Skip::Outside)
+    );
     #[cfg(unix)]
     {
         // A link on the volume to a file elsewhere isn't followed.
         let link = root.join("link.txt");
         std::os::unix::fs::symlink(&secret, &link).unwrap();
-        assert_eq!(scan_file(&s, &root, &link, USB), Err(Skip::NotAFile));
+        assert_eq!(
+            scan_file(&s, Place::at(&root), &link, USB),
+            Err(Skip::NotAFile)
+        );
         // Nor is a linked directory, to elsewhere or even within the volume.
         std::os::unix::fs::symlink(&outside, root.join("d")).unwrap();
         assert_eq!(
-            scan_file(&s, &root, &root.join("d/secret.txt"), USB),
+            scan_file(&s, Place::at(&root), &root.join("d/secret.txt"), USB),
             Err(Skip::Outside)
         );
         std::fs::create_dir(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/inner.txt"), &two).unwrap();
-        assert!(scan_file(&s, &root, &root.join("sub/inner.txt"), USB).is_ok());
+        assert!(scan_file(&s, Place::at(&root), &root.join("sub/inner.txt"), USB).is_ok());
         std::os::unix::fs::symlink(root.join("sub"), root.join("alias")).unwrap();
         assert_eq!(
-            scan_file(&s, &root, &root.join("alias/inner.txt"), USB),
+            scan_file(&s, Place::at(&root), &root.join("alias/inner.txt"), USB),
             Err(Skip::Outside)
         );
         // A pipe is refused without waiting for a writer.
@@ -167,7 +176,10 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
         #[allow(unsafe_code)]
         let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
         assert_eq!(rc, 0);
-        assert_eq!(scan_file(&s, &root, &fifo, USB), Err(Skip::NotAFile));
+        assert_eq!(
+            scan_file(&s, Place::at(&root), &fifo, USB),
+            Err(Skip::NotAFile)
+        );
         // And a file on another device than the volume's is refused.
         use std::os::unix::fs::MetadataExt;
         let dev = std::fs::metadata(&root).unwrap().dev();
@@ -194,20 +206,38 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
         };
         junction(&root.join("j"), &outside);
         assert_eq!(
-            scan_file(&s, &root, &root.join("j").join("secret.txt"), USB),
+            scan_file(
+                &s,
+                Place::at(&root),
+                &root.join("j").join("secret.txt"),
+                USB
+            ),
             Err(Skip::Outside)
         );
         std::fs::create_dir(root.join("sub")).unwrap();
         std::fs::write(root.join("sub").join("inner.txt"), &two).unwrap();
-        assert!(scan_file(&s, &root, &root.join("sub").join("inner.txt"), USB).is_ok());
+        assert!(
+            scan_file(
+                &s,
+                Place::at(&root),
+                &root.join("sub").join("inner.txt"),
+                USB
+            )
+            .is_ok()
+        );
         junction(&root.join("alias"), &root.join("sub"));
         assert_eq!(
-            scan_file(&s, &root, &root.join("alias").join("inner.txt"), USB),
+            scan_file(
+                &s,
+                Place::at(&root),
+                &root.join("alias").join("inner.txt"),
+                USB
+            ),
             Err(Skip::Outside)
         );
         // The junction itself isn't a file to read.
         assert_eq!(
-            scan_file(&s, &root, &root.join("j"), USB),
+            scan_file(&s, Place::at(&root), &root.join("j"), USB),
             Err(Skip::NotAFile)
         );
     }
@@ -220,7 +250,7 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
         f.set_len(MAX_READ + 10).unwrap();
         f.flush().unwrap();
     }
-    let v = scan_file(&s, &root, &big, USB).unwrap();
+    let v = scan_file(&s, Place::at(&root), &big, USB).unwrap();
     assert_eq!(rules_of(&v), ["ssn_usb"]);
     assert!(v[0].truncated && v[0].size == MAX_READ + 10);
     let f = std::fs::File::open(&big).unwrap();
@@ -285,10 +315,7 @@ async fn files_written_to_a_watched_volume_are_reported_once_policy_covers_it() 
         ..Default::default()
     };
     let (scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&no_usb)));
-    let (fixed, mounted) = Fixed::new(vec![Root {
-        path: root.clone(),
-        channel: USB,
-    }]);
+    let (fixed, mounted) = Fixed::new(vec![Root::at(root.clone(), USB)]);
     // Made before watching starts, so the watch on it is in place.
     std::fs::create_dir_all(root.join(".Spotlight-V100")).unwrap();
     let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
@@ -357,11 +384,7 @@ async fn files_written_too_fast_to_scan_are_reported_as_a_gap() {
     let task = tokio::spawn(super::watch::run(
         sink,
         scanner_rx,
-        Fixed::new(vec![Root {
-            path: root.clone(),
-            channel: USB,
-        }])
-        .0,
+        Fixed::new(vec![Root::at(root.clone(), USB)]).0,
     ));
     tokio::time::sleep(Duration::from_secs(1)).await;
     // More files at once than wait to be scanned.
@@ -377,4 +400,117 @@ async fn files_written_too_fast_to_scan_are_reported_as_a_gap() {
     assert_eq!(v.resource, root.display().to_string());
     task.abort();
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn only_windows_links_are_refused_not_cloud_files() {
+    const REPARSE: u32 = FILE_ATTRIBUTE_REPARSE_POINT;
+    // Symbolic link, junction (mount point): refused.
+    assert!(is_link(REPARSE, 0xA000_000C));
+    assert!(is_link(REPARSE, 0xA000_0003));
+    // OneDrive (a cloud tag, as seen on a real sync folder), deduplicated
+    // and compressed files: read.
+    assert!(!is_link(REPARSE, 0x9000_701A));
+    assert!(!is_link(REPARSE, 0x8000_0013));
+    assert!(!is_link(REPARSE, 0x8000_0017));
+    // Not a reparse point at all, whatever the tag field holds.
+    assert!(!is_link(0x20, 0xA000_000C));
+    // Cloud-only placeholders, as seen on a real OneDrive folder, aren't
+    // local; a file kept on the device is.
+    assert_ne!(0x0040_1620 & NOT_LOCAL, 0);
+    assert_eq!(0x0000_0420 & NOT_LOCAL, 0);
+}
+
+#[test]
+fn files_in_a_home_are_walked_from_above_it() {
+    let s = Scanner::new(&Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[CLOUD_SYNC], 2)],
+        ..Default::default()
+    });
+    let homes = tmp("homes");
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    let dropbox = homes.join("alice").join("Dropbox");
+    std::fs::create_dir_all(&dropbox).unwrap();
+    std::fs::write(dropbox.join("a.txt"), &two).unwrap();
+    let place = Place {
+        anchor: &homes,
+        root: &dropbox,
+    };
+    let v = scan_file(&s, place, &dropbox.join("a.txt"), CLOUD_SYNC).unwrap();
+    assert_eq!(rules_of(&v), ["ssn"]);
+    // The folder itself isn't a file; and a folder not under the anchor
+    // isn't walked.
+    assert_eq!(
+        scan_file(&s, place, &dropbox, CLOUD_SYNC),
+        Err(Skip::NotAFile)
+    );
+    let elsewhere = tmp("elsewhere");
+    std::fs::write(elsewhere.join("a.txt"), &two).unwrap();
+    let stray = Place {
+        anchor: &homes,
+        root: &elsewhere,
+    };
+    assert_eq!(
+        scan_file(&s, stray, &elsewhere.join("a.txt"), CLOUD_SYNC),
+        Err(Skip::Outside)
+    );
+    #[cfg(unix)]
+    {
+        // A home replaced by a link after the folder was found: the walk
+        // from above it refuses the link.
+        std::fs::create_dir_all(elsewhere.join("Dropbox")).unwrap();
+        std::fs::write(elsewhere.join("Dropbox/b.txt"), &two).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, homes.join("mallory")).unwrap();
+        let swapped = homes.join("mallory").join("Dropbox");
+        let place = Place {
+            anchor: &homes,
+            root: &swapped,
+        };
+        assert_eq!(
+            scan_file(&s, place, &swapped.join("b.txt"), CLOUD_SYNC),
+            Err(Skip::Outside)
+        );
+    }
+    std::fs::remove_dir_all(&homes).unwrap();
+    std::fs::remove_dir_all(&elsewhere).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_saved_to_a_sync_folder_are_reported_as_cloud_sync() {
+    let homes = canon(&tmp("sync"));
+    let folder = homes.join("alice").join("OneDrive");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[CLOUD_SYNC], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let (fixed, _) = Fixed::new(vec![Root {
+        path: folder.clone(),
+        anchor: homes.clone(),
+        channel: CLOUD_SYNC,
+    }]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let doc = folder.join("export.csv");
+    std::fs::write(&doc, format!("{}\n{}", ssn(1), ssn(2))).unwrap();
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("finding for a file saved to the sync folder");
+    assert_eq!(v.channel, "cloud_sync");
+    assert_eq!(canon(Path::new(&v.resource)), doc);
+    // The sync client's own files aren't scanned.
+    std::fs::write(
+        folder.join("desktop.ini"),
+        format!("{}\n{}", ssn(3), ssn(4)),
+    )
+    .unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(5))
+            .await
+            .is_none()
+    );
+    task.abort();
+    std::fs::remove_dir_all(&homes).unwrap();
 }

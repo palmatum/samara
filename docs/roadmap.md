@@ -61,13 +61,16 @@ rest.
   - [x] an API, and a DLP view in the console (#25);
   - [x] DLP rules in the SOC 2 and HIPAA baselines, mapped to their
     requirements (#26).
-- [ ] **Agent channels:**
+- [x] **Agent channels:**
   - [x] files written to USB and other removable drives (#27);
-  - [ ] files written to cloud-sync folders (OneDrive, Dropbox, iCloud
-    Drive, Google Drive).
+  - [x] files written to cloud-sync folders (OneDrive, Dropbox, iCloud
+    Drive, Google Drive, Box) (#28).
   - Follow-up: scan files already on a drive when it is plugged in, and
     files missed in a gap (a bounded walk that follows no links); say which
-    program wrote a file (with the kernel-level sensors).
+    program wrote a file (with the kernel-level sensors), which also tells
+    files a sync client downloads from files going up; Google Drive's
+    drive letter on Windows; a Full Disk Access profile for macOS in the
+    deployment docs.
 
 ## Next
 
