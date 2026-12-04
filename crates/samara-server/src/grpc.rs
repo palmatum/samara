@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use samara_proto::v1::agent_service_server::AgentService;
 use samara_proto::v1::{
-    ComplianceSummary, EnrollRequest, EnrollResponse, Event, GetPolicyRequest,
+    Action, ComplianceSummary, EnrollRequest, EnrollResponse, Event, GetPolicyRequest,
     GetTrustBundleRequest, HeartbeatRequest, HeartbeatResponse, Organization, Policy,
-    RenewCertificateRequest, RenewCertificateResponse, ReportEventsResponse, TrustBundle, event,
+    RenewCertificateRequest, RenewCertificateResponse, ReportEventsResponse, Severity, TrustBundle,
+    event,
 };
 use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
@@ -20,6 +21,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::compliance;
 use crate::detect;
+use crate::dlp;
 use crate::pki::Pki;
 use crate::posture;
 use crate::signin;
@@ -36,6 +38,8 @@ impl From<StoreError> for Status {
 const HEARTBEAT_SECS: u32 = 60;
 const TRUST_BUNDLE_VERSION: u64 = 1;
 const MAX_EVENTS_PER_STREAM: u64 = 50_000;
+/// DLP findings kept from one stream; the rest are counted and logged.
+const MAX_DLP_PER_STREAM: usize = 1_000;
 const REVOCATION_RECHECK_EVERY: u64 = 1_000;
 const MAX_EVENT_ID: usize = 64;
 const MAX_SUMMARY: usize = 4_096;
@@ -196,6 +200,17 @@ impl AgentService for AgentApi {
         let mut hits = Vec::new();
         let mut dropped_hits = 0usize;
         let mut sign_ins = Vec::new();
+        // DLP rules as of the start of the stream: what each one does when
+        // it fires, as the org set it (the agent only names the rule).
+        let dlp_rules: std::collections::HashMap<String, (Action, &'static str)> = self
+            .store
+            .policy(&agent.org_id)?
+            .dlp_rules
+            .iter()
+            .map(|r| (r.id.clone(), (r.action(), severity_label(r.severity()))))
+            .collect();
+        let mut findings = Vec::new();
+        let mut dropped_findings = 0usize;
         // Threshold rules matched by this stream's sign-ins, with the
         // earliest and latest matching event time.
         let mut pending: std::collections::BTreeMap<usize, (i64, i64)> = Default::default();
@@ -267,6 +282,43 @@ impl AgentService for AgentApi {
                         }
                     }
                 }
+                Some(event::Kind::DlpViolation(mut d)) => {
+                    let mut f = dlp::Finding::from_report(&d, ev.timestamp_ms, received_ms);
+                    let summary = f.summary();
+                    // An unknown rule (not in the policy) alerts at high, so
+                    // a report is never silently lost; an audit rule only
+                    // records.
+                    let (action, severity) = dlp_rules
+                        .get(&f.rule_id)
+                        .copied()
+                        .unwrap_or((Action::Alert, "high"));
+                    // What was done is the policy's, not the agent's claim
+                    // (agents can't block yet, and the policy can't ask to).
+                    f.action = if action == Action::Audit {
+                        "audit"
+                    } else {
+                        "alert"
+                    }
+                    .into();
+                    // The alert names the channel as the finding does.
+                    d.channel = f.channel.clone();
+                    if action != Action::Audit {
+                        for mut h in engine.evaluate(&event::Kind::DlpViolation(d)) {
+                            h.severity = severity;
+                            if hits.len() < MAX_HITS_PER_STREAM {
+                                hits.push(h);
+                            } else {
+                                dropped_hits += 1;
+                            }
+                        }
+                    }
+                    if findings.len() < MAX_DLP_PER_STREAM {
+                        findings.push(f);
+                    } else {
+                        dropped_findings += 1;
+                    }
+                    summary
+                }
                 Some(k) => {
                     for h in engine.evaluate(&k) {
                         if hits.len() < MAX_HITS_PER_STREAM {
@@ -323,6 +375,10 @@ impl AgentService for AgentApi {
                 }
             }
         }
+        if dropped_findings > 0 {
+            warn!(agent_id = ?agent.id, dropped_findings, "too many DLP findings in one stream");
+        }
+        self.store.add_dlp_findings(&agent, &findings)?;
         if dropped_hits > 0 {
             warn!(agent_id = ?agent.id, dropped_hits, "too many detection hits in one stream");
         }
@@ -381,6 +437,16 @@ impl AgentService for AgentApi {
         Err(Status::unimplemented(
             "trust bundle rotation is not implemented yet",
         ))
+    }
+}
+
+fn severity_label(s: Severity) -> &'static str {
+    match s {
+        Severity::Info => "info",
+        Severity::Low => "low",
+        Severity::Medium => "medium",
+        Severity::Critical => "critical",
+        Severity::High | Severity::Unspecified => "high",
     }
 }
 

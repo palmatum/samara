@@ -179,8 +179,17 @@ message DlpRule {
   uint32 min_matches = 4;
   Action action = 5;
   Severity severity = 6;
-  // Channels the rule applies to, e.g. "usb", "cloud_upload", "clipboard".
+  // Channels the rule applies to (see docs/dlp.md); empty means all.
   repeated string channels = 7;
+}
+
+// An organization's own classifier: a regular expression (see docs/dlp.md).
+message DlpClassifier {
+  string id = 1;
+  string name = 2;
+  string pattern = 3;
+  // Matches show only their length in samples, like built-in secrets.
+  bool secret = 4;
 }
 
 message Policy {
@@ -190,6 +199,8 @@ message Policy {
   repeated string collectors = 3;
   // How often to evaluate device posture. 0 = agent default (15 minutes).
   uint32 posture_interval_secs = 4;
+  // The organization's own classifiers, usable in dlp_rules by id.
+  repeated DlpClassifier dlp_classifiers = 5;
 }
 
 message ProcessInfo {
@@ -226,8 +237,12 @@ message DlpMatch {
   string rule_id = 1;
   string detector = 2;
   uint32 count = 3;
-  // Redacted sample, never the raw sensitive value.
+  // Unused: see samples.
   string redacted_sample = 4;
+  // Up to 3 masked samples, never a raw value (docs/dlp.md).
+  repeated string samples = 5;
+  // The classifier stopped counting at its limit.
+  bool capped = 6;
 }
 
 message DlpViolation {
@@ -236,6 +251,12 @@ message DlpViolation {
   repeated DlpMatch matches = 3;
   Action action_taken = 4;
   ProcessInfo process = 5;
+  // Part of the content wasn't scanned because of a limit.
+  bool truncated = 6;
+  // Archive entries that couldn't be read (encrypted, unsupported).
+  uint32 skipped = 7;
+  // Size of the content in bytes.
+  uint64 size = 8;
 }
 
 // Device posture: security configuration of the endpoint, as observed by

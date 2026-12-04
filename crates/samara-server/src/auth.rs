@@ -108,6 +108,9 @@ pub fn required_role(method: &Method, route: &str) -> Option<Role> {
         "/orgs/{org}/policy" if read => Viewer,
         "/orgs/{org}/policy" if method == Method::PUT => PolicyAdmin,
         "/orgs/{org}/events" if read => Viewer,
+        // Masked samples and full paths of what left the org's devices.
+        "/orgs/{org}/dlp/findings" if read => Viewer,
+        "/dlp/classifiers" if read => Viewer,
         "/orgs/{org}/audit" if read => Viewer,
         // Includes events outside any organization (sign-ins, new orgs).
         "/audit" if read => Owner,

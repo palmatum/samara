@@ -13,8 +13,9 @@
 
 use samara_e2e::{ADMIN_TOKEN, Agent, Server};
 use samara_proto::v1::{
-    CheckState, Event, HeartbeatRequest, HostInfo, Platform, PostureCheck, PostureReport,
-    ProcessInfo, ProcessStart, SessionEvent, Severity, event, session_event,
+    Action, CheckState, DlpClassifier, DlpMatch, DlpRule, DlpViolation, Event, HeartbeatRequest,
+    HostInfo, Platform, Policy, PostureCheck, PostureReport, ProcessInfo, ProcessStart,
+    SessionEvent, Severity, event, session_event,
 };
 
 /// Each payload sets `window.__xss` if it ever runs.
@@ -78,7 +79,71 @@ async fn console_browser_fixture() {
             ..Default::default()
         }),
     });
+    // A DLP policy whose names are payloads (set directly: the API would
+    // accept them, as they have no control characters, but this keeps the
+    // fixture independent of validation), with collectors that a save from
+    // the DLP form must keep.
+    server
+        .app
+        .store
+        .set_policy(
+            &org.id,
+            Policy {
+                collectors: vec!["process".into()],
+                posture_interval_secs: 600,
+                dlp_classifiers: vec![DlpClassifier {
+                    id: "employee_id".into(),
+                    name: PAYLOADS[1].into(),
+                    pattern: PAYLOADS[2].into(),
+                    secret: false,
+                }],
+                dlp_rules: vec![DlpRule {
+                    id: "phi".into(),
+                    name: PAYLOADS[0].into(),
+                    detectors: vec!["us_ssn".into(), "employee_id".into()],
+                    min_matches: 1,
+                    action: Action::Audit as i32,
+                    severity: Severity::High as i32,
+                    channels: vec!["usb".into()],
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // A DLP finding: path, user and samples are payloads.
+    let finding = event::Kind::DlpViolation(DlpViolation {
+        channel: "usb".into(),
+        resource: all.clone(),
+        matches: vec![
+            DlpMatch {
+                rule_id: "phi".into(),
+                detector: "us_ssn".into(),
+                count: 3,
+                samples: PAYLOADS[..2].iter().map(|p| (*p).into()).collect(),
+                ..Default::default()
+            },
+            DlpMatch {
+                rule_id: "phi".into(),
+                detector: "employee_id".into(),
+                count: 1,
+                samples: PAYLOADS[2..].iter().map(|p| (*p).into()).collect(),
+                ..Default::default()
+            },
+        ],
+        process: Some(ProcessInfo {
+            user: all.clone(),
+            ..Default::default()
+        }),
+        truncated: true,
+        ..Default::default()
+    });
     c.report_events(tokio_stream::iter([
+        Event {
+            id: "dlp".into(),
+            timestamp_ms: samara_common::now_ms(),
+            severity: Severity::Info as i32,
+            kind: Some(finding),
+        },
         Event {
             id: "p".into(),
             timestamp_ms: samara_common::now_ms(),

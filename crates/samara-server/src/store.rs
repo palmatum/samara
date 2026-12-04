@@ -217,7 +217,7 @@ pub enum AlertFilter {
 
 /// "SAMR": marks the file as a Samara database.
 const APPLICATION_ID: i64 = 0x5341_4d52;
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE orgs (
@@ -431,6 +431,76 @@ CREATE INDEX sign_ins_agent ON sign_ins(agent_id, seq);
 CREATE INDEX sign_ins_agent_time ON sign_ins(agent_id, timestamp_ms);
 CREATE INDEX sign_ins_org ON sign_ins(org_id, seq);
 ";
+
+/// DLP findings reported by agents (see `dlp.rs`), with masked samples and
+/// full paths (boundary B8). Bounded per device and per org; the oldest go
+/// first. `matches` is JSON: the classifiers, counts and samples.
+const SCHEMA_V8: &str = "
+CREATE TABLE dlp_findings (
+    seq          INTEGER PRIMARY KEY,
+    org_id       TEXT NOT NULL REFERENCES orgs(id),
+    agent_id     TEXT NOT NULL REFERENCES agents(id),
+    timestamp_ms INTEGER NOT NULL,
+    received_ms  INTEGER NOT NULL,
+    rule_id      TEXT NOT NULL,
+    channel      TEXT NOT NULL,
+    resource     TEXT NOT NULL,
+    process      TEXT NOT NULL,
+    user         TEXT NOT NULL,
+    action       TEXT NOT NULL,
+    truncated    INTEGER NOT NULL,
+    skipped      INTEGER NOT NULL,
+    size         INTEGER NOT NULL,
+    matches      TEXT NOT NULL
+) STRICT;
+CREATE INDEX dlp_findings_agent ON dlp_findings(agent_id, seq);
+CREATE INDEX dlp_findings_org ON dlp_findings(org_id, seq);
+";
+
+/// DLP findings kept per device and per org. A finding is at most about
+/// 16 classifiers x 3 samples x 200 characters plus a 2,048-character path.
+pub const MAX_DLP_FINDINGS_PER_AGENT: usize = 5_000;
+pub const MAX_DLP_FINDINGS_PER_ORG: usize = 50_000;
+
+/// A stored DLP finding, with where it came from.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StoredDlpFinding {
+    pub seq: i64,
+    pub agent_id: String,
+    #[serde(flatten)]
+    pub finding: crate::dlp::Finding,
+}
+
+const DLP_COLS: &str = "seq, agent_id, timestamp_ms, received_ms, rule_id, channel, resource,
+    process, user, action, truncated, skipped, size, matches";
+
+fn dlp_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredDlpFinding> {
+    let matches: String = r.get(13)?;
+    Ok(StoredDlpFinding {
+        seq: r.get(0)?,
+        agent_id: r.get(1)?,
+        finding: crate::dlp::Finding {
+            timestamp_ms: r.get(2)?,
+            received_ms: r.get(3)?,
+            rule_id: r.get(4)?,
+            channel: r.get(5)?,
+            resource: r.get(6)?,
+            process: r.get(7)?,
+            user: r.get(8)?,
+            action: r.get(9)?,
+            truncated: r.get(10)?,
+            skipped: r.get(11)?,
+            size: u64::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+            matches: serde_json::from_str(&matches).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    13,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+        },
+    })
+}
 
 /// Sign-in events kept per device and per org.
 pub const MAX_SIGN_INS_PER_AGENT: usize = 5_000;
@@ -984,6 +1054,9 @@ impl Store {
             }
             if fresh || version < 7 {
                 tx.execute_batch(SCHEMA_V7)?;
+            }
+            if fresh || version < 8 {
+                tx.execute_batch(SCHEMA_V8)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -2399,6 +2472,87 @@ impl Store {
         })
     }
 
+    /// Store an agent's DLP findings, keeping the newest
+    /// [`MAX_DLP_FINDINGS_PER_AGENT`] per device and
+    /// [`MAX_DLP_FINDINGS_PER_ORG`] per org. Returns how many were stored:
+    /// none if the agent is unknown, revoked or moved.
+    pub fn add_dlp_findings(&self, agent: &Agent, rows: &[crate::dlp::Finding]) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.write(|tx, _| {
+            let active =
+                get_agent(tx, &agent.id)?.is_some_and(|a| !a.revoked && a.org_id == agent.org_id);
+            if !active {
+                return Ok(0);
+            }
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO dlp_findings (org_id, agent_id, timestamp_ms, received_ms, rule_id,
+                     channel, resource, process, user, action, truncated, skipped, size, matches)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            )?;
+            for f in rows {
+                let matches = serde_json::to_string(&f.matches)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                insert.execute(params![
+                    agent.org_id,
+                    agent.id,
+                    f.timestamp_ms,
+                    f.received_ms,
+                    f.rule_id,
+                    f.channel,
+                    f.resource,
+                    f.process,
+                    f.user,
+                    f.action,
+                    f.truncated,
+                    f.skipped,
+                    i64::try_from(f.size).unwrap_or(i64::MAX),
+                    matches
+                ])?;
+            }
+            for (col, id, cap) in [
+                ("agent_id", &agent.id, MAX_DLP_FINDINGS_PER_AGENT),
+                ("org_id", &agent.org_id, MAX_DLP_FINDINGS_PER_ORG),
+            ] {
+                let n: i64 = tx
+                    .prepare_cached(&format!(
+                        "SELECT count(*) FROM dlp_findings WHERE {col} = ?1"
+                    ))?
+                    .query_row([id], |r| r.get(0))?;
+                let over = n - to_i64(cap);
+                if over > 0 {
+                    tx.prepare_cached(&format!(
+                        "DELETE FROM dlp_findings WHERE seq IN (
+                             SELECT seq FROM dlp_findings WHERE {col} = ?1 ORDER BY seq LIMIT ?2)"
+                    ))?
+                    .execute(params![id, over])?;
+                }
+            }
+            Ok(rows.len())
+        })
+    }
+
+    /// An org's DLP findings, or one device's, newest first; only those
+    /// before `before` (a `seq`) if given, for paging.
+    pub fn dlp_findings(
+        &self,
+        org_id: &str,
+        agent_id: Option<&str>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<StoredDlpFinding>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(&format!(
+                "SELECT {DLP_COLS} FROM dlp_findings WHERE org_id = ?1
+                 AND (?2 IS NULL OR agent_id = ?2) AND (?3 IS NULL OR seq < ?3)
+                 ORDER BY seq DESC LIMIT ?4"
+            ))?
+            .query_map(params![org_id, agent_id, before, to_i64(limit)], dlp_row)?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// One device's sign-in events that happened between two times
     /// (inclusive), for threshold detections.
     pub fn sign_ins_between(
@@ -3457,6 +3611,69 @@ mod tests {
         assert_eq!(all.len(), MAX_SIGN_INS_PER_ORG);
         // The oldest went.
         assert_eq!(all.last().unwrap().sign_in.timestamp_ms, per as i64);
+    }
+
+    fn dlp_finding(t: i64) -> crate::dlp::Finding {
+        crate::dlp::Finding {
+            timestamp_ms: t,
+            received_ms: t,
+            rule_id: "r".into(),
+            channel: "usb".into(),
+            resource: format!("/f{t}"),
+            process: String::new(),
+            user: String::new(),
+            action: "audit".into(),
+            truncated: false,
+            skipped: 0,
+            size: 1,
+            matches: vec![crate::dlp::Match {
+                detector: "us_ssn".into(),
+                category: "phi_pii".into(),
+                count: 1,
+                capped: false,
+                samples: vec!["SSN ***-**-6789".into()],
+            }],
+        }
+    }
+
+    #[test]
+    fn dlp_findings_are_bounded_per_device_and_org_and_respect_revocation() {
+        let s = Store::default();
+        let org = s.create_org("Acme".into()).unwrap();
+        let per = MAX_DLP_FINDINGS_PER_AGENT;
+        let a = enroll_one(&s, &org);
+        let rows: Vec<_> = (0..=per as i64).map(dlp_finding).collect();
+        assert_eq!(s.add_dlp_findings(&a, &rows).unwrap(), per + 1);
+        let mine = s
+            .dlp_findings(&org.id, Some(&a.id), None, usize::MAX)
+            .unwrap();
+        assert_eq!(mine.len(), per);
+        assert_eq!(mine[0].finding, dlp_finding(per as i64));
+        // The oldest went.
+        assert_eq!(mine.last().unwrap().finding.timestamp_ms, 1);
+        for d in 1..=MAX_DLP_FINDINGS_PER_ORG / per {
+            let b = enroll_one(&s, &org);
+            let rows: Vec<_> = (0..per)
+                .map(|i| dlp_finding((d * per + i) as i64))
+                .collect();
+            s.add_dlp_findings(&b, &rows).unwrap();
+        }
+        let all = s.dlp_findings(&org.id, None, None, usize::MAX).unwrap();
+        assert_eq!(all.len(), MAX_DLP_FINDINGS_PER_ORG);
+        assert!(
+            s.dlp_findings(&org.id, Some(&a.id), None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        // A revoked agent stores nothing more.
+        let c = enroll_one(&s, &org);
+        s.revoke_agent(&org.id, &c.id).unwrap();
+        assert_eq!(s.add_dlp_findings(&c, &[dlp_finding(1)]).unwrap(), 0);
+        // Paging.
+        let first = &all[9];
+        let page = s.dlp_findings(&org.id, None, Some(first.seq), 5).unwrap();
+        assert_eq!(page[0].seq, all[10].seq);
+        assert_eq!(page.len(), 5);
     }
 
     #[test]

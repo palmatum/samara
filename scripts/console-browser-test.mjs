@@ -130,6 +130,8 @@ try {
     ["alert host", "#alerts tbody td:nth-child(2)"],
     ["alert title", "#alerts tbody td:nth-child(4)"],
     ["alert detail", "#alerts tbody td:nth-child(6)"],
+    ["DLP finding file and user", "#dlp-findings tbody td:nth-child(4)"],
+    ["DLP finding samples", "#dlp-findings tbody td:nth-child(7)"],
   ]) {
     const text = await textOf(sel);
     const missing = fx.payloads.filter((p) => !text.includes(p));
@@ -216,7 +218,14 @@ try {
   // Arrow keys move along the tabs.
   await evaluate(`document.getElementById("tabbtn-alerts").dispatchEvent(new KeyboardEvent("keydown",
     { key: "ArrowRight", bubbles: true })); true`);
-  check(await shownPanels() === "tab-enrollment", "arrow key moves to the next tab");
+  check(await shownPanels() === "tab-dlp", "arrow key moves to the next tab");
+  await tabTo("dlp");
+  check(await evaluate(`(() => { const r = document.querySelector("#dlp-findings tbody tr");
+    return r.children[2].textContent === "USB" && r.children[4].textContent === "phi"
+      && r.children[5].textContent.includes("us_ssn \u00d73")
+      && r.children[5].textContent.includes("PHI / PII")
+      && r.children[3].textContent.includes("Partly scanned")
+      && r.querySelectorAll(".sample").length === 4; })()`), "DLP finding listed with its classifiers and samples");
   await tabTo("alerts");
 
   const buttons = (label) => evaluate(`[...document.querySelectorAll("#alerts tbody button")]
@@ -564,7 +573,51 @@ try {
     await evaluate(`document.getElementById("revoke-agent").hidden`), "device revoked");
 
   // An unsaved draft and an open rule editor, which the org switch below must drop.
+  // DLP rules: names from the policy are text; the form edits rules and
+  // classifiers and keeps the rest of the agent policy as it was.
   await tabTo("policies");
+  await sleep(500);
+  const dlpText = await textOf("#dlp-rules tbody, #dlp-classifiers tbody");
+  check(fx.payloads.slice(0, 3).every((p) => dlpText.includes(p)), "DLP rule and classifier names and patterns shown as text");
+  check(await click("#dlp-cls-add"), "add classifier offered");
+  await setValue("dlp-c-name", "Badge number", "input");
+  check(await value("dlp-c-id") === "badge_number", "classifier ID made from the name");
+  await setValue("dlp-c-pattern", "BADGE-(?P<v>\\d{5})");
+  await click("#dlp-cls-apply");
+  check(await evaluate(`document.getElementById("dlp-cls-editor").hidden
+    && document.querySelectorAll("#dlp-classifiers tbody tr").length === 2`), "classifier added");
+  check(await click("#dlp-rule-add"), "add rule offered");
+  await setValue("dlp-r-name", "Badges out", "input");
+  await click("#dlp-rule-apply");
+  check(await text("dlp-rule-msg") === "Pick at least one classifier.", "rule without classifiers refused");
+  check(await evaluate(`document.querySelectorAll("#dlp-r-classifiers input").length > 20`), "built-in classifiers offered");
+  check(await evaluate(`(() => { const b = document.querySelector("#dlp-r-classifiers input[value=badge_number]");
+    if (!b) return false; b.click(); return true; })()`), "own classifier offered in the rule");
+  await click("#dlp-rule-apply");
+  await click("#dlp-save");
+  await sleep(1500);
+  const dlpMsg = await text("dlp-msg");
+  check(dlpMsg.startsWith("Saved as version"), "DLP rules saved" + (dlpMsg.startsWith("Saved") ? "" : ": " + dlpMsg + " / " + await text("action-status")));
+  await click("#dlp-mode");
+  const dlpSaved = JSON.parse(await value("dlp-json"));
+  check(dlpSaved.collectors.join() === "process" && dlpSaved.posture_interval_secs === 600
+    && dlpSaved.dlp_rules.length === 2 && dlpSaved.dlp_rules[1].detectors.join() === "badge_number"
+    && dlpSaved.dlp_rules[0].name === fx.payloads[0],
+    "DLP form saved its rule and kept the rest of the agent policy");
+  dlpSaved.dlp_classifiers[1].pattern = "x*";
+  await setValue("dlp-json", JSON.stringify(dlpSaved));
+  await click("#dlp-save");
+  await sleep(1500);
+  const dlpRefusal = await text("action-status");
+  check(dlpRefusal.startsWith("Failed: HTTP 422") && dlpRefusal.includes("matches empty text"),
+    "server refusal of a classifier shown");
+  await click("#dlp-load");
+  await sleep(500);
+  check(!(await value("dlp-json")).includes("x*"), "reload discards the refused edit");
+  await click("#dlp-mode");
+  check(await evaluate(`!document.getElementById("dlp-form").hidden`), "back to the DLP form");
+  check(await evaluate(`window.__xss === undefined`), "no payload executed by DLP views");
+
   await click("#det-add");
   await setValue("det-title", "Draft rule", "input");
   await setValue("comp-lock", "3", "input");
@@ -592,7 +645,7 @@ try {
   for (const a of ["POST /orgs/{org}/alerts/{id}/acknowledge", "POST /orgs/{org}/enrollment-tokens",
     "POST /orgs/{org}/enrollment-tokens/{id}/revoke", "PUT /orgs/{org}/compliance",
     "POST /orgs/{org}/agents/{id}/revoke", "POST /orgs/{org}/alerts/{id}/resolve",
-    "PUT /orgs/{org}/detections", "PUT /orgs/{org}/settings"]) {
+    "PUT /orgs/{org}/detections", "PUT /orgs/{org}/settings", "PUT /orgs/{org}/policy"]) {
     check(actions.includes(a), "audit log shows " + a);
   }
   check(await evaluate(`document.getElementById("enroll-url").value === ""
@@ -625,7 +678,7 @@ try {
   // Signing out forgets the token and everything shown, and stops polling.
   await evaluate(`document.getElementById("logout").click(); true`);
   check(await evaluate(`document.getElementById("login").hidden === false`), "sign out returns to login");
-  check(await evaluate(`document.querySelectorAll("#agents tr td, #alerts tr td, #checks tr td, #tokens tr td, #audit tr td, #org option").length === 0
+  check(await evaluate(`document.querySelectorAll("#agents tr td, #alerts tr td, #checks tr td, #tokens tr td, #audit tr td, #org option, #dlp-findings tr td, #dlp-rules tr td").length === 0
     && document.getElementById("tiles").childElementCount === 0
     && document.getElementById("enroll-url").value === ""
     && document.getElementById("compliance-json").value === ""

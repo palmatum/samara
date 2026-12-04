@@ -380,15 +380,17 @@
     if (g !== gen) return;
     try {
       if (org) {
-        const [agents, alerts, tokens, audit] = await Promise.all([
+        const [agents, alerts, tokens, audit, findings] = await Promise.all([
           api("/orgs/" + enc(org) + "/agents", background),
           api("/orgs/" + enc(org) + "/alerts?status=open", background),
           api("/orgs/" + enc(org) + "/enrollment-tokens", background),
           api("/orgs/" + enc(org) + "/audit?limit=50", background),
+          api("/orgs/" + enc(org) + "/dlp/findings?limit=100", background),
         ]);
         if (g !== gen) return;
         renderAgents(agents);
         renderAlerts(alerts);
+        renderFindings(findings, agents);
         renderTokens(tokens);
         renderAudit(audit);
         await renderDetail(agents, g, background);
@@ -970,6 +972,7 @@
 
   // Forget both policies and everything their forms show.
   function resetPolicies() {
+    resetDlp();
     det = null;
     detBuiltin = [];
     comp = null;
@@ -1335,6 +1338,7 @@
     if (can("policy_admin")) {
       loadCompliance();
       loadDetections();
+      loadDlpPolicy();
     }
   }
 
@@ -1381,6 +1385,301 @@
     }
   }
 
+  // ---- Data loss (DLP) ----
+  // The form edits the DLP parts of the agent policy; the rest of it
+  // (collectors, posture interval) is kept as loaded and saved back as is.
+
+  const CATEGORY = { phi_pii: "PHI / PII", financial: "Financial", secrets: "Secrets", custom: "Your own" };
+  const CHANNEL = {
+    usb: "USB", cloud_sync: "Cloud sync", browser_upload: "Browser upload",
+    browser_paste: "Browser paste", email: "Email", print: "Print", other: "Other",
+  };
+  const THEN = { audit: "Record", alert: "Record and alert" };
+  // A label from a fixed map, or the value itself (never a prototype key).
+  const named = (m, k) => (Object.hasOwn(m, k) ? m[k] : String(k));
+
+  let dlp = null; // the agent policy being edited
+  let dlpCatalog = { builtin: [], channels: [] }; // from the server
+  let dlpJson = false;
+  let dlpLoads = 0;
+  let dlpRuleAt = null; // rule index in the editor; -1 = new; null = closed
+  let dlpClsAt = null; // classifier index in the editor, likewise
+  let dlpRuleIdTouched = false;
+  let dlpClsIdTouched = false;
+
+  function renderFindings(findings, agents) {
+    const host = new Map(agents.map((a) => [a.id, a.hostname || a.id]));
+    const rows = findings.map((f) => {
+      const found = el("td", null, ...f.matches.map((m) => el("div", null,
+        m.detector + " ×" + m.count + (m.capped ? "+" : ""),
+        el("span", "muted", " " + named(CATEGORY, m.category)))));
+      const samples = el("td", "samples",
+        ...f.matches.flatMap((m) => m.samples.map((s) => el("div", "sample", s))));
+      const partly = f.truncated || f.skipped
+        ? el("div", "warn", "Partly scanned" + (f.skipped ? " (" + f.skipped + " unreadable)" : ""))
+        : "";
+      return el("tr", null,
+        el("td", null, ago(f.timestamp_ms)),
+        el("td", null, host.get(f.agent_id) || f.agent_id),
+        el("td", null, named(CHANNEL, f.channel)),
+        el("td", "detail", f.resource, f.user ? el("div", "muted", f.user) : "", partly),
+        el("td", null, f.rule_id),
+        found,
+        samples);
+    });
+    fill($("dlp-findings").tBodies[0], rows, 7, "No data loss findings.");
+  }
+
+  // An agent policy in the shape the form edits, copied field by field;
+  // throws on anything the form can't show.
+  function normalizeAgentPolicy(v) {
+    onlyKeys(v, ["version", "collectors", "dlp_rules", "dlp_classifiers", "posture_interval_secs"], "policy");
+    const list = (x, what) => {
+      if (x === undefined || x === null) return [];
+      if (!Array.isArray(x)) throw new Error(what + " must be a list");
+      return x;
+    };
+    const text = (x, what) => {
+      if (typeof x !== "string") throw new Error(what + " must be text");
+      return x;
+    };
+    const interval = v.posture_interval_secs === undefined ? 0 : v.posture_interval_secs;
+    if (!Number.isInteger(interval) || interval < 0) throw new Error("posture_interval_secs must be a whole number");
+    return {
+      collectors: strings(v.collectors, "collectors"),
+      posture_interval_secs: interval,
+      dlp_rules: list(v.dlp_rules, "dlp_rules").map((r) => {
+        onlyKeys(r, ["id", "name", "detectors", "min_matches", "action", "severity", "channels"], "rule");
+        const { id, name, detectors, min_matches, action, severity, channels } = r;
+        const min = min_matches === undefined ? 1 : min_matches;
+        if (!Number.isInteger(min)) throw new Error("min_matches must be a whole number");
+        return {
+          id: text(id, "rule id"), name: text(name, "rule name"),
+          detectors: strings(detectors, "detectors"), min_matches: min,
+          action: text(action, "action"), severity: text(severity, "severity"),
+          channels: strings(channels, "channels"),
+        };
+      }),
+      dlp_classifiers: list(v.dlp_classifiers, "dlp_classifiers").map((c) => {
+        onlyKeys(c, ["id", "name", "pattern", "secret"], "classifier");
+        if (c.secret !== undefined && typeof c.secret !== "boolean") throw new Error("secret must be true or false");
+        return {
+          id: text(c.id, "classifier id"), name: text(c.name, "classifier name"),
+          pattern: text(c.pattern, "pattern"), secret: c.secret === true,
+        };
+      }),
+    };
+  }
+
+  function dlpChanged() {
+    setMsg("dlp-msg", "Unsaved changes: Save to deploy them.", "warn");
+  }
+
+  function renderDlpPolicy() {
+    const busy = dlpRuleAt !== null || dlpClsAt !== null;
+    fill($("dlp-rules").tBodies[0], dlp.dlp_rules.map((r, i) => {
+      const { action } = r;
+      const actions = el("td", "actions",
+        formButton("Edit", busy, () => openDlpRule(i)),
+        formButton("Remove", busy, () => {
+          dlp.dlp_rules.splice(i, 1);
+          renderDlpPolicy();
+          dlpChanged();
+        }));
+      return el("tr", i === dlpRuleAt ? "selected" : null,
+        el("td", null, r.name, el("div", "muted", r.id)),
+        el("td", "detail", r.detectors.join(", ") +
+          (r.min_matches > 1 ? " (at least " + r.min_matches + ")" : "")),
+        el("td", null, r.channels.length ? r.channels.map((c) => named(CHANNEL, c)).join(", ") : "All"),
+        el("td", null, named(THEN, action) + (action === "alert" ? " (" + r.severity + ")" : "")),
+        actions);
+    }), 5, "No rules: agents look for nothing yet.");
+    fill($("dlp-classifiers").tBodies[0], dlp.dlp_classifiers.map((c, i) => {
+      const actions = el("td", "actions",
+        formButton("Edit", busy, () => openDlpClassifier(i)),
+        formButton("Remove", busy, () => {
+          const users = dlp.dlp_rules.filter((r) => r.detectors.includes(c.id)).map((r) => r.name);
+          if (users.length) {
+            setMsg("dlp-msg", "Used by " + users.join(", ") + ": take it out of those rules first.", "error");
+            return;
+          }
+          dlp.dlp_classifiers.splice(i, 1);
+          renderDlpPolicy();
+          dlpChanged();
+        }));
+      return el("tr", i === dlpClsAt ? "selected" : null,
+        el("td", null, c.name, el("div", "muted", c.id)),
+        el("td", "detail", el("code", null, c.pattern)),
+        el("td", null, c.secret ? "Length only" : "Last 4 characters"),
+        actions);
+    }), 4, "None yet.");
+    $("dlp-rule-add").disabled = busy;
+    $("dlp-cls-add").disabled = busy || dlp.dlp_classifiers.length >= 20;
+  }
+
+  function checkbox(value, label, checked) {
+    const box = el("input");
+    box.type = "checkbox";
+    box.value = value;
+    box.checked = checked;
+    return el("label", null, box, " " + label);
+  }
+
+  function openDlpRule(i) {
+    const r = i < 0
+      ? { id: "", name: "", detectors: [], min_matches: 1, action: "alert", severity: "high", channels: [] }
+      : dlp.dlp_rules[i];
+    const { action } = r;
+    dlpRuleAt = i;
+    dlpRuleIdTouched = i >= 0;
+    $("dlp-rule-title").textContent = i < 0 ? "New rule" : "Edit rule";
+    $("dlp-rule-apply").textContent = i < 0 ? "Add rule" : "Update rule";
+    $("dlp-r-name").value = r.name;
+    $("dlp-r-id").value = r.id;
+    $("dlp-r-then").value = action;
+    $("dlp-r-severity").value = r.severity;
+    $("dlp-r-min").value = r.min_matches;
+    $("dlp-r-channels").replaceChildren(...dlpCatalog.channels.map((c) =>
+      checkbox(c, named(CHANNEL, c), r.channels.includes(c))));
+    const groups = new Map();
+    for (const b of dlpCatalog.builtin) {
+      if (!groups.has(b.category)) groups.set(b.category, []);
+      groups.get(b.category).push([b.id, b.name]);
+    }
+    groups.set("custom", dlp.dlp_classifiers.map((c) => [c.id, c.name]));
+    $("dlp-r-classifiers").replaceChildren(...[...groups].filter(([, items]) => items.length)
+      .map(([cat, items]) => el("fieldset", "ops", el("legend", null, named(CATEGORY, cat)),
+        ...items.map(([id, name]) => checkbox(id, name, r.detectors.includes(id))))));
+    $("dlp-rule-msg").textContent = "";
+    $("dlp-rule-editor").hidden = false;
+    renderDlpPolicy();
+    $("dlp-r-name").focus();
+  }
+
+  const ticked = (id) => [...$(id).querySelectorAll("input:checked")].map((b) => b.value);
+
+  // The rule in the editor, or an error saying what to fix.
+  function dlpRuleFromEditor() {
+    const name = $("dlp-r-name").value.trim();
+    const id = $("dlp-r-id").value.trim();
+    if (!name || name.length > 100 || CONTROL.test(name)) throw new Error("Give the rule a name (up to 100 characters).");
+    if (!/^[a-z0-9_]{1,64}$/.test(id)) throw new Error("The ID is 1-64 of a-z, 0-9 and _.");
+    if (dlp.dlp_rules.some((r, j) => r.id === id && j !== dlpRuleAt)) throw new Error("Another rule has this ID.");
+    const detectors = ticked("dlp-r-classifiers");
+    if (!detectors.length) throw new Error("Pick at least one classifier.");
+    const min = Number($("dlp-r-min").value || "1");
+    if (!Number.isInteger(min) || min < 1 || min > 100000) throw new Error("At least 1 to 100,000 matches.");
+    return {
+      id, name, detectors, min_matches: min, action: $("dlp-r-then").value,
+      severity: $("dlp-r-severity").value, channels: ticked("dlp-r-channels"),
+    };
+  }
+
+  function openDlpClassifier(i) {
+    const c = i < 0 ? { id: "", name: "", pattern: "", secret: false } : dlp.dlp_classifiers[i];
+    dlpClsAt = i;
+    dlpClsIdTouched = i >= 0;
+    $("dlp-cls-title").textContent = i < 0 ? "New classifier" : "Edit classifier";
+    $("dlp-cls-apply").textContent = i < 0 ? "Add classifier" : "Update classifier";
+    $("dlp-c-name").value = c.name;
+    $("dlp-c-id").value = c.id;
+    // The ID is what rules refer to: renaming one would break them.
+    $("dlp-c-id").readOnly = i >= 0;
+    $("dlp-c-pattern").value = c.pattern;
+    $("dlp-c-secret").checked = c.secret;
+    $("dlp-cls-msg").textContent = "";
+    $("dlp-cls-editor").hidden = false;
+    renderDlpPolicy();
+    $("dlp-c-name").focus();
+  }
+
+  function dlpClassifierFromEditor() {
+    const name = $("dlp-c-name").value.trim();
+    const id = $("dlp-c-id").value.trim();
+    const pattern = $("dlp-c-pattern").value;
+    if (!name || name.length > 100 || CONTROL.test(name)) throw new Error("Give the classifier a name (up to 100 characters).");
+    if (!/^[a-z0-9_]{1,64}$/.test(id)) throw new Error("The ID is 1-64 of a-z, 0-9 and _.");
+    if (dlpCatalog.builtin.some((b) => b.id === id)) throw new Error("That ID is a built-in classifier's.");
+    if (dlp.dlp_classifiers.some((c, j) => c.id === id && j !== dlpClsAt)) throw new Error("Another classifier has this ID.");
+    if (!pattern || pattern.length > 512) throw new Error("The pattern is 1-512 characters.");
+    return { id, name, pattern, secret: $("dlp-c-secret").checked };
+  }
+
+  function clearDlpEditors() {
+    dlpRuleAt = null;
+    dlpClsAt = null;
+    $("dlp-rule-editor").hidden = true;
+    $("dlp-cls-editor").hidden = true;
+    $("dlp-r-channels").replaceChildren();
+    $("dlp-r-classifiers").replaceChildren();
+    for (const id of ["dlp-r-name", "dlp-r-id", "dlp-r-min", "dlp-c-name", "dlp-c-id", "dlp-c-pattern"]) {
+      $(id).value = "";
+    }
+    $("dlp-c-secret").checked = false;
+    $("dlp-rule-msg").textContent = "";
+    $("dlp-cls-msg").textContent = "";
+  }
+
+  function setDlpJsonView(on) {
+    dlpJson = on;
+    $("dlp-json").hidden = !on;
+    $("dlp-form").hidden = on;
+    $("dlp-mode").textContent = on ? "Back to the form" : "Edit as JSON (expert)";
+  }
+
+  function setDlpJson(on) {
+    if (!dlp) return;
+    if (on) {
+      if (dlpRuleAt !== null || dlpClsAt !== null) {
+        return setMsg("dlp-msg", "Finish or cancel the rule or classifier you're editing first.", "error");
+      }
+      $("dlp-json").value = JSON.stringify(dlp, null, 2);
+    } else {
+      try {
+        dlp = normalizeAgentPolicy(JSON.parse($("dlp-json").value));
+      } catch (e) {
+        return setMsg("dlp-msg", "Can't show this in the form: " + e.message, "error");
+      }
+      $("dlp-json").value = "";
+      renderDlpPolicy();
+    }
+    setDlpJsonView(on);
+  }
+
+  function resetDlp() {
+    dlp = null;
+    dlpCatalog = { builtin: [], channels: [] };
+    clearDlpEditors();
+    setDlpJsonView(false);
+    for (const id of ["dlp-rules", "dlp-classifiers"]) $(id).tBodies[0].replaceChildren();
+    $("dlp-json").value = "";
+    $("dlp-msg").textContent = "";
+  }
+
+  async function loadDlpPolicy() {
+    const ep = epoch;
+    const o = org;
+    const n = ++dlpLoads;
+    if (!o) return;
+    try {
+      const [policy, catalog] = await Promise.all([
+        api("/orgs/" + enc(o) + "/policy"),
+        api("/dlp/classifiers"),
+      ]);
+      if (ep !== epoch || o !== org || n !== dlpLoads) return;
+      dlpCatalog = { builtin: catalog.builtin, channels: catalog.channels };
+      dlp = normalizeAgentPolicy(policy);
+      clearDlpEditors();
+      if (dlpJson) $("dlp-json").value = JSON.stringify(dlp, null, 2);
+      else renderDlpPolicy();
+      setMsg("dlp-msg", "Version " + policy.version + ".");
+    } catch (e) {
+      if (ep !== epoch || o !== org || n !== dlpLoads) return;
+      if (e instanceof AuthError) return signOut(rejected());
+      setMsg("dlp-msg", "Load failed: " + e.message, "error");
+    }
+  }
+
   // `t` is an admin token, or null for an existing single sign-on session.
   async function signIn(t, session) {
     gen += 1;
@@ -1398,6 +1697,7 @@
       $("enroll-controls").hidden = !can("operator");
       $("compliance").hidden = !can("policy_admin");
       $("detections").hidden = !can("policy_admin");
+      $("dlp-policy").hidden = !can("policy_admin");
       $("tabbtn-policies").hidden = !can("policy_admin");
       $("set-save").hidden = !can("owner");
       $("set-agent-url").readOnly = !can("owner");
@@ -1430,7 +1730,7 @@
       "action-status", "alerts-count"]) {
       $(id).replaceChildren();
     }
-    for (const id of ["agents", "alerts", "checks", "tokens", "audit"]) {
+    for (const id of ["agents", "alerts", "checks", "tokens", "audit", "dlp-findings"]) {
       $(id).tBodies[0].replaceChildren();
     }
     for (const id of ["enroll-url", "new-org-name", "enroll-uses"]) {
@@ -1442,7 +1742,7 @@
     baselines = [];
     $("baseline").replaceChildren();
     $("baseline-desc").textContent = "";
-    for (const id of ["detail", "enroll-result", "enroll-controls", "compliance", "detections",
+    for (const id of ["detail", "enroll-result", "enroll-controls", "compliance", "detections", "dlp-policy",
       "new-org", "tabbtn-policies", "baselines", "set-save"]) {
       $(id).hidden = true;
     }
@@ -1609,6 +1909,88 @@
         if (ep !== epoch || o !== org) return null;
         setMsg("detections-msg", "Saved as version " + saved.version + ".");
         return "Detection rules saved.";
+      });
+    });
+    $("dlp-load").addEventListener("click", () => loadDlpPolicy());
+    $("dlp-mode").addEventListener("click", () => setDlpJson(!dlpJson));
+    $("dlp-rule-add").addEventListener("click", () => {
+      if (dlp) openDlpRule(-1);
+    });
+    $("dlp-cls-add").addEventListener("click", () => {
+      if (dlp) openDlpClassifier(-1);
+    });
+    for (const id of ["dlp-rule-cancel", "dlp-cls-cancel"]) {
+      $(id).addEventListener("click", () => {
+        clearDlpEditors();
+        renderDlpPolicy();
+      });
+    }
+    $("dlp-r-name").addEventListener("input", () => {
+      if (!dlpRuleIdTouched) $("dlp-r-id").value = slug($("dlp-r-name").value);
+    });
+    $("dlp-r-id").addEventListener("input", () => {
+      dlpRuleIdTouched = true;
+    });
+    $("dlp-c-name").addEventListener("input", () => {
+      if (!dlpClsIdTouched) $("dlp-c-id").value = slug($("dlp-c-name").value);
+    });
+    $("dlp-c-id").addEventListener("input", () => {
+      dlpClsIdTouched = true;
+    });
+    $("dlp-rule-apply").addEventListener("click", () => {
+      let rule;
+      try {
+        rule = dlpRuleFromEditor();
+      } catch (e) {
+        $("dlp-rule-msg").textContent = e.message;
+        return;
+      }
+      if (dlpRuleAt < 0) dlp.dlp_rules.push(rule);
+      else dlp.dlp_rules[dlpRuleAt] = rule;
+      clearDlpEditors();
+      renderDlpPolicy();
+      dlpChanged();
+    });
+    $("dlp-cls-apply").addEventListener("click", () => {
+      let c;
+      try {
+        c = dlpClassifierFromEditor();
+      } catch (e) {
+        $("dlp-cls-msg").textContent = e.message;
+        return;
+      }
+      if (dlpClsAt < 0) dlp.dlp_classifiers.push(c);
+      else dlp.dlp_classifiers[dlpClsAt] = c;
+      clearDlpEditors();
+      renderDlpPolicy();
+      dlpChanged();
+    });
+    $("dlp-save").addEventListener("click", (ev) => {
+      const o = org;
+      $("dlp-msg").textContent = "";
+      let agentPolicy;
+      if (dlpJson) {
+        try {
+          agentPolicy = JSON.parse($("dlp-json").value);
+        } catch (e) {
+          return setMsg("dlp-msg", "Not valid JSON: " + e.message, "error");
+        }
+        if (agentPolicy && typeof agentPolicy === "object") delete agentPolicy.version;
+      } else {
+        if (!dlp) return;
+        if (dlpRuleAt !== null || dlpClsAt !== null) {
+          return setMsg("dlp-msg", "Finish or cancel the rule or classifier you're editing first.", "error");
+        }
+        agentPolicy = dlp;
+      }
+      const ep = epoch;
+      run(ev.currentTarget, async () => {
+        const saved = await mutate("PUT", "/orgs/" + enc(o) + "/policy", agentPolicy);
+        if (ep !== epoch || o !== org) return null;
+        await loadDlpPolicy();
+        if (ep !== epoch || o !== org) return null;
+        setMsg("dlp-msg", "Saved as version " + saved.version + ".");
+        return "Data loss rules saved.";
       });
     });
     $("baseline").addEventListener("change", baselineChosen);

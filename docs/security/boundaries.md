@@ -997,11 +997,37 @@ surveillance store.
   that device's open alert (`hits`, `last_ms`) instead of opening another,
   and new detection alerts share the per-agent hourly budget and the org
   cap with posture alerts.
-- **DLP reports keep no samples.** A DLP violation becomes an alert naming
-  the rule, detectors, counts, channel and resource; the agent's redacted
-  samples are not stored or forwarded. Its severity is fixed at `high`, so
-  an agent can't escalate its own reports to `critical`, and a malformed
-  rule id becomes `unknown`.
+- **DLP findings keep masked samples, and only findings do** (`dlp.rs`,
+  `store.rs` `add_dlp_findings`). A finding is stored with the agent's
+  masked samples and the file's full path, for admins of its org to
+  investigate (the server is self-hosted). Alerts, notifications and the
+  event log never carry samples: the alert names the rule, detectors,
+  counts, channel and resource, and the event summary is built from the
+  cleaned finding, not the raw report. Every field is cleaned
+  (`display_safe`) and capped: path 2,048 characters, 16 classifiers, 3
+  samples of 200 characters, process and user 512. Categories are the
+  server's own, channels a fixed vocabulary (else `other`), timestamps no
+  later than arrival, and a malformed rule id becomes `unknown`. Findings
+  are capped at 1,000 per stream, 5,000 per device and 50,000 per org,
+  oldest first, and are stored only while the agent is active in its org.
+  Residual: the server can't tell whether an agent masked its samples; a
+  compromised agent could send raw values, which it could equally
+  exfiltrate itself.
+- **What a DLP finding does is the org's, not the agent's.** An alert's
+  severity and whether it alerts at all come from the org's policy for the
+  rule the agent names (`audit` rules only record). A rule the policy
+  doesn't have alerts at `high`, so a stale or lying agent can't hide a
+  finding; it can pick only among the org's severities, or `high`. An
+  agent naming an `audit` rule only suppresses the alert: the finding is
+  still stored. The finding's `action` is the policy's (`audit` or
+  `alert`), never the agent's claim, and its channel, in the alert too,
+  is from the fixed list or `other`.
+- **DLP policy is validated before agents get it** (`dlp::validate`):
+  custom classifiers go through `CustomDetector::new` (the bounds above),
+  ids are `[a-z0-9_]{1,64}` and unique, names have no control or invisible
+  characters, at most 64 rules each naming known classifiers, each once, known
+  channels, and `min_matches` 1-100,000. `block` is refused until agents
+  can enforce it, so a policy never promises a control that isn't there.
 - **Sign-ins are cleaned and bounded** (`signin.rs`). An unknown kind is
   dropped (logged as an invalid event). User, source and session id are
   trimmed, `display_safe` and capped at 256 characters, the detail at 512.
@@ -1021,7 +1047,7 @@ surveillance store.
   Posture events are stored as a count summary rather than the raw report.
 
 **Code:** `crates/samara-dlp/src/{lib,detectors,extract}.rs`, `crates/samara-server/src/posture.rs`,
-`crates/samara-server/src/detect.rs`, `crates/samara-server/src/signin.rs`,
+`crates/samara-server/src/detect.rs`, `crates/samara-server/src/dlp.rs`, `crates/samara-server/src/signin.rs`,
 `crates/samara-server/src/grpc.rs` (`report_events`), `store.rs` (`record_hits`,
 `add_sign_ins`).
 
@@ -1033,7 +1059,13 @@ built-ins still mask; match and value caps; Office text, attributes,
 comments and XML entities; zip bombs, shared-data entries, the inflate
 budget across entries and depth, entry and depth limits flagged, prefixed
 zips, malformed XML; unreadable entries skipped),
-`posture::tests`, and
+`dlp::tests` (`policies_are_validated`, `reports_are_cleaned_and_bounded`),
+`store::tests::dlp_findings_are_bounded_per_device_and_org_and_respect_revocation`,
+`samara-e2e/tests/dlp.rs` (`findings_keep_masked_samples_and_full_paths_for_admins_only`:
+org scoping, no samples in the event log; `alert_rules_alert_at_their_severity_without_samples`;
+`hostile_findings_are_cleaned_and_bounded`; `revoked_agents_findings_are_not_stored`;
+`dlp_policy_is_validated`), the console browser test (DLP paths, users,
+samples, rule and classifier names as text), `posture::tests`, and
 `samara-e2e/tests/posture.rs` (`malformed_reports_are_dropped_alone_and_do_not_replace_good_posture`,
 `hostile_text_and_enums_are_neutralised`), `samara-e2e/tests/compliance.rs`
 (`a_flapping_agent_cannot_flood_alerts`,
