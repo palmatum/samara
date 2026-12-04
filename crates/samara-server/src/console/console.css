@@ -88,3 +88,10 @@ legend { font-weight: 600; padding: 0 .3rem; }
 td select { padding: .2rem .4rem; }
 #detections-msg:empty, #det-editor-msg:empty { display: none; }
 .grid-form input[type=checkbox] { justify-self: start; }
+
+/* Inline "Add" buttons in the framework table. */
+button.small {
+  padding: 0 0.5em;
+  margin-left: 0.5em;
+  font-size: 0.85em;
+}

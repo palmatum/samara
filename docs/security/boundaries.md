@@ -318,7 +318,11 @@ scoped to one organization reaching another.
   and a later save restore, an older policy. The
   sections are tabs, which are page state only (never in the URL); the
   Policies tab is hidden below policy admin, as a convenience. Loading a
-  framework baseline only fills the forms. Its "in place" status for each
+  framework baseline, or adding one of its items or requirements at a
+  time, only fills the forms; adding never weakens what the form already
+  has (a stricter mode or setting, the server's at-least-advisory default
+  for a check with no rule, or the organization's own rule with the same
+  id, is kept). Its "in place" status for each
   requirement is computed in the page from the policy shown and is
   informational: the server's compliance evaluation is authoritative. Server error text (for example why a policy was rejected) is
   shown as text, capped at 300 characters. Endpoint-controlled strings (hostnames, OS versions, check
