@@ -467,9 +467,10 @@ async fn slack_messages_cannot_carry_markup_from_endpoints() {
                 detector: "ssn".into(),
                 count: 12,
                 redacted_sample: "123-45-6789".into(),
+                samples: vec!["SSN ***-**-6789".into()],
+                ..Default::default()
             }],
-            action_taken: 0,
-            process: None,
+            ..Default::default()
         })],
     )
     .await;

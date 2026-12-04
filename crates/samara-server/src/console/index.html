@@ -55,6 +55,8 @@
         aria-controls="tab-devices">Devices</button>
       <button id="tabbtn-alerts" type="button" role="tab" data-tab="alerts"
         aria-controls="tab-alerts">Alerts<span id="alerts-count" class="count"></span></button>
+      <button id="tabbtn-dlp" type="button" role="tab" data-tab="dlp"
+        aria-controls="tab-dlp">Data loss</button>
       <button id="tabbtn-enrollment" type="button" role="tab" data-tab="enrollment"
         aria-controls="tab-enrollment">Enrollment</button>
       <button id="tabbtn-policies" type="button" role="tab" data-tab="policies"
@@ -129,6 +131,19 @@
       <table id="alerts">
         <thead><tr>
           <th>Opened</th><th>Host</th><th>Kind</th><th>Alert</th><th>Severity</th><th>Detail</th><th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <div id="tab-dlp" role="tabpanel" aria-labelledby="tabbtn-dlp" hidden>
+      <h2>Data loss findings</h2>
+      <p class="muted">Sensitive data found in files leaving a device. Samples are masked on
+        the device: identifiers keep at most their last 4 characters and secrets show only
+        their length. The words around a match are shown as they are.</p>
+      <table id="dlp-findings">
+        <thead><tr>
+          <th>When</th><th>Device</th><th>Channel</th><th>File</th><th>Rule</th><th>Found</th><th>Samples</th>
         </tr></thead>
         <tbody></tbody>
       </table>
@@ -254,6 +269,93 @@
           <button id="compliance-save" type="button">Save</button>
         </p>
         <p id="compliance-msg" role="status"></p>
+      </section>
+
+      <section id="dlp-policy" hidden>
+        <h2>Data loss rules</h2>
+        <p class="muted">What agents look for in files leaving a device, and what happens when
+          they find it. For now agents record findings and can raise an alert; warning and
+          blocking come later. Changes take effect when you save.</p>
+        <p class="controls">
+          <button id="dlp-mode" type="button">Edit as JSON (expert)</button>
+        </p>
+        <div id="dlp-form">
+          <h3>Rules</h3>
+          <table id="dlp-rules">
+            <thead><tr><th>Rule</th><th>Looks for</th><th>Channels</th><th>Then</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="controls"><button id="dlp-rule-add" type="button">Add rule</button></p>
+          <fieldset id="dlp-rule-editor" hidden>
+            <legend id="dlp-rule-title">New rule</legend>
+            <div class="grid-form">
+              <label for="dlp-r-name">Name</label>
+              <input id="dlp-r-name" type="text" maxlength="100" autocomplete="off">
+              <label for="dlp-r-id">ID</label>
+              <input id="dlp-r-id" type="text" maxlength="64" autocomplete="off" spellcheck="false"
+                placeholder="made from the name">
+              <label for="dlp-r-then">When it matches</label>
+              <select id="dlp-r-then">
+                <option value="audit">Record it</option>
+                <option value="alert">Record it and raise an alert</option>
+              </select>
+              <label for="dlp-r-severity">Alert severity</label>
+              <select id="dlp-r-severity">
+                <option value="info">Info</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high" selected>High</option>
+                <option value="critical">Critical</option>
+              </select>
+              <label for="dlp-r-min">At least this many matches</label>
+              <input id="dlp-r-min" type="number" min="1" max="100000" step="1" autocomplete="off">
+              <span>Channels (none = all)</span>
+              <span id="dlp-r-channels" class="ops"></span>
+            </div>
+            <p>Classifiers it looks for:</p>
+            <div id="dlp-r-classifiers" class="picker"></div>
+            <p class="controls">
+              <button id="dlp-rule-apply" type="button">Add rule</button>
+              <button id="dlp-rule-cancel" type="button">Cancel</button>
+            </p>
+            <p id="dlp-rule-msg" class="error" role="alert"></p>
+          </fieldset>
+          <h3>Your classifiers</h3>
+          <p class="muted">Up to 20 regular expressions of your own, usable in rules. A group
+            named <code>v</code> marks the value to mask, so the rest stays readable:
+            <code>EMP-(?P&lt;v&gt;\d{6})</code> shows <code>EMP-******</code>.</p>
+          <table id="dlp-classifiers">
+            <thead><tr><th>Classifier</th><th>Pattern</th><th>Samples show</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="controls"><button id="dlp-cls-add" type="button">Add classifier</button></p>
+          <fieldset id="dlp-cls-editor" hidden>
+            <legend id="dlp-cls-title">New classifier</legend>
+            <div class="grid-form">
+              <label for="dlp-c-name">Name</label>
+              <input id="dlp-c-name" type="text" maxlength="100" autocomplete="off">
+              <label for="dlp-c-id">ID</label>
+              <input id="dlp-c-id" type="text" maxlength="64" autocomplete="off" spellcheck="false"
+                placeholder="made from the name">
+              <label for="dlp-c-pattern">Pattern</label>
+              <input id="dlp-c-pattern" type="text" maxlength="512" autocomplete="off" spellcheck="false">
+              <span>Masking</span>
+              <label><input id="dlp-c-secret" type="checkbox"> A secret: show only its length</label>
+            </div>
+            <p class="controls">
+              <button id="dlp-cls-apply" type="button">Add classifier</button>
+              <button id="dlp-cls-cancel" type="button">Cancel</button>
+            </p>
+            <p id="dlp-cls-msg" class="error" role="alert"></p>
+          </fieldset>
+        </div>
+        <textarea id="dlp-json" rows="14" spellcheck="false" autocomplete="off"
+          aria-label="Agent policy JSON" hidden></textarea>
+        <p class="controls">
+          <button id="dlp-load" type="button">Reload</button>
+          <button id="dlp-save" type="button">Save</button>
+        </p>
+        <p id="dlp-msg" role="status"></p>
       </section>
 
       <section id="detections" hidden>

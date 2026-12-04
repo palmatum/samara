@@ -187,11 +187,15 @@ async fn policy_validation_rejects_bad_input_and_versions_increase() {
     let (s, _) = call(&server, "PUT", &uri, Some(&auth), Some(rule("unspecified"))).await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let (s, v) = call(&server, "PUT", &uri, Some(&auth), Some(rule("block"))).await;
+    // Agents can't block yet, so a rule can't promise it.
+    let (s, _) = call(&server, "PUT", &uri, Some(&auth), Some(rule("block"))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (s, v) = call(&server, "PUT", &uri, Some(&auth), Some(rule("alert"))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["version"], 2);
     let (_, p) = call(&server, "GET", &uri, Some(&auth), None).await;
-    assert_eq!(p["dlp_rules"][0]["action"], "block");
+    assert_eq!(p["dlp_rules"][0]["action"], "alert");
 }
 
 #[tokio::test]

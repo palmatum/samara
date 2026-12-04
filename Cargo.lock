@@ -2791,6 +2791,7 @@ dependencies = [
  "rustix",
  "rustls",
  "samara-common",
+ "samara-dlp",
  "samara-proto",
  "serde",
  "serde_json",

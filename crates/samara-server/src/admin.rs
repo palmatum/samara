@@ -27,7 +27,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use samara_proto::v1::{Action, DlpRule, Policy, Severity};
+use samara_proto::v1::{Action, DlpClassifier, DlpRule, Policy, Severity};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
@@ -79,6 +79,8 @@ pub fn router(state: AdminState) -> Router {
         )
         .route("/orgs/{org}/policy", get(get_policy).put(put_policy))
         .route("/orgs/{org}/events", get(list_events))
+        .route("/orgs/{org}/dlp/findings", get(list_dlp_findings))
+        .route("/dlp/classifiers", get(list_dlp_classifiers))
         .route("/orgs/{org}/audit", get(org_audit))
         .route("/audit", get(all_audit))
         .route("/baselines", get(list_baselines))
@@ -1090,6 +1092,39 @@ async fn list_sign_ins(
 }
 
 #[derive(Deserialize)]
+struct DlpQuery {
+    agent: Option<String>,
+    /// Findings older than this `seq`, for paging.
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+const DLP_FINDINGS_MAX: usize = 500;
+
+async fn list_dlp_findings(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+    Query(q): Query<DlpQuery>,
+) -> ApiResult<Vec<crate::store::StoredDlpFinding>> {
+    require_org(&s, &org)?;
+    let limit = q.limit.unwrap_or(100).clamp(1, DLP_FINDINGS_MAX);
+    Ok(Json(s.store.dlp_findings(
+        &org,
+        q.agent.as_deref(),
+        q.before,
+        limit,
+    )?))
+}
+
+async fn list_dlp_classifiers() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "builtin": crate::dlp::builtins(),
+        "channels": crate::dlp::CHANNELS,
+        "max_custom": samara_dlp::MAX_CUSTOM,
+    }))
+}
+
+#[derive(Deserialize)]
 struct ExceptionsQuery {
     agent: Option<String>,
 }
@@ -1351,6 +1386,9 @@ struct PolicyDoc {
     collectors: Vec<String>,
     #[serde(default)]
     dlp_rules: Vec<RuleDoc>,
+    /// The organization's own classifiers, usable in rules by id.
+    #[serde(default)]
+    dlp_classifiers: Vec<ClassifierDoc>,
     /// Seconds between posture checks; 0 = agent default (15 min). The agent
     /// clamps to [60, 86400].
     #[serde(default)]
@@ -1370,6 +1408,16 @@ struct RuleDoc {
     severity: String,
     #[serde(default)]
     channels: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClassifierDoc {
+    id: String,
+    name: String,
+    pattern: String,
+    #[serde(default)]
+    secret: bool,
 }
 
 fn one() -> u32 {
@@ -1413,6 +1461,16 @@ async fn get_policy(State(s): State<AdminState>, Path(org): Path<String>) -> Api
                 channels: r.channels,
             })
             .collect(),
+        dlp_classifiers: p
+            .dlp_classifiers
+            .into_iter()
+            .map(|c| ClassifierDoc {
+                id: c.id,
+                name: c.name,
+                pattern: c.pattern,
+                secret: c.secret,
+            })
+            .collect(),
     }))
 }
 
@@ -1446,7 +1504,18 @@ async fn put_policy(
         dlp_rules: rules,
         collectors: doc.collectors,
         posture_interval_secs: doc.posture_interval_secs,
+        dlp_classifiers: doc
+            .dlp_classifiers
+            .into_iter()
+            .map(|c| DlpClassifier {
+                id: c.id,
+                name: c.name,
+                pattern: c.pattern,
+                secret: c.secret,
+            })
+            .collect(),
     };
+    crate::dlp::validate(&policy).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let version = s
         .store
         .set_policy(&org, policy)?
@@ -1628,6 +1697,7 @@ mod console_tests {
                 "\"post\", \"/orgs/\" + enc(o) + \"/exceptions/\" + enc(x.id) + \"/revoke\")",
                 "\"put\", \"/orgs/\" + enc(o) + \"/compliance\", policy)",
                 "\"put\", \"/orgs/\" + enc(o) + \"/detections\", rules)",
+                "\"put\", \"/orgs/\" + enc(o) + \"/policy\", agentpolicy)",
                 "\"put\", \"/orgs/\" + enc(o) + \"/settings\", settings)",
             ]
         );

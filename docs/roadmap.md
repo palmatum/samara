@@ -6,6 +6,10 @@ belong. Every item goes through the usual process: a security review,
 adversarial tests that fail when the control is removed, and updates to
 `docs/security/boundaries.md` (see `AGENTS.md`).
 
+Items marked **needs you** need something only the maintainers can provide,
+such as Apple or Microsoft sign-off or signing certificates. Work goes on
+around them, in order, and they stay listed until they are done.
+
 ## Shipped
 
 **Foundation**
@@ -51,21 +55,53 @@ rest.
   - Follow-up: text from PDFs, RTF and OpenDocument (now scanned raw), and
     a fuzz target for `extract::text`.
 - [ ] **Server and console:**
-  - DLP policy, including custom classifiers, in the Policies tab;
-  - findings stored with masked samples and full file paths (organizations
-    host the server themselves);
-  - an API, and a DLP view in the console;
-  - DLP classifiers mapped into the SOC 2 and HIPAA baselines.
+  - [x] DLP policy, including custom classifiers, in the Policies tab (#25);
+  - [x] findings stored with masked samples and full file paths (organizations
+    host the server themselves) (#25);
+  - [x] an API, and a DLP view in the console (#25);
+  - [ ] DLP classifiers mapped into the SOC 2 and HIPAA baselines.
 - [ ] **Agent channels:** files copied to USB and other removable drives, and
   to cloud-sync folders (OneDrive, Dropbox, iCloud Drive, Google Drive).
 
 ## Next
 
-- [ ] **Browser extension,** starting with monitoring uploads and pastes. It
-  moved ahead of email and print because uploads are a major way data leaves.
+- [ ] **Browser extension** (Chrome and Edge first). It moved ahead of email
+  and print because uploads are a major way data leaves.
+  - DLP: monitoring uploads and pastes, starting with audit.
+  - URL blocking, by exact URL or domain, and by regular expression.
+  - Conditional blocking: a rule either always blocks, or blocks only while
+    the device is out of compliance. For example, the EMR opens only on a
+    compliant device. The extension asks the agent for the device's
+    compliance through native messaging, so a page can't fake it.
+  - A block page that says why in both cases: the rule's name, and for a
+    compliance block, which checks are failing and how to fix them.
+  - A **Browser** tab in the console to configure all of this per
+    organization: DLP channels, URL rules and the compliance condition.
+  - Installation that can't be removed: the agent force-installs the
+    extension through browser policy (`ExtensionInstallForcelist` on
+    Windows, managed preferences on macOS). It puts the policy back if it is
+    changed or removed, and reports it as a posture check and an alert when
+    it does.
+  - Later: browsing activity beyond DLP (sites visited, when, from which
+    device), for investigations.
 - [ ] **Email attachments and printing** as DLP channels.
 - [ ] **Warn:** tell the user at the moment of the action, with a reason.
 - [ ] **Block:** stop the action, per policy and per channel.
+- [ ] **App blocking:** a per-organization list of apps that must not run,
+  matched by path, SHA-256, code signer or bundle id, set in the console.
+  - First, stop on sight: the agent kills a blocked app as soon as its
+    sensor sees it start (ETW on Windows, Endpoint Security events on
+    macOS), tells the user why, and raises an alert. The app runs briefly
+    before it is killed, so this stops use, not every effect of launching.
+  - Then, prevent the launch:
+    - Windows: the agent writes the list as an App Control for Business
+      (WDAC) policy, which the OS enforces before the app runs, on every
+      edition.
+    - macOS: Endpoint Security's authorization events let the agent refuse
+      the launch. This needs Apple's Endpoint Security entitlement
+      (**needs you**).
+  - Later: allow-list mode (only approved apps run) for kiosks and shared
+    devices.
 
 ## Coverage gaps
 
@@ -84,7 +120,9 @@ Blind spots found while mapping the frameworks, to close after DLP core:
 
 ## Release readiness
 
-- [ ] Signed releases and self-update for the agent
+- [ ] Signed releases and self-update for the agent. Self-update with
+  pinned signing keys can be built first; the release signing
+  certificates (Authenticode, Apple Developer ID) **need you**.
 - [ ] GitHub Actions pinned by commit SHA
 - [ ] Lock down `%ProgramData%\Samara` on Windows (owner and DACL, as the
   server's database already is) (B6)
@@ -92,8 +130,8 @@ Blind spots found while mapping the frameworks, to close after DLP core:
 ## Later
 
 - [ ] Kernel-level sensors: a Windows minifilter and WFP, and a macOS
-  Network Extension. The current sensors run in user mode.
-- [ ] Browser activity monitoring beyond DLP (pinned)
+  Network Extension. The current sensors run in user mode. Driver signing
+  (Microsoft) and the Network Extension entitlement (Apple) **need you**.
 - [ ] **Polished installers for both platforms** that just work, with no
   terminal needed:
   - The enrollment token is taken on the command line for MDM installs
@@ -105,6 +143,8 @@ Blind spots found while mapping the frameworks, to close after DLP core:
     Access, Endpoint Security).
   - Both: clean uninstall and upgrade in place. Today there are only the
     tray's launch files in `deploy/`.
+  - Signing and notarization **need you** (as for signed releases); the
+    installers themselves can be built first.
 - [ ] **Reporting engine:** compliance reports against any framework (SOC 2,
   HIPAA, and those added later), as polished PDF and XLSX. Each report
   covers requirement-by-requirement status with the checks and rules

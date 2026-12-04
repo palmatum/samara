@@ -1024,6 +1024,8 @@ mod tests {
                 detector: "credit_card".into(),
                 count: 12,
                 redacted_sample: "4111********1111".into(),
+                samples: vec!["card ****-****-****-1111".into()],
+                capped: false,
             }],
             ..Default::default()
         }));
@@ -1031,7 +1033,7 @@ mod tests {
         assert_eq!(hits[0].key, "dlp:pci");
         assert_eq!(hits[0].kind, "dlp_violation");
         assert_eq!(hits[0].detail, "E:\\cards.xlsx (credit_card x12) by ");
-        assert!(!format!("{hits:?}").contains("4111"));
+        assert!(!format!("{hits:?}").contains("4111") && !format!("{hits:?}").contains("****"));
         // A rule id outside the allowed charset can't shape the alert key.
         let hits = e.evaluate(&event::Kind::DlpViolation(DlpViolation {
             matches: vec![DlpMatch {

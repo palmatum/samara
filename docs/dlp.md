@@ -2,9 +2,10 @@
 
 `samara-dlp` is the engine that looks inside files. It has no I/O: the
 agent hands it a file's bytes and gets back one finding per classifier
-that matched. This page covers what it finds and what it reports. Policy
-and the channels it watches (USB, cloud sync folders, email, print) come
-in later changes.
+that matched. This page covers what it finds, what it reports, the
+policy that says what to look for, and how findings are kept on the
+server. Agents start watching channels (USB, cloud sync folders, then
+email and print) in later changes.
 
 Try it on a file with the agent's developer command:
 
@@ -103,6 +104,62 @@ the text, and has no backreferences or lookaround. A pattern:
 A group named `v` marks the value to mask, so the rest of the match stays
 readable. For example, `EMP-(?P<v>\d{6})` shows `EMP-******`. Without one,
 the whole match is masked.
+
+## Policy
+
+An organization's DLP policy is part of its agent policy
+(`GET`/`PUT /api/v1/orgs/{org}/policy`, or **Policies → Data loss
+rules** in the console). A rule says:
+
+- which classifiers to look for: built-in ids, or the organization's own;
+- how many matches it takes (`min_matches`, 1 by default);
+- which channels it covers: `usb`, `cloud_sync`, `browser_upload`,
+  `browser_paste`, `email` and `print`. None means all;
+- what happens when it matches: `audit` records a finding; `alert` also
+  raises an alert at the rule's severity. Agents can't warn or block yet,
+  so the server refuses `block` rather than promise it.
+
+```json
+{
+  "dlp_classifiers": [
+    {"id": "employee_id", "name": "Employee ID", "pattern": "EMP-(?P<v>\\d{6})"}
+  ],
+  "dlp_rules": [
+    {"id": "phi_usb", "name": "PHI to USB", "detectors": ["us_ssn", "employee_id"],
+     "action": "alert", "severity": "high", "channels": ["usb"]}
+  ]
+}
+```
+
+The server checks a policy before saving it: classifier patterns as
+described above, ids of 1-64 `a-z`, `0-9` and `_`, unique, names of 1-100
+characters with no control characters, at most 64 rules each naming at least
+one known classifier, each once, and known channels. `GET /api/v1/dlp/classifiers`
+lists the built-ins and channels a rule can use.
+
+## Findings on the server
+
+Each finding is kept with the device, the time, the rule, the channel,
+the **full path** of the file, the process and user, whether the file was
+only partly scanned, and per classifier its category, count and masked
+samples. Organizations host the server themselves, and an investigator
+needs to know which file held what. The masked samples are the only
+content kept.
+
+- `GET /api/v1/orgs/{org}/dlp/findings` lists them newest first, for any
+  role. Use `?agent=` for one device, `?limit=` (up to 500) and
+  `?before=<seq>` to page back. The console's **Data loss** tab shows them.
+- The server keeps the newest 5,000 per device and 50,000 per
+  organization, and at most 1,000 from one report stream.
+- Alerts, notifications and the event log never carry samples. An
+  alert names the rule, the classifiers, the counts and the file.
+- What an agent reports is cleaned and bounded: paths up to 2,048
+  characters, 16 classifiers per finding, 3 samples of up to 200
+  characters each, no control or invisible characters. Categories come
+  from the server's own list, not the agent. Unknown channels are stored
+  as `other` and invalid rule ids as `unknown`.
+- A finding for a rule the policy doesn't have (an agent with an older
+  policy) still raises an alert, at high, so it isn't lost.
 
 ## Documents
 

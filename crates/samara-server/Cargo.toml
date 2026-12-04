@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 samara-proto.workspace = true
 samara-common.workspace = true
+samara-dlp.workspace = true
 tokio = { version = "1.54.1", features = ["full"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 tonic = { version = "0.14.5", features = ["tls-ring"] }

@@ -12,6 +12,7 @@ pub mod auth;
 pub mod baselines;
 pub mod compliance;
 pub mod detect;
+pub mod dlp;
 pub mod grpc;
 pub mod http;
 pub mod notify;
