@@ -11,7 +11,7 @@
 //!
 //! | Capability       | Windows                                  | macOS                                         |
 //! |------------------|------------------------------------------|-----------------------------------------------|
-//! | Process exec     | ETW `Microsoft-Windows-Kernel-Process` ✔ | Endpoint Security exec via `eslogger` ✔       |
+//! | Process exec     | ETW kernel process events ✔             | Endpoint Security exec via `eslogger` ✔       |
 //! | File activity    | Filesystem minifilter driver             | Endpoint Security `NOTIFY_WRITE/RENAME/...`   |
 //! | Block (DLP/EDR)  | Minifilter pre-op callbacks              | Endpoint Security `AUTH_OPEN` / `AUTH_EXEC`   |
 //! | Network          | WFP callout driver                       | Network Extension (content filter)            |
@@ -27,6 +27,7 @@ pub mod eslogger;
 pub mod etw;
 pub mod process;
 pub mod sensor;
+pub mod wintext;
 
 use samara_proto::v1::Event;
 use tokio::sync::mpsc;

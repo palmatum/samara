@@ -20,8 +20,12 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 use super::sensor;
 
-/// Longest `eslogger` line accepted; longer ones are skipped (and counted).
-pub const MAX_LINE: usize = 1024 * 1024;
+/// Longest `eslogger` line accepted. An exec's arguments and environment
+/// together are limited by the kernel to `kern.argmax` (1 MiB), but JSON
+/// escaping can grow a byte to six (`\u0001`), so a hostile process can make
+/// a line of over 6 MiB. Allowing 16 MiB means none of them is lost; a
+/// longer line (which shouldn't happen) is still reported, flagged.
+pub const MAX_LINE: usize = 16 * 1024 * 1024;
 /// `ES_EVENT_TYPE_NOTIFY_EXEC`.
 const EXEC: i64 = 9;
 
@@ -71,7 +75,9 @@ pub fn parse_exec(line: &[u8]) -> Option<(ProcessInfo, u32)> {
     // first object, and ends lines with "\r\n".
     let start = line.iter().position(|&b| b == b'{')?;
     let line = line[start..].strip_suffix(b"\r").unwrap_or(&line[start..]);
-    let m: Message = serde_json::from_slice(line).ok()?;
+    // Arguments needn't be valid UTF-8; don't let that hide an exec.
+    let line = String::from_utf8_lossy(line);
+    let m: Message = serde_json::from_str(&line).ok()?;
     if m.event_type != EXEC {
         return None;
     }
@@ -79,7 +85,7 @@ pub fn parse_exec(line: &[u8]) -> Option<(ProcessInfo, u32)> {
     let t = x.target;
     let info = ProcessInfo {
         pid: u32::try_from(t.audit_token.pid).ok()?,
-        ppid: u32::try_from(t.ppid).unwrap_or(0),
+        ppid: u32::try_from(t.ppid).ok()?,
         executable: sensor::field(&t.executable.path),
         argv: sensor::argv(&x.args),
         // Developer team id when there is one, else the signing id (Apple's
@@ -108,6 +114,10 @@ pub async fn next_line<R: AsyncBufRead + Unpin>(
     max: usize,
 ) -> std::io::Result<Line> {
     buf.clear();
+    // Don't keep a huge line's allocation around.
+    if buf.capacity() > 1024 * 1024 {
+        buf.shrink_to(64 * 1024);
+    }
     let mut too_long = false;
     loop {
         let avail = r.fill_buf().await?;
@@ -179,7 +189,8 @@ pub async fn run(sink: super::EventSink, status: sensor::SensorStatus) -> sensor
     let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, stdout);
     let mut buf = Vec::new();
     let mut names = sensor::UserNames::default();
-    let (mut dropped, mut too_long, mut events) = (0u64, 0u64, 0u64);
+    let mut emitter = sensor::Emitter::new(sink, status.clone());
+    let (mut too_long, mut events) = (0u64, 0u64);
     // The last few non-event lines: eslogger's error message, if it exits.
     let mut said: std::collections::VecDeque<String> = Default::default();
     let me = std::process::id();
@@ -204,7 +215,7 @@ pub async fn run(sink: super::EventSink, status: sensor::SensorStatus) -> sensor
                 Some((mut info, euid)) => {
                     events += 1;
                     info.user = names.name(&euid.to_string());
-                    if !sensor::offer(&sink, sensor::process_event(info), &mut dropped) {
+                    if !emitter.emit(info) {
                         return Stop::Shutdown;
                     }
                 }
@@ -220,9 +231,15 @@ pub async fn run(sink: super::EventSink, status: sensor::SensorStatus) -> sensor
                 }
             },
             Ok(Line::TooLong) => {
+                // Not parsed, but not silently lost either.
                 too_long += 1;
-                if too_long.is_power_of_two() {
-                    warn!(too_long, "eslogger: oversized events skipped");
+                warn!(too_long, "eslogger: oversized event");
+                let info = ProcessInfo {
+                    executable: "(unreadable: oversized Endpoint Security event)".into(),
+                    ..Default::default()
+                };
+                if !emitter.emit(info) {
+                    return Stop::Shutdown;
                 }
             }
             Ok(Line::Eof) => break "eslogger exited".to_string(),
@@ -236,7 +253,7 @@ pub async fn run(sink: super::EventSink, status: sensor::SensorStatus) -> sensor
     } else {
         format!("{why}: {detail}")
     };
-    warn!(events, dropped, too_long, why, "eslogger stopped");
+    warn!(events, too_long, why, "eslogger stopped");
     // Refused outright (no Full Disk Access, not permitted): retrying
     // won't help until an administrator grants it.
     if events == 0
@@ -298,6 +315,15 @@ mod tests {
         // A team id wins over the signing id.
         let l = exec_line("").replace(r#""team_id":null"#, r#""team_id":"EQHXZ8M8AV""#);
         assert_eq!(parse_exec(l.as_bytes()).unwrap().0.signer, "EQHXZ8M8AV");
+        // Invalid UTF-8 in an argument doesn't hide the exec.
+        let l = exec_line("").replace("-la", "-l\u{fffd}");
+        let l = l.replace('\u{fffd}', "\u{1}").into_bytes();
+        let l: Vec<u8> = l
+            .into_iter()
+            .map(|b| if b == 1 { 0xff } else { b })
+            .collect();
+        let (p, _) = parse_exec(&l).unwrap();
+        assert_eq!(p.argv[1], "-l\u{fffd}");
         // Pseudo-terminal noise around the object.
         let l = format!("\u{4}\u{8}\u{8}{}\r", exec_line(""));
         assert!(parse_exec(l.as_bytes()).is_some());
@@ -315,6 +341,7 @@ mod tests {
             exec_line("").replace(r#""pid":35634"#, r#""pid":99999999999"#),
             exec_line("").replace(r#""pid":35634"#, r#""pid":"35634""#),
             exec_line("").replace(r#""euid":501"#, r#""euid":-2"#),
+            exec_line("").replace(r#""ppid":35630"#, r#""ppid":-1"#),
             exec_line("").replace(r#""path":"/bin/ls","stat":{}"#, r#""stat":{}"#),
             exec_line("").replace(r#""args":["/bin/ls","-la","/tmp"]"#, r#""args":"ls""#),
         ] {
@@ -341,6 +368,14 @@ mod tests {
         assert!(p.argv.iter().all(|a| !a.contains('\u{202e}')));
         assert!(p.executable.chars().count() <= sensor::MAX_FIELD);
         assert!(!p.executable.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn the_line_cap_fits_the_largest_possible_exec() {
+        // kern.argmax of arguments and environment, every byte escaped as
+        // \u00XX, plus the rest of the event.
+        let worst_exec = 6 * 1024 * 1024 + 64 * 1024;
+        assert!(MAX_LINE > worst_exec);
     }
 
     #[tokio::test]

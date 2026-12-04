@@ -572,30 +572,44 @@ alters its state, or silences it.
   `/Library/LaunchAgents`, and a quoted `Program Files` path in
   `HKLM\...\Run` (the install script refuses anything else).
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
-  `etw.rs`, `eslogger.rs`). They are user mode only: no driver, no
-  entitlement, no `unsafe` in Samara (ETW goes through `ferrisetw`'s safe
-  API). On macOS the agent runs `/usr/bin/script -q /dev/null
-  /usr/bin/eslogger exec` (the pseudo-terminal stops `eslogger` buffering
-  output) after checking that both are root-owned regular files that aren't
-  group- or world-writable, with a cleared environment, no shell and
-  kill-on-drop. Output lines are capped at 1 MiB (longer ones are discarded
-  without being buffered). Each line is parsed into a fixed serde shape
-  where unknown fields are ignored and out-of-range numbers reject the
+  `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
+  driver, no entitlement, no `unsafe` in Samara (ETW goes through
+  `ferrisetw`'s safe API). On macOS the agent runs `/usr/bin/script -q
+  /dev/null /usr/bin/eslogger exec` (the pseudo-terminal stops `eslogger`
+  buffering output) after checking that both are root-owned regular files
+  that aren't group- or world-writable, with a cleared environment, no
+  shell and kill-on-drop. Output lines are capped at 16 MiB: above the
+  worst case an exec can produce, 1 MiB of arguments and environment
+  (`kern.argmax`) with six-fold JSON escaping. A longer line is still
+  reported, as a flagged "oversized event". Invalid UTF-8 is replaced, not
+  rejected. Each line is parsed into a fixed serde shape: unknown fields
+  are ignored, and an out-of-range pid, parent pid or uid rejects the
   event. **The event's `env` (environment variables, which can hold
   secrets) is never read.** On Windows the agent runs its own real-time
-  session, `Samara-Process` on `Microsoft-Windows-Kernel-Process`
-  (keyword `PROCESS`), and takes over a leftover session with that name.
-  The ETW callback only copies pid, parent pid and image path into a
-  bounded queue. Command line and user come from the process table, and
-  are used only if that pid's parent still matches, so a reused pid can't
-  lend another process's command line. Every string from either sensor is
-  `display_safe`, and capped: 4,096 characters per field, at most 128
-  arguments and 32 KiB per process. Sensors never block: when a queue
-  fills, events are dropped and counted. Starts by the agent's own helper
-  processes are skipped. If the native sensor can't run (not
-  root/Administrator, no Full Disk Access, three failures within a minute
-  each), the agent falls back to polling. The sensor in use, and why the
-  native one isn't, appears as "Process sensor" in `status`.
+  kernel session, `Samara-Process`, with the process provider (a private
+  system-logger session, not the shared NT Kernel Logger). It takes over
+  a leftover session with that name, which only administrators can
+  create. The ETW callback copies the event's pid, parent pid, command
+  line (at most 64 KiB), user SID and image name into a bounded queue. The
+  command line is split per Windows rules and the SID decoded in safe,
+  strict Rust. The full executable path comes from the process table, and
+  only when parent, start time (within 2 s) and image name match;
+  otherwise the event's image name stands in. Every string from either
+  sensor is `display_safe`, and capped: 4,096 characters per field, at
+  most 128 arguments and 32 KiB per process. **When the caps cut a
+  command line, a final `[samara: truncated]` argument marks it.** Starts
+  by the agent's own helper processes are skipped.
+- **Event floods** (`sensor::Emitter`, `service.rs`). Sensors never block.
+  Identical starts (same parent, executable, arguments and user) after the
+  first 10 in 10 s are counted, not sent; identities are hashed with a
+  per-run random key. A full queue drops and counts. Each sync uploads
+  the whole queue (10,000 events, in batches of 1,000), and the agent syncs
+  early once the queue is half full. If the native sensor can't run (not
+  root/Administrator, no Full Disk Access, or three failures within a
+  minute each) the agent polls instead, and tries the native sensor again
+  every 10 minutes. `status` shows a "Process sensor" row: which sensor is
+  running, why the native one isn't, and how many starts were dropped or
+  not sent as repeats.
 
 **Gaps**
 - **Windows: release blocker.** `%ProgramData%` default ACLs let ordinary
@@ -646,17 +660,27 @@ alters its state, or silences it.
   becomes visible.
 - Windows ACLs (see above and B5).
 - **Process telemetry is self-reported and best-effort.** Administrators can
-  stop the sensor (`logman stop Samara-Process -ets`, kill `eslogger`), or
-  starve it. An externally stopped session is noticed and restarted; after
-  three quick failures the agent falls back to polling, which misses
-  short-lived processes, and only `status` shows it. The server doesn't
-  alert on this yet. Dropped events (full queues) are only logged
-  locally. No file hash (`sha256`) yet. No Windows signer. A Windows user is
-  resolved to a name only for local accounts; domain accounts show as a
-  SID. ETW process starts don't carry the command line, so a process that
-  exits before it's looked up is reported with its image path only. On
-  macOS `eslogger` needs Full Disk Access for the agent under launchd.
-  Without it, the agent polls.
+  stop the sensor (`logman stop Samara-Process -ets`, kill `eslogger`). An
+  externally stopped session is noticed and restarted. After three quick
+  failures the agent polls, which misses short-lived processes, until its
+  next retry. The server doesn't hear about fallbacks, drops or repeat
+  suppression yet: they show only in local `status` and logs. Planned:
+  sensor health in the heartbeat, and a server alert.
+- Any user can make process starts faster than the agent uploads them, for
+  example many distinct commands in a tight loop over a slow or down link.
+  Once the queue is full, further starts, including ones that matter, are
+  dropped (and counted). Repeats of one command are suppressed instead, but
+  the first 10 per 10 s always go through. Events in memory are lost if the
+  agent restarts; there is no on-disk queue yet.
+- A process can pad its command line so the part after the caps isn't
+  sent. The `[samara: truncated]` marker shows this happened; detection
+  rules see only the kept part.
+- No file hash (`sha256`) yet. No Windows signer. Windows users resolve to
+  a name for local accounts only; domain accounts show as a SID. A Windows
+  process that exits before it's looked up is reported with its image file
+  name (up to 15 characters, no directory) instead of the full path. On
+  macOS, `eslogger` needs Full Disk Access for the agent under launchd;
+  without it the agent polls.
 
 ## B7: Tenant isolation
 

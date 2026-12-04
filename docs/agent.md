@@ -130,7 +130,7 @@ only).
 
 | Capability | Windows | macOS |
 |---|---|---|
-| Process exec | ETW Kernel-Process ✔ | Endpoint Security exec via `eslogger` ✔ |
+| Process exec | ETW kernel process events ✔ | Endpoint Security exec via `eslogger` ✔ |
 | File activity | Minifilter driver | Endpoint Security file events |
 | Blocking | Minifilter pre-op | ES `AUTH_*` events |
 | Network | WFP callout | Network Extension |
@@ -139,10 +139,11 @@ only).
 Process starts use what each OS offers in user mode, with no driver or
 Apple entitlement:
 
-- **Windows:** a real-time ETW session named `Samara-Process` on
-  `Microsoft-Windows-Kernel-Process`. The agent must run as Administrator or
-  SYSTEM (the service does). Command line and user are looked up from the
-  process table as each start arrives.
+- **Windows:** a private real-time ETW kernel session named
+  `Samara-Process`, with the process provider. The agent must run as
+  Administrator or SYSTEM (the service does). Each event carries the
+  command line and user, so even processes that exit at once are reported
+  in full. The full executable path is looked up in the process table.
 - **macOS 13+:** Apple's `/usr/bin/eslogger exec`, run by the agent as a
   supervised child. It needs root and **Full Disk Access** for the agent:
   grant it with an MDM PPPC profile, or by hand in System Settings → Privacy
@@ -150,14 +151,22 @@ Apple entitlement:
 - **Elsewhere, or when the native sensor can't run:** polling the process
   table every 2 seconds, which misses short-lived processes.
 
-A native sensor that dies is restarted; after three failures within a minute
-each, or when it can't run at all, the agent falls back to polling. `status`
-shows which is running:
+A native sensor that dies is restarted. When it can't run at all, or after
+three failures within a minute each, the agent falls back to polling. It
+tries the native sensor again every 10 minutes, so granting Full Disk Access
+takes effect without a restart. `status` shows which sensor is running, and
+how many process starts couldn't be sent (queue full) or were left out as
+rapid repeats of the same command:
 
 ```
-Process sensor  ETW (Microsoft-Windows-Kernel-Process)
+Process sensor  ETW (kernel process events)
+Process sensor  Endpoint Security (eslogger); 2410 repeats not sent
 Process sensor  polling (native sensor unavailable: eslogger exited: ERR_NOT_PERMITTED ...)
 ```
+
+Arguments are capped (128 per process, 32 KiB in total, 4,096 characters
+each). A command line cut by the caps ends with a `[samara: truncated]`
+argument.
 
 Observing is all these do. Blocking and file, network and removable-media
 events need the macOS `com.apple.developer.endpoint-security.client`

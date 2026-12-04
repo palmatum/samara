@@ -2,7 +2,7 @@
 //! The process sensor: the platform's native event source where there is
 //! one, supervised, with the portable poller as the fallback.
 //!
-//! * Windows: ETW `Microsoft-Windows-Kernel-Process` ([`super::etw`]).
+//! * Windows: ETW kernel process events ([`super::etw`]).
 //! * macOS: Endpoint Security through Apple's `eslogger` ([`super::eslogger`]).
 //! * Elsewhere, or when the native sensor can't run (not elevated, no Full
 //!   Disk Access, ...): polling the process table ([`super::process`]),
@@ -12,6 +12,8 @@
 //! agent's status readout.
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,20 +31,59 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Most arguments kept per process, and most bytes across them.
 pub const MAX_ARGS: usize = 128;
 pub const MAX_ARGV_BYTES: usize = 32 * 1024;
+/// Appended to arguments that were cut short by those limits.
+pub const TRUNCATED: &str = "[samara: truncated]";
 /// Longest single string (path, user, signer) kept from a sensor.
 pub const MAX_FIELD: usize = 4096;
 
-/// What the sensor is doing, for the status readout.
+/// How long the agent polls before trying the native sensor again (an
+/// administrator may have granted what was missing, e.g. Full Disk Access).
+const RETRY_NATIVE: Duration = Duration::from_secs(10 * 60);
+/// Identical process starts (same parent, executable, arguments and user)
+/// reported per [`REPEAT_WINDOW`]; further ones are counted, not sent, so a
+/// loop can't fill the upload queue.
+const MAX_REPEATS: u32 = 10;
+const REPEAT_WINDOW: Duration = Duration::from_secs(10);
+/// Most distinct process starts tracked per window for that.
+const MAX_TRACKED: usize = 50_000;
+
+/// What the sensor is doing, for the status readout, with the counts of
+/// process starts it couldn't pass on.
 #[derive(Clone, Default)]
-pub struct SensorStatus(Arc<Mutex<String>>);
+pub struct SensorStatus {
+    label: Arc<Mutex<String>>,
+    dropped: Arc<AtomicU64>,
+    repeats: Arc<AtomicU64>,
+}
 
 impl SensorStatus {
     pub fn set(&self, s: impl Into<String>) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = s.into();
+        *self.label.lock().unwrap_or_else(|e| e.into_inner()) = s.into();
     }
 
+    pub fn label(&self) -> String {
+        self.label.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The label, plus any losses since the agent started.
     pub fn get(&self) -> String {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut s = self.label();
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        let repeats = self.repeats.load(Ordering::Relaxed);
+        if dropped > 0 {
+            s.push_str(&format!("; {dropped} dropped (queue full)"));
+        }
+        if repeats > 0 {
+            s.push_str(&format!("; {repeats} repeats not sent"));
+        }
+        s
+    }
+
+    pub fn count_dropped(&self) {
+        let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            warn!(dropped = n, "event queue full; process events dropped");
+        }
     }
 }
 
@@ -84,12 +125,33 @@ where
     F: Fn(EventSink, SensorStatus) -> Fut,
     Fut: std::future::Future<Output = Stop>,
 {
+    loop {
+        let Some(reason) = run_native(&sink, &status, &native).await else {
+            return;
+        };
+        let reason = samara_common::display_safe(&reason, 200);
+        info!(reason, "process sensor: falling back to polling");
+        status.set(format!("polling (native sensor unavailable: {reason})"));
+        let polled = tokio::time::timeout(RETRY_NATIVE, super::process::run(sink.clone(), poll));
+        if polled.await.is_ok() {
+            return; // the poller only returns at shutdown
+        }
+    }
+}
+
+/// Run the native sensor, restarting it after failures. `None` at shutdown,
+/// else why it should give way to polling.
+async fn run_native<F, Fut>(sink: &EventSink, status: &SensorStatus, native: &F) -> Option<String>
+where
+    F: Fn(EventSink, SensorStatus) -> Fut,
+    Fut: std::future::Future<Output = Stop>,
+{
     let mut fast_failures = 0u32;
-    let reason = loop {
+    loop {
         let started = Instant::now();
         match native(sink.clone(), status.clone()).await {
-            Stop::Shutdown => return,
-            Stop::Unavailable(why) => break why,
+            Stop::Shutdown => return None,
+            Stop::Unavailable(why) => return Some(why),
             Stop::Failed(why) => {
                 if started.elapsed() < FAST_FAILURE {
                     fast_failures += 1;
@@ -102,17 +164,13 @@ where
                     "native process sensor stopped"
                 );
                 if fast_failures >= MAX_FAST_FAILURES {
-                    break why;
+                    return Some(why);
                 }
                 status.set(format!("restarting native sensor ({why})"));
                 tokio::time::sleep(Duration::from_secs(5) * fast_failures).await;
             }
         }
-    };
-    let reason = samara_common::display_safe(&reason, 200);
-    info!(reason, "process sensor: falling back to polling");
-    status.set(format!("polling (native sensor unavailable: {reason})"));
-    super::process::run(sink, poll).await;
+    }
 }
 
 /// Clean and bound one sensor-supplied string.
@@ -127,18 +185,32 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    // Room is kept for the marker, so the result stays within the caps.
+    let budget = MAX_ARGV_BYTES - TRUNCATED.len();
     let mut total = 0;
     let mut out = Vec::new();
-    for a in args.into_iter().take(MAX_ARGS) {
-        let room = MAX_ARGV_BYTES.saturating_sub(total);
-        if room == 0 {
+    let mut cut = false;
+    for a in args {
+        let room = budget.saturating_sub(total);
+        if out.len() == MAX_ARGS - 1 || room == 0 {
+            cut = true;
             break;
         }
-        let a = samara_common::display_safe(a.as_ref(), room.min(MAX_FIELD));
+        let a = a.as_ref();
+        let limit = room.min(MAX_FIELD);
+        cut |= a.chars().count() > limit;
+        let a = samara_common::display_safe(a, limit);
         // display_safe bounds characters; bound bytes too.
+        let before = a.len();
         let a = truncate_bytes(a, room);
+        cut |= a.len() < before;
         total += a.len();
         out.push(a);
+    }
+    // Make padding that pushes the rest of a command line past the caps
+    // visible, rather than quietly showing a harmless prefix.
+    if cut {
+        out.push(TRUNCATED.into());
     }
     out
 }
@@ -215,41 +287,111 @@ pub fn process_event(info: samara_proto::v1::ProcessInfo) -> samara_proto::v1::E
     }
 }
 
-/// Hand an event to the uploader without ever blocking the sensor: when the
-/// queue is full the event is dropped and counted. Returns false once the
-/// agent is shutting down.
-pub fn offer(sink: &EventSink, ev: samara_proto::v1::Event, dropped: &mut u64) -> bool {
-    use tokio::sync::mpsc::error::TrySendError;
-    match sink.try_send(ev) {
-        Ok(()) => true,
-        Err(TrySendError::Full(_)) => {
-            *dropped += 1;
-            if dropped.is_power_of_two() {
-                warn!(
-                    dropped = *dropped,
-                    "event queue full; process events dropped"
-                );
-            }
-            true
+/// Hands a native sensor's process starts to the uploader without ever
+/// blocking the sensor: when the queue is full a start is dropped and
+/// counted. Rapid identical starts beyond [`MAX_REPEATS`] per
+/// [`REPEAT_WINDOW`] are counted rather than sent, so one loop can't crowd
+/// out everything else.
+pub struct Emitter {
+    sink: EventSink,
+    status: SensorStatus,
+    seen: HashMap<u64, u32>,
+    window: std::time::Instant,
+    hasher: std::collections::hash_map::RandomState,
+}
+
+impl Emitter {
+    pub fn new(sink: EventSink, status: SensorStatus) -> Self {
+        Self {
+            sink,
+            status,
+            seen: HashMap::new(),
+            window: std::time::Instant::now(),
+            hasher: Default::default(),
         }
-        Err(TrySendError::Closed(_)) => false,
+    }
+
+    /// Pass on a process start; false once the agent is shutting down.
+    pub fn emit(&mut self, info: samara_proto::v1::ProcessInfo) -> bool {
+        if self.repeat((info.ppid, &info.executable, &info.argv, &info.user)) {
+            return !self.is_closed();
+        }
+        self.send(info)
+    }
+
+    /// Whether a start with this identity has already been seen more than
+    /// [`MAX_REPEATS`] times in the current window (then it's counted).
+    pub fn repeat(&mut self, identity: impl std::hash::Hash) -> bool {
+        if self.window.elapsed() >= REPEAT_WINDOW {
+            self.seen.clear();
+            self.window = std::time::Instant::now();
+        }
+        // Keyed with a per-run random seed, so collisions can't be planned.
+        let key = self.hasher.hash_one(identity);
+        if let Some(n) = self.seen.get_mut(&key) {
+            *n = n.saturating_add(1);
+            if *n > MAX_REPEATS {
+                self.status.repeats.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        } else if self.seen.len() < MAX_TRACKED {
+            self.seen.insert(key, 1);
+        }
+        false
+    }
+
+    /// Queue a process start without the repeat check.
+    pub fn send(&mut self, info: samara_proto::v1::ProcessInfo) -> bool {
+        use tokio::sync::mpsc::error::TrySendError;
+        match self.sink.try_send(process_event(info)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.status.count_dropped();
+                true
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.sink.is_closed()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
     use tokio::sync::mpsc;
 
     #[test]
     fn argv_is_bounded_and_cleaned() {
         let many: Vec<String> = (0..1_000).map(|i| format!("a{i}")).collect();
-        assert_eq!(argv(&many).len(), MAX_ARGS);
+        let a = argv(&many);
+        assert_eq!(a.len(), MAX_ARGS);
+        assert_eq!(a.last().unwrap(), TRUNCATED);
+        assert_eq!(a[MAX_ARGS - 2], format!("a{}", MAX_ARGS - 2));
+        // Nothing cut, no marker.
+        assert_eq!(argv(["ls", "-la"]), ["ls", "-la"]);
+        let exact: Vec<String> = (0..MAX_ARGS - 1).map(|i| i.to_string()).collect();
+        assert_eq!(argv(&exact), exact);
         let huge = vec!["x".repeat(10_000); 50];
         let a = argv(&huge);
         assert!(a.iter().map(String::len).sum::<usize>() <= MAX_ARGV_BYTES);
         assert!(a.iter().all(|s| s.chars().count() <= MAX_FIELD));
+        assert_eq!(a.last().unwrap(), TRUNCATED);
+        // One overlong argument is marked too.
+        let a = argv(["cmd", &"y".repeat(MAX_FIELD + 1)]);
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[2], TRUNCATED);
+        let a = argv(["cmd", &"y".repeat(MAX_FIELD)]);
+        assert_eq!(a.len(), 2);
+        // Within the character limit but not the bytes left.
+        let mut fits = vec!["x".repeat(MAX_FIELD); 7];
+        fits.push("é".repeat(3_000));
+        let a = argv(&fits);
+        assert!(a.iter().map(String::len).sum::<usize>() <= MAX_ARGV_BYTES);
+        assert_eq!(a.last().unwrap(), TRUNCATED);
         // Multi-byte text is cut on a character boundary.
         let wide = vec!["é".repeat(4_000); 10];
         let a = argv(&wide);
@@ -278,13 +420,52 @@ mod tests {
     #[test]
     fn a_full_queue_drops_rather_than_blocks() {
         let (tx, rx) = mpsc::channel(1);
-        let mut dropped = 0;
-        let ev = || process_event(Default::default());
-        assert!(offer(&tx, ev(), &mut dropped));
-        assert!(offer(&tx, ev(), &mut dropped));
-        assert_eq!(dropped, 1);
+        let status = SensorStatus::default();
+        status.set("ETW");
+        let mut e = Emitter::new(tx, status.clone());
+        let p = |pid| samara_proto::v1::ProcessInfo {
+            pid,
+            ..Default::default()
+        };
+        assert!(e.emit(p(1)));
+        assert!(e.emit(p(2)));
+        assert_eq!(status.get(), "ETW; 1 dropped (queue full)");
         drop(rx);
-        assert!(!offer(&tx, ev(), &mut dropped));
+        assert!(!e.emit(p(3)));
+    }
+
+    #[test]
+    fn rapid_identical_starts_are_counted_not_sent() {
+        let (tx, mut rx) = mpsc::channel(1_000);
+        let status = SensorStatus::default();
+        let mut e = Emitter::new(tx, status.clone());
+        let looped = |pid| samara_proto::v1::ProcessInfo {
+            pid,
+            ppid: 7,
+            executable: "/usr/bin/true".into(),
+            ..Default::default()
+        };
+        for pid in 0..500 {
+            assert!(e.emit(looped(pid)));
+        }
+        // Something else in the middle of the loop still gets through.
+        let mut other = looped(9_999);
+        other.argv = vec!["payload".into()];
+        assert!(e.emit(other));
+        let mut sent = 0;
+        let mut saw_other = false;
+        while let Ok(ev) = rx.try_recv() {
+            sent += 1;
+            if let Some(samara_proto::v1::event::Kind::ProcessStart(p)) = ev.kind {
+                saw_other |= p.process.unwrap().pid == 9_999;
+            }
+        }
+        assert_eq!(sent, MAX_REPEATS as usize + 1);
+        assert!(saw_other);
+        assert_eq!(
+            status.get(),
+            format!("; {} repeats not sent", 500 - MAX_REPEATS)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -332,6 +513,38 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(calls.load(Ordering::SeqCst), MAX_FAST_FAILURES);
         assert!(status.get().starts_with("polling"), "{}", status.get());
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_native_sensor_is_tried_again_later() {
+        let (tx, _rx) = mpsc::channel(10);
+        let status = SensorStatus::default();
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let task = tokio::spawn(supervise(
+            tx,
+            status.clone(),
+            move |_, status: SensorStatus| {
+                let n = c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Stop::Unavailable("no Full Disk Access".into())
+                    } else {
+                        // Granted in the meantime.
+                        status.set("native");
+                        std::future::pending().await
+                    }
+                }
+            },
+            Duration::from_secs(3600),
+        ));
+        tokio::time::sleep(RETRY_NATIVE - Duration::from_secs(1)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(status.get().starts_with("polling"));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(status.get(), "native");
         task.abort();
     }
 
