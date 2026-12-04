@@ -503,9 +503,33 @@ try {
   check(await evaluate(`(async () => (await (await fetch("/api/v1/orgs/" + ${JSON.stringify(fx.org)} + "/detections",
     { headers: { Authorization: "Bearer " + ${JSON.stringify(fx.token)} } })).json()).policy.rules.length)()`) === 2,
     "adding saves nothing");
+  // Data loss rules from a baseline are added the same way.
+  const dlpIds = () => evaluate(`[...document.querySelectorAll("#dlp-rules tbody tr")].map((r) => r.children[0].children[0].textContent)`);
+  check(await reqState("164.310(d)(1)") !== "In place" && await addBtn("Add ePHI leaving devices"), "Add button for a data loss rule");
+  check((await dlpIds()).includes("dlp_ephi") && (await text("dlp-msg")).startsWith("Unsaved")
+    && (await text("baseline-msg")).startsWith("Added ePHI leaving devices."), "data loss rule added, unsaved");
+  check(await addBtn("Add ePHI leaving devices") === false, "and no longer offered");
   check(await click("#baseline-load"), "load baseline button shown");
   check((await text("baseline-msg")).startsWith("Loaded HIPAA") &&
-    (await text("baseline-msg")).includes("15 detection rules added (4 already present)"), "baseline loaded into the forms");
+    (await text("baseline-msg")).includes("15 detection rules added (4 already present), 3 data loss rules added (1 already present)"),
+    "baseline loaded into the forms");
+  check(await evaluate(`[...document.querySelectorAll("#dlp-rules tbody tr")].find((r) =>
+    r.children[0].children[0].textContent === "dlp_secrets")?.children[0].textContent.includes("Supports 164.")`),
+    "data loss rules show the controls they support");
+  // A data loss rule with the baseline's id but a lower severity isn't the baseline's.
+  const editDlp = (id, sev) => evaluate(`(() => { const r = [...document.querySelectorAll("#dlp-rules tbody tr")]
+    .find((r) => r.children[0].children[0].textContent === ${JSON.stringify(id)});
+    const b = r && [...r.querySelectorAll("button")].find((b) => b.textContent === "Edit");
+    if (!b) return false; b.click(); document.getElementById("dlp-r-severity").value = ${JSON.stringify(sev)};
+    document.getElementById("dlp-rule-apply").click(); return document.getElementById("dlp-rule-editor").hidden; })()`);
+  check(await editDlp("dlp_secrets", "low") && (await reqState("164.312(a)(1)")).startsWith("Partly"),
+    "an edited baseline data loss rule doesn't count as in place");
+  // Adding it then keeps the organization's own rule with that id.
+  const dlpCount = (await dlpIds()).length;
+  check(await addBtn("Add Keys and tokens leaving devices") && (await dlpIds()).length === dlpCount
+    && (await text("baseline-msg")).includes("Kept your own rule for Keys and tokens leaving devices"),
+    "adding a data loss rule keeps the org's own rule with the same id");
+  check(await editDlp("dlp_secrets", "high") && await reqState("164.312(a)(1)") === "In place", "and restoring it does");
   check(await modeOf("Secure Boot, Windows") === "required" && await value("comp-lock") === "10" &&
     await evaluate(`document.getElementById("comp-unknown").checked`), "baseline compliance settings in the form");
   check(await evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")].every((r) => r.children[3].textContent === "In place")`),
@@ -562,6 +586,9 @@ try {
   check((await text("compliance-msg")).startsWith("Saved as version") && await text("detections-msg") === "Saved as version 5.",
     "baseline saved");
   check((await ruleIds()).length === 21 && await modeOf("Secure Boot, Windows") === "required", "saved baseline reloads");
+  await click("#dlp-save");
+  await sleep(1500);
+  check((await text("dlp-msg")).startsWith("Saved as version") && (await dlpIds()).length === 5, "baseline data loss rules saved");
   check(await evaluate(`[...document.querySelectorAll("#fw-reqs tbody tr")].every((r) => r.children[3].textContent === "In place")`),
     "saved policy has every requirement in place");
 
@@ -601,7 +628,7 @@ try {
   await click("#dlp-mode");
   const dlpSaved = JSON.parse(await value("dlp-json"));
   check(dlpSaved.collectors.join() === "process" && dlpSaved.posture_interval_secs === 600
-    && dlpSaved.dlp_rules.length === 2 && dlpSaved.dlp_rules[1].detectors.join() === "badge_number"
+    && dlpSaved.dlp_rules.length === 6 && dlpSaved.dlp_rules[5].detectors.join() === "badge_number"
     && dlpSaved.dlp_rules[0].name === fx.payloads[0],
     "DLP form saved its rule and kept the rest of the agent policy");
   dlpSaved.dlp_classifiers[1].pattern = "x*";

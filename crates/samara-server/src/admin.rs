@@ -27,7 +27,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use samara_proto::v1::{Action, DlpClassifier, DlpRule, Policy, Severity};
+use samara_proto::v1::{DlpClassifier, Policy};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
@@ -1385,7 +1385,7 @@ struct PolicyDoc {
     #[serde(default)]
     collectors: Vec<String>,
     #[serde(default)]
-    dlp_rules: Vec<RuleDoc>,
+    dlp_rules: Vec<crate::dlp::RuleDoc>,
     /// The organization's own classifiers, usable in rules by id.
     #[serde(default)]
     dlp_classifiers: Vec<ClassifierDoc>,
@@ -1393,21 +1393,6 @@ struct PolicyDoc {
     /// clamps to [60, 86400].
     #[serde(default)]
     posture_interval_secs: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RuleDoc {
-    id: String,
-    name: String,
-    detectors: Vec<String>,
-    #[serde(default = "one")]
-    min_matches: u32,
-    /// audit | alert | block
-    action: String,
-    /// info | low | medium | high | critical
-    severity: String,
-    #[serde(default)]
-    channels: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1420,27 +1405,6 @@ struct ClassifierDoc {
     secret: bool,
 }
 
-fn one() -> u32 {
-    1
-}
-
-fn parse_action(s: &str) -> Option<Action> {
-    Action::from_str_name(&format!("ACTION_{}", s.to_ascii_uppercase()))
-        .filter(|a| *a != Action::Unspecified)
-}
-
-fn parse_severity(s: &str) -> Option<Severity> {
-    Severity::from_str_name(&format!("SEVERITY_{}", s.to_ascii_uppercase()))
-        .filter(|v| *v != Severity::Unspecified)
-}
-
-fn lower_suffix(name: &str) -> String {
-    name.split_once('_')
-        .map(|(_, rest)| rest)
-        .unwrap_or(name)
-        .to_ascii_lowercase()
-}
-
 async fn get_policy(State(s): State<AdminState>, Path(org): Path<String>) -> ApiResult<PolicyDoc> {
     require_org(&s, &org)?;
     let p = s.store.policy(&org)?;
@@ -1451,15 +1415,7 @@ async fn get_policy(State(s): State<AdminState>, Path(org): Path<String>) -> Api
         dlp_rules: p
             .dlp_rules
             .into_iter()
-            .map(|r| RuleDoc {
-                action: lower_suffix(r.action().as_str_name()),
-                severity: lower_suffix(r.severity().as_str_name()),
-                id: r.id,
-                name: r.name,
-                detectors: r.detectors,
-                min_matches: r.min_matches,
-                channels: r.channels,
-            })
+            .map(crate::dlp::RuleDoc::from_rule)
             .collect(),
         dlp_classifiers: p
             .dlp_classifiers
@@ -1479,26 +1435,12 @@ async fn put_policy(
     Path(org): Path<String>,
     Json(doc): Json<PolicyDoc>,
 ) -> Result<Response, ApiError> {
-    let mut rules = Vec::with_capacity(doc.dlp_rules.len());
-    for r in doc.dlp_rules {
-        let bad = |what: &str| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("rule {}: invalid {what}", r.id),
-            )
-        };
-        let action = parse_action(&r.action).ok_or_else(|| bad("action"))?;
-        let severity = parse_severity(&r.severity).ok_or_else(|| bad("severity"))?;
-        rules.push(DlpRule {
-            id: r.id,
-            name: r.name,
-            detectors: r.detectors,
-            min_matches: r.min_matches,
-            action: action as i32,
-            severity: severity as i32,
-            channels: r.channels,
-        });
-    }
+    let rules = doc
+        .dlp_rules
+        .into_iter()
+        .map(crate::dlp::RuleDoc::into_rule)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let policy = Policy {
         version: 0,
         dlp_rules: rules,
