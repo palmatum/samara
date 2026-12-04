@@ -217,7 +217,7 @@ pub enum AlertFilter {
 
 /// "SAMR": marks the file as a Samara database.
 const APPLICATION_ID: i64 = 0x5341_4d52;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE orgs (
@@ -389,6 +389,81 @@ INSERT INTO agent_event_counts (agent_id, n)
 const SCHEMA_V5: &str = "
 ALTER TABLE orgs ADD COLUMN agent_url TEXT;
 ";
+
+/// Per-device exceptions: a required check an admin accepts as failing on
+/// one device (e.g. Secure Boot on a VM). Never deleted; revoking keeps the
+/// row, so who accepted what, and until when, stays on record.
+const SCHEMA_V6: &str = "
+CREATE TABLE check_exceptions (
+    id          TEXT PRIMARY KEY,
+    org_id      TEXT NOT NULL REFERENCES orgs(id),
+    agent_id    TEXT NOT NULL REFERENCES agents(id),
+    check_id    TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    created_by  TEXT NOT NULL,
+    created_ms  INTEGER NOT NULL,
+    expires_ms  INTEGER,
+    revoked_ms  INTEGER,
+    revoked_by  TEXT
+) STRICT;
+CREATE INDEX check_exceptions_agent ON check_exceptions(agent_id, check_id);
+CREATE INDEX check_exceptions_org ON check_exceptions(org_id, created_ms);
+";
+
+/// Most exceptions in force at once on one device.
+pub const MAX_ACTIVE_EXCEPTIONS: usize = 64;
+
+/// A check accepted as failing on one device.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CheckException {
+    pub id: String,
+    pub org_id: String,
+    pub agent_id: String,
+    pub check_id: String,
+    pub reason: String,
+    pub created_by: String,
+    pub created_ms: i64,
+    /// `None`: until revoked.
+    pub expires_ms: Option<i64>,
+    pub revoked_ms: Option<i64>,
+    pub revoked_by: Option<String>,
+}
+
+impl CheckException {
+    /// In force: neither revoked nor expired.
+    pub fn active(&self, now_ms: i64) -> bool {
+        self.revoked_ms.is_none() && self.expires_ms.is_none_or(|e| now_ms < e)
+    }
+}
+
+/// Why an exception wasn't created.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExceptionError {
+    /// No such device in the org, or it is revoked.
+    NoDevice,
+    /// One is already in force for this device and check.
+    Duplicate,
+    /// `MAX_ACTIVE_EXCEPTIONS` already in force on this device.
+    TooMany,
+}
+
+const EXCEPTION_COLS: &str = "id, org_id, agent_id, check_id, reason, created_by, created_ms, \
+    expires_ms, revoked_ms, revoked_by";
+
+fn exception_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CheckException> {
+    Ok(CheckException {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        agent_id: r.get(2)?,
+        check_id: r.get(3)?,
+        reason: r.get(4)?,
+        created_by: r.get(5)?,
+        created_ms: r.get(6)?,
+        expires_ms: r.get(7)?,
+        revoked_ms: r.get(8)?,
+        revoked_by: r.get(9)?,
+    })
+}
 
 /// Longest stored audit detail (JSON text); longer details are replaced by
 /// a marker.
@@ -841,6 +916,9 @@ impl Store {
             if fresh || version < 5 {
                 tx.execute_batch(SCHEMA_V5)?;
             }
+            if fresh || version < 6 {
+                tx.execute_batch(SCHEMA_V6)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -1197,6 +1275,147 @@ impl Store {
             ))?
             .query_map([org_id], agent_row)?
             .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Accept `check_id` failing on one device. Checked and written in one
+    /// transaction, so two admins can't both add the same exception.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_exception(
+        &self,
+        org_id: &str,
+        agent_id: &str,
+        check_id: &str,
+        reason: &str,
+        created_by: &str,
+        now_ms: i64,
+        expires_ms: Option<i64>,
+    ) -> Result<std::result::Result<CheckException, ExceptionError>> {
+        self.write(|tx, _| {
+            let live: Option<bool> = tx
+                .prepare_cached("SELECT revoked FROM agents WHERE id = ?1 AND org_id = ?2")?
+                .query_row(params![agent_id, org_id], |r| {
+                    r.get::<_, bool>(0).map(|v| !v)
+                })
+                .optional()?;
+            if live != Some(true) {
+                return Ok(Err(ExceptionError::NoDevice));
+            }
+            let active: Vec<CheckException> = tx
+                .prepare_cached(&format!(
+                    "SELECT {EXCEPTION_COLS} FROM check_exceptions
+                     WHERE agent_id = ?1 AND revoked_ms IS NULL"
+                ))?
+                .query_map([agent_id], exception_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|e| e.active(now_ms))
+                .collect();
+            if active.iter().any(|e| e.check_id == check_id) {
+                return Ok(Err(ExceptionError::Duplicate));
+            }
+            if active.len() >= MAX_ACTIVE_EXCEPTIONS {
+                return Ok(Err(ExceptionError::TooMany));
+            }
+            let e = CheckException {
+                id: uuid::Uuid::new_v4().to_string(),
+                org_id: org_id.to_string(),
+                agent_id: agent_id.to_string(),
+                check_id: check_id.to_string(),
+                reason: reason.to_string(),
+                created_by: created_by.to_string(),
+                created_ms: now_ms,
+                expires_ms,
+                revoked_ms: None,
+                revoked_by: None,
+            };
+            tx.execute(
+                &format!(
+                    "INSERT INTO check_exceptions ({EXCEPTION_COLS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)"
+                ),
+                params![
+                    e.id,
+                    e.org_id,
+                    e.agent_id,
+                    e.check_id,
+                    e.reason,
+                    e.created_by,
+                    e.created_ms,
+                    e.expires_ms
+                ],
+            )?;
+            Ok(Ok(e))
+        })
+    }
+
+    /// Every exception in an org, newest first, including expired and
+    /// revoked ones (they are the record of what was accepted).
+    /// `agent_id` limits it to one device.
+    pub fn exceptions(
+        &self,
+        org_id: &str,
+        agent_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CheckException>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(&format!(
+                "SELECT {EXCEPTION_COLS} FROM check_exceptions WHERE org_id = ?1
+                 AND (?2 IS NULL OR agent_id = ?2)
+                 ORDER BY created_ms DESC, id LIMIT ?3"
+            ))?
+            .query_map(
+                params![org_id, agent_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+                exception_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The exceptions in force on one device.
+    pub fn active_exceptions(
+        &self,
+        org_id: &str,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<CheckException>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(&format!(
+                "SELECT {EXCEPTION_COLS} FROM check_exceptions
+                 WHERE org_id = ?1 AND agent_id = ?2 AND revoked_ms IS NULL"
+            ))?
+            .query_map(params![org_id, agent_id], exception_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|e| e.active(now_ms))
+            .collect())
+        })
+    }
+
+    /// Revoke an exception that isn't already revoked; returns it, or `None`
+    /// if there is no such unrevoked exception in the org.
+    pub fn revoke_exception(
+        &self,
+        org_id: &str,
+        id: &str,
+        by: &str,
+        now_ms: i64,
+    ) -> Result<Option<CheckException>> {
+        self.write(|tx, _| {
+            let n = tx.execute(
+                "UPDATE check_exceptions SET revoked_ms = ?3, revoked_by = ?4
+                 WHERE id = ?1 AND org_id = ?2 AND revoked_ms IS NULL",
+                params![id, org_id, now_ms, by],
+            )?;
+            if n == 0 {
+                return Ok(None);
+            }
+            Ok(tx
+                .prepare_cached(&format!(
+                    "SELECT {EXCEPTION_COLS} FROM check_exceptions WHERE id = ?1"
+                ))?
+                .query_row([id], exception_row)
+                .optional()?)
         })
     }
 
@@ -2906,6 +3125,101 @@ mod tests {
             s.org_agent_url("o1").unwrap(),
             Some(Some("https://a.example".into()))
         );
+        // v6: devices from before can be given exceptions.
+        assert!(s.active_exceptions("o1", "ag", 0).unwrap().is_empty());
+        s.create_exception("o1", "ag", "secure_boot", "VM", "a", 1, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.active_exceptions("o1", "ag", 2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn exceptions_are_per_device_and_kept_on_record() {
+        let s = Store::default();
+        let org = s.create_org("Acme".into()).unwrap();
+        let other = s.create_org("Other".into()).unwrap();
+        let a = enroll_one(&s, &org);
+        let b = enroll_one(&s, &org);
+        let mk = |org: &str, agent: &str, check: &str, now: i64, exp: Option<i64>| {
+            s.create_exception(org, agent, check, "VM", "alice", now, exp)
+                .unwrap()
+        };
+        let e = mk(&org.id, &a.id, "secure_boot", 10, Some(100)).unwrap();
+        assert_eq!(
+            (e.created_by.as_str(), e.reason.as_str(), e.expires_ms),
+            ("alice", "VM", Some(100))
+        );
+        // One in force per device and check; other devices are separate.
+        assert_eq!(
+            mk(&org.id, &a.id, "secure_boot", 20, None),
+            Err(ExceptionError::Duplicate)
+        );
+        mk(&org.id, &b.id, "secure_boot", 20, None).unwrap();
+        // Only devices of this org, and not revoked ones.
+        assert_eq!(
+            mk(&other.id, &a.id, "tpm", 20, None),
+            Err(ExceptionError::NoDevice)
+        );
+        assert_eq!(
+            mk(&org.id, "nope", "tpm", 20, None),
+            Err(ExceptionError::NoDevice)
+        );
+        // Once expired, it no longer applies and can be replaced.
+        assert_eq!(s.active_exceptions(&org.id, &a.id, 99).unwrap().len(), 1);
+        assert!(s.active_exceptions(&org.id, &a.id, 100).unwrap().is_empty());
+        let e2 = mk(&org.id, &a.id, "secure_boot", 100, None).unwrap();
+        // Revoking is scoped to the org and happens once; the row stays.
+        assert!(
+            s.revoke_exception(&other.id, &e2.id, "bob", 120)
+                .unwrap()
+                .is_none()
+        );
+        let r = s
+            .revoke_exception(&org.id, &e2.id, "bob", 120)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (r.revoked_ms, r.revoked_by.as_deref()),
+            (Some(120), Some("bob"))
+        );
+        assert!(
+            s.revoke_exception(&org.id, &e2.id, "bob", 130)
+                .unwrap()
+                .is_none()
+        );
+        assert!(s.active_exceptions(&org.id, &a.id, 130).unwrap().is_empty());
+        assert_eq!(s.exceptions(&org.id, None, 100).unwrap().len(), 3);
+        assert_eq!(s.exceptions(&org.id, Some(&a.id), 100).unwrap().len(), 2);
+        assert!(s.exceptions(&other.id, None, 100).unwrap().is_empty());
+        // Newest first.
+        assert_eq!(s.exceptions(&org.id, Some(&a.id), 1).unwrap()[0].id, e2.id);
+        // Revoked devices can't get new ones.
+        assert!(s.revoke_agent(&org.id, &b.id).unwrap());
+        assert_eq!(
+            mk(&org.id, &b.id, "tpm", 140, None),
+            Err(ExceptionError::NoDevice)
+        );
+    }
+
+    #[test]
+    fn exceptions_in_force_per_device_are_capped() {
+        let s = Store::default();
+        let org = s.create_org("Acme".into()).unwrap();
+        let a = enroll_one(&s, &org);
+        for i in 0..MAX_ACTIVE_EXCEPTIONS {
+            s.create_exception(&org.id, &a.id, &format!("c{i}"), "r", "x", 1, Some(50))
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(
+            s.create_exception(&org.id, &a.id, "more", "r", "x", 1, None)
+                .unwrap(),
+            Err(ExceptionError::TooMany)
+        );
+        // Expired ones don't count against the cap.
+        s.create_exception(&org.id, &a.id, "more", "r", "x", 50, None)
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

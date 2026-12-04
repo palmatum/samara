@@ -86,6 +86,32 @@
           </tr></thead>
           <tbody></tbody>
         </table>
+        <h3>Accepted exceptions</h3>
+        <p class="muted">A required check accepted as failing on this device only,
+          e.g. Secure Boot on a virtual machine. It shows as Accepted and no longer
+          makes the device non-compliant or opens an alert. Revoke it and it counts
+          again straight away.</p>
+        <table id="exceptions">
+          <thead><tr>
+            <th>Check</th><th>Reason</th><th>Accepted by</th><th>Accepted</th><th>Expires</th><th>State</th><th></th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+        <div id="ex-controls" class="controls" hidden>
+          <label for="ex-check">Accept</label>
+          <select id="ex-check"></select>
+          <label for="ex-reason">because</label>
+          <input id="ex-reason" type="text" maxlength="500" placeholder="e.g. VM: no Secure Boot"
+            autocomplete="off">
+          <label for="ex-days">for</label>
+          <select id="ex-days">
+            <option value="" selected>until revoked</option>
+            <option value="30">30 days</option>
+            <option value="90">90 days</option>
+            <option value="365">1 year</option>
+          </select>
+          <button id="ex-add" type="button">Accept</button>
+        </div>
       </section>
     </div>
 

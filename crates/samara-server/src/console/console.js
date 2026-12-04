@@ -27,11 +27,13 @@
     noncompliant: "bad", fail: "bad", stale: "bad",
     unknown: "warn", warn: "warn", not_evaluated: "idle",
     not_applicable: "idle", ignored: "idle", revoked: "idle",
+    excepted: "idle", active: "warn", expired: "idle",
   };
   const LABEL = {
     compliant: "Compliant", noncompliant: "Not compliant", unknown: "Unknown",
     stale: "Stale", not_evaluated: "Not evaluated", pass: "Pass", fail: "Fail",
     warn: "Warn", not_applicable: "N/A", ignored: "Ignored", revoked: "Revoked",
+    excepted: "Accepted", active: "In force", expired: "Expired",
   };
 
   const RANK = { viewer: 1, operator: 2, policy_admin: 3, owner: 4 };
@@ -158,6 +160,8 @@
         el("td", null, badge(a.revoked ? "revoked" : a.compliance)),
         el("td", null, counts));
       tr.addEventListener("click", () => {
+        // A reason typed for one device must not be saved for another.
+        if (selected !== a.id) resetExceptions();
         selected = a.id;
         restart();
       });
@@ -280,7 +284,11 @@
       $("detail").hidden = true;
       return;
     }
-    const ev = await api("/orgs/" + enc(org) + "/agents/" + enc(a.id) + "/compliance", background);
+    const o = org;
+    const [ev, exceptions] = await Promise.all([
+      api("/orgs/" + enc(o) + "/agents/" + enc(a.id) + "/compliance", background),
+      api("/orgs/" + enc(o) + "/exceptions?agent=" + enc(a.id), background),
+    ]);
     if (g !== gen) return;
     $("detail-title").textContent = a.hostname || a.id;
     $("detail-meta").textContent =
@@ -295,8 +303,54 @@
       el("td", null, c.severity),
       el("td", "detail", c.reason ? c.detail + " (" + c.reason + ")" : c.detail)));
     fill($("checks").tBodies[0], rows, 5, "No posture report yet.");
+    renderExceptions(o, a, ev, exceptions);
     $("revoke-agent").hidden = a.revoked || !can("operator");
     $("detail").hidden = false;
+  }
+
+  function renderExceptions(o, a, ev, exceptions) {
+    const admin = can("policy_admin");
+    const rows = exceptions.map((x) => el("tr", null,
+      el("td", null, x.check_id),
+      el("td", "detail", x.reason),
+      el("td", null, x.created_by),
+      el("td", null, new Date(x.created_ms).toLocaleString()),
+      el("td", null, x.expires_ms ? new Date(x.expires_ms).toLocaleString() : "Until revoked"),
+      el("td", null, badge(x.state),
+        x.revoked_by ? " by " + x.revoked_by : ""),
+      el("td", null, admin && x.state === "active"
+        ? button("Revoke", "danger", async () => {
+            await mutate("POST", "/orgs/" + enc(o) + "/exceptions/" + enc(x.id) + "/revoke");
+            return "Exception revoked: " + x.check_id + " counts again on this device.";
+          })
+        : "")));
+    fill($("exceptions").tBodies[0], rows, 7, "None.");
+    // What can be accepted: required checks counting against the device now.
+    // Rebuilt only when that changes, so a refresh doesn't undo a choice.
+    const open = (ev.checks || []).filter((c) => c.mode === "required"
+      && (c.outcome === "fail" || c.outcome === "unknown"));
+    const sel = $("ex-check");
+    const want = open.map((c) => c.id).join();
+    if (sel.dataset.ids !== want) {
+      const keep = sel.value;
+      sel.replaceChildren(...open.map((c) => {
+        const opt = el("option", null, c.title + " (" + c.outcome + ")");
+        opt.value = c.id;
+        return opt;
+      }));
+      if (open.some((c) => c.id === keep)) sel.value = keep;
+      sel.dataset.ids = want;
+    }
+    $("ex-controls").hidden = !admin || a.revoked || open.length === 0;
+  }
+
+  function resetExceptions() {
+    $("exceptions").tBodies[0].replaceChildren();
+    $("ex-check").replaceChildren();
+    delete $("ex-check").dataset.ids;
+    $("ex-reason").value = "";
+    $("ex-days").value = "";
+    $("ex-controls").hidden = true;
   }
 
   // Start a new refresh chain, abandoning any request still in flight.
@@ -1084,6 +1138,7 @@
   // Per-organization state that must not carry over to another one.
   function orgChanged() {
     selected = null;
+    resetExceptions();
     $("enroll-result").hidden = true;
     $("enroll-url").value = "";
     resetSettings();
@@ -1196,6 +1251,7 @@
     }
     resetPolicies();
     resetSettings();
+    resetExceptions();
     baselines = [];
     $("baseline").replaceChildren();
     $("baseline-desc").textContent = "";
@@ -1240,6 +1296,22 @@
       run(ev.currentTarget, async () => {
         await mutate("POST", "/orgs/" + enc(o) + "/agents/" + enc(id) + "/revoke");
         return "Device revoked.";
+      });
+    });
+    $("ex-add").addEventListener("click", (ev) => {
+      const o = org;
+      const agent_id = selected;
+      const check = $("ex-check").value;
+      const reason = $("ex-reason").value.trim();
+      const days = $("ex-days").value;
+      if (!agent_id || !check) return;
+      if (!reason) return status("Say why this failure is accepted.", true);
+      const exception = { agent_id, check, reason };
+      if (days) exception.expires_in_days = Number(days);
+      run(ev.currentTarget, async () => {
+        await mutate("POST", "/orgs/" + enc(o) + "/exceptions", exception);
+        if (o === org && agent_id === selected) $("ex-reason").value = "";
+        return "Accepted " + check + " on this device.";
       });
     });
     $("enroll-create").addEventListener("click", (ev) => {

@@ -153,7 +153,7 @@ own judgement.
 
 | State | Meaning |
 |---|---|
-| `compliant` | No required check fails |
+| `compliant` | No required check fails (other than ones accepted by an exception) |
 | `noncompliant` | At least one required check fails |
 | `unknown` | No failures, but a required check is `unknown` |
 | `stale` | The last report is older than `stale_after_secs`. Takes precedence over the others |
@@ -178,6 +178,43 @@ outlive an uninstall, which is why the agent never treats them as
 equivalent to Windows Firewall on its own. If the product doesn't register
 at all, ignore `firewall` on Windows and accept the risk.
 
+### Exceptions for one device
+
+Some devices can't pass a required check, and that is accepted: a virtual
+machine without Secure Boot or a TPM, say. Rather than weakening the
+policy for everyone, a policy admin accepts the check on that device
+only, with a reason:
+
+```json
+POST /api/v1/orgs/{org}/exceptions
+{"agent_id": "…", "check": "secure_boot", "reason": "VM: no Secure Boot", "expires_in_days": 365}
+```
+
+- While it is in force, the check's outcome is `excepted` (shown as
+  *Accepted*, with who accepted it and why), it is listed under `excepted`
+  in the evaluation, and it doesn't make the device non-compliant or
+  unknown. Its open alert resolves at once.
+- It applies only where the check would count against the device: a
+  required check that fails, is undetermined, or isn't reported. A passing
+  check still shows as passing, so a device that gets fixed is visible.
+  Advisory and ignored checks are unaffected.
+- It can be made for a check that passes now (say, for a VM before its
+  first report), and an exception left in place covers the check if it
+  fails again later. Revoke exceptions a device no longer needs, or give
+  them an expiry.
+- `reason` is required (1–500 characters, no control characters).
+  `expires_in_days` (1–365) is optional; without it the exception lasts
+  until revoked. One per device and check at a time, at most 64 per device.
+- `POST /api/v1/orgs/{org}/exceptions/{id}/revoke` ends it, and the alert
+  reopens at once. An expired exception stops counting when it expires;
+  the alert reopens on the device's next posture report.
+- Exceptions are never deleted: revoked and expired ones stay listed with
+  who accepted and revoked them. Creating and revoking are audit-logged
+  with the device, check and reason.
+
+In the console: open the device and use *Accepted exceptions* under its
+checks (policy admins and owners).
+
 ## Alerts
 
 When a required check fails, the server opens an alert of kind
@@ -185,7 +222,8 @@ When a required check fails, the server opens an alert of kind
 
 - There is at most one open alert per (device, check). It is resolved
   automatically when the check passes, is ignored or made advisory by
-  policy, or the device is revoked.
+  policy, is accepted on the device by an exception, or the device is
+  revoked.
 - At most 20 new alerts per device per hour; extra ones are counted and
   logged, not stored. This stops a flapping or hostile agent from flooding
   the org's alert list.
@@ -205,7 +243,10 @@ Alerts are not delivered anywhere yet (no email or webhook); poll the API.
 |---|---|
 | `GET /api/v1/orgs/{org}/agents` | Each agent includes a `posture` summary (`received_ms`, `pass`, `fail`, `warn`, `unknown`) and its `compliance` state |
 | `GET /api/v1/orgs/{org}/agents/{id}/posture` | Full latest report |
-| `GET /api/v1/orgs/{org}/agents/{id}/compliance` | Evaluation: state, failing and ignored checks, and per check the reported state, the outcome after policy, and the reason |
+| `GET /api/v1/orgs/{org}/agents/{id}/compliance` | Evaluation: state, failing, ignored and excepted checks, and per check the reported state, the outcome after policy and exceptions, and the reason |
+| `GET /api/v1/orgs/{org}/exceptions?agent=ID` | Exceptions, newest first (max 1000), each with `state`: `active`, `expired` or `revoked` |
+| `POST /api/v1/orgs/{org}/exceptions` | Accept a check on one device (policy admin). 201; 404 for a device not in this org or revoked; 409 if one is already in force or the device has 64 |
+| `POST /api/v1/orgs/{org}/exceptions/{id}/revoke` | 204, or 404 if there's no unrevoked exception with that id in this org (policy admin) |
 | `GET` / `PUT /api/v1/orgs/{org}/compliance` | The org's compliance policy |
 | `GET /api/v1/orgs/{org}/alerts?status=open\|resolved\|all&limit=N` | Newest first; default `open`, limit 100 (max 1000) |
 | `POST /api/v1/orgs/{org}/alerts/{id}/acknowledge` | 204, or 404 if the alert isn't in this org |

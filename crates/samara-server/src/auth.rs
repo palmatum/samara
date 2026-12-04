@@ -94,6 +94,10 @@ pub fn required_role(method: &Method, route: &str) -> Option<Role> {
         "/orgs/{org}/agents/{id}/compliance" if read => Viewer,
         "/orgs/{org}/compliance" if read => Viewer,
         "/orgs/{org}/compliance" if method == Method::PUT => PolicyAdmin,
+        "/orgs/{org}/exceptions" if read => Viewer,
+        // Accepting a failing check changes compliance, like the policy.
+        "/orgs/{org}/exceptions" if method == Method::POST => PolicyAdmin,
+        "/orgs/{org}/exceptions/{id}/revoke" if method == Method::POST => PolicyAdmin,
         "/orgs/{org}/alerts" if read => Viewer,
         "/orgs/{org}/alerts/{id}/acknowledge" if method == Method::POST => Operator,
         "/orgs/{org}/alerts/{id}/resolve" if method == Method::POST => Operator,
@@ -647,6 +651,16 @@ mod tests {
         // Baselines are read-only: there is nothing to write.
         for m in [M::POST, M::PUT, M::DELETE, M::PATCH] {
             assert_eq!(required_role(&m, "/baselines"), None, "{m}");
+        }
+        // Accepting a failing check is a policy decision.
+        let ex = "/orgs/{org}/exceptions";
+        assert_eq!(required_role(&M::GET, ex), Some(Role::Viewer));
+        assert_eq!(required_role(&M::POST, ex), Some(Role::PolicyAdmin));
+        let rv = "/orgs/{org}/exceptions/{id}/revoke";
+        assert_eq!(required_role(&M::POST, rv), Some(Role::PolicyAdmin));
+        assert_eq!(required_role(&M::GET, rv), None);
+        for m in [M::PUT, M::DELETE, M::PATCH] {
+            assert_eq!(required_role(&m, ex), None, "{m}");
         }
         // Where enrollment URLs point is the owner's call.
         let settings = "/orgs/{org}/settings";

@@ -61,6 +61,11 @@ pub fn router(state: AdminState) -> Router {
             "/orgs/{org}/compliance",
             get(get_compliance).put(put_compliance),
         )
+        .route(
+            "/orgs/{org}/exceptions",
+            get(list_exceptions).post(create_exception),
+        )
+        .route("/orgs/{org}/exceptions/{id}/revoke", post(revoke_exception))
         .route("/orgs/{org}/alerts", get(list_alerts))
         .route(
             "/orgs/{org}/alerts/{id}/acknowledge",
@@ -970,13 +975,29 @@ async fn list_agents(
     require_org(&s, &org)?;
     let policy = s.store.compliance(&org)?;
     let now = samara_common::now_ms();
+    let exceptions: Vec<_> = s
+        .store
+        .exceptions(&org, None, usize::MAX)?
+        .into_iter()
+        .filter(|e| e.active(now))
+        .collect();
     Ok(Json(
         s.store
             .agents_with_posture(&org)?
             .into_iter()
             .map(|(agent, posture)| AgentView {
-                compliance: compliance::evaluate(posture.as_ref(), agent.platform, &policy, now)
-                    .state,
+                compliance: compliance::evaluate(
+                    posture.as_ref(),
+                    agent.platform,
+                    &policy,
+                    &exceptions
+                        .iter()
+                        .filter(|e| e.agent_id == agent.id)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    now,
+                )
+                .state,
                 posture: posture.map(|p| p.summary()),
                 agent,
             })
@@ -994,12 +1015,11 @@ async fn get_agent_compliance(
         .into_iter()
         .find(|a| a.id == id)
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(compliance::evaluate(
-        s.store.posture(&org, &id)?.as_ref(),
-        agent.platform,
-        &s.store.compliance(&org)?,
+    Ok(Json(compliance::evaluate_agent(
+        &s.store,
+        &agent,
         samara_common::now_ms(),
-    )))
+    )?))
 }
 
 async fn get_compliance(
@@ -1033,6 +1053,157 @@ async fn put_compliance(
         None,
         serde_json::json!({ "version": version }),
     ))
+}
+
+/// Longest exception reason, in characters.
+const EXCEPTION_REASON_MAX: usize = 500;
+/// Longest an exception can be set to last; it can also be open-ended.
+const EXCEPTION_MAX_DAYS: u32 = 365;
+
+#[derive(Serialize)]
+struct ExceptionView {
+    #[serde(flatten)]
+    exception: crate::store::CheckException,
+    /// active, expired or revoked.
+    state: &'static str,
+}
+
+#[derive(Deserialize)]
+struct ExceptionsQuery {
+    agent: Option<String>,
+}
+
+async fn list_exceptions(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+    Query(q): Query<ExceptionsQuery>,
+) -> ApiResult<Vec<ExceptionView>> {
+    require_org(&s, &org)?;
+    let now = samara_common::now_ms();
+    Ok(Json(
+        s.store
+            .exceptions(&org, q.agent.as_deref(), 1_000)?
+            .into_iter()
+            .map(|e| ExceptionView {
+                state: if e.revoked_ms.is_some() {
+                    "revoked"
+                } else if e.active(now) {
+                    "active"
+                } else {
+                    "expired"
+                },
+                exception: e,
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewException {
+    agent_id: String,
+    check: String,
+    /// Why the failure is accepted, e.g. "VM: no Secure Boot".
+    reason: String,
+    /// Absent: until revoked.
+    expires_in_days: Option<u32>,
+}
+
+async fn create_exception(
+    State(s): State<AdminState>,
+    Path(org): Path<String>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<NewException>,
+) -> Result<Response, ApiError> {
+    let bad = |m: &str| ApiError::from((StatusCode::UNPROCESSABLE_ENTITY, m.to_string()));
+    if !crate::posture::valid_check_id(&b.check) {
+        return Err(bad("invalid check id"));
+    }
+    let reason = b.reason.trim();
+    let n = reason.chars().count();
+    if n == 0 || n > EXCEPTION_REASON_MAX || reason.chars().any(char::is_control) {
+        return Err(bad(&format!(
+            "reason must be 1-{EXCEPTION_REASON_MAX} characters with no control characters"
+        )));
+    }
+    if b.expires_in_days
+        .is_some_and(|d| !(1..=EXCEPTION_MAX_DAYS).contains(&d))
+    {
+        return Err(bad(&format!(
+            "expires_in_days must be 1-{EXCEPTION_MAX_DAYS}"
+        )));
+    }
+    let now = samara_common::now_ms();
+    let expires_ms = b.expires_in_days.map(|d| now + i64::from(d) * 86_400_000);
+    use crate::store::ExceptionError as E;
+    let e = match s.store.create_exception(
+        &org,
+        &b.agent_id,
+        &b.check,
+        reason,
+        &p.who,
+        now,
+        expires_ms,
+    )? {
+        Ok(e) => e,
+        Err(E::NoDevice) => {
+            return Err((StatusCode::NOT_FOUND, "no such device".to_string()).into());
+        }
+        Err(E::Duplicate) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "this check already has an exception on this device".to_string(),
+            )
+                .into());
+        }
+        Err(E::TooMany) => {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "at most {} exceptions per device",
+                    crate::store::MAX_ACTIVE_EXCEPTIONS
+                ),
+            )
+                .into());
+        }
+    };
+    reevaluate_one(&s, &org, &e.agent_id, now)?;
+    let detail = serde_json::json!({
+        "exception_id": e.id, "agent_id": e.agent_id, "check": e.check_id,
+        "reason": e.reason, "expires_ms": e.expires_ms,
+    });
+    Ok(with_audit(
+        (StatusCode::CREATED, Json(e)).into_response(),
+        None,
+        detail,
+    ))
+}
+
+async fn revoke_exception(
+    State(s): State<AdminState>,
+    Path((org, id)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+) -> Result<Response, ApiError> {
+    let now = samara_common::now_ms();
+    let e = s
+        .store
+        .revoke_exception(&org, &id, &p.who, now)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    // The check counts against the device again: reopen its alert now.
+    reevaluate_one(&s, &org, &e.agent_id, now)?;
+    Ok(with_audit(
+        StatusCode::NO_CONTENT.into_response(),
+        None,
+        serde_json::json!({ "exception_id": e.id, "agent_id": e.agent_id, "check": e.check_id }),
+    ))
+}
+
+/// Re-judge one device now, so its alerts follow an exception change.
+fn reevaluate_one(s: &AdminState, org: &str, agent_id: &str, now: i64) -> Result<(), ApiError> {
+    if let Some(agent) = s.store.agents(org)?.into_iter().find(|a| a.id == agent_id) {
+        compliance::reevaluate(&s.store, &agent, now)?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1432,6 +1603,8 @@ mod console_tests {
                 "\"post\", \"/orgs/\" + enc(o) + \"/alerts/\" + enc(a.id) + \"/resolve\")",
                 "\"post\", \"/orgs/\" + enc(o) + \"/enrollment-tokens\", body)",
                 "\"post\", \"/orgs/\" + enc(o) + \"/enrollment-tokens/\" + enc(t.id) + \"/revoke\")",
+                "\"post\", \"/orgs/\" + enc(o) + \"/exceptions\", exception)",
+                "\"post\", \"/orgs/\" + enc(o) + \"/exceptions/\" + enc(x.id) + \"/revoke\")",
                 "\"put\", \"/orgs/\" + enc(o) + \"/compliance\", policy)",
                 "\"put\", \"/orgs/\" + enc(o) + \"/detections\", rules)",
                 "\"put\", \"/orgs/\" + enc(o) + \"/settings\", settings)",

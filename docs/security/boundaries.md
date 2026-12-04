@@ -266,6 +266,23 @@ scoped to one organization reaching another.
   server's whatever the address, so a wrong address can only fail to
   enroll: an impostor at it can't pass the pinned handshake, and the token
   is sent only after it. Changes are audit-logged with the new address.
+- **Per-device exceptions** (`/orgs/{org}/exceptions`, policy admin to
+  create or revoke, viewer to read): accept one required check failing on
+  one device. The device must be in the org in the path and not revoked,
+  checked in the same transaction as the write, as are the limits (one in
+  force per device and check, 64 per device). Input is strict: check ids
+  as for rules, a reason of 1–500 characters with no control characters,
+  an expiry of 1–365 days, unknown fields refused. An exception only stops
+  a check counting against the device; it never makes a passing check
+  fail or touches other devices. It may name a check that passes today
+  (e.g. set up for a VM before it reports), and then also covers that
+  check failing later: the console lists every exception in force on the
+  device so this stays visible. Creating or revoking re-evaluates the
+  device at once, so its alert resolves or reopens immediately; an expiry
+  takes effect at the device's next evaluation (its next posture report). Rows are
+  never deleted; revoking records who and when, and both actions are
+  audit-logged with the reason. Reasons and actor names are shown in the
+  console as text only.
 - **TLS on the admin listener** (`[admin_tls]`): rustls with TLS 1.3 and
   1.2, HTTP/1.1 only (HTTP/2 isn't offered). Connection limits
   (`admin::ConnLimits`): 10 s for the handshake and 10 s for request
@@ -379,10 +396,14 @@ scoped to one organization reaching another.
 
 **Code:** `crates/samara-server/src/admin.rs`, `auth.rs`, `oidc.rs`.
 
-**Tests:** `samara-e2e/tests/org_settings.rs`
+**Tests:** `samara-e2e/tests/exceptions.rs`
+(`an_accepted_failure_stops_counting_until_revoked`, `an_expired_exception_counts_again`,
+`exception_input_is_validated_and_org_scoped`), `store::tests::exceptions_are_per_device_and_kept_on_record`,
+`exceptions_in_force_per_device_are_capped`, `compliance::tests::exceptions_*`,
+`expired_and_revoked_exceptions_do_not_count`; `samara-e2e/tests/org_settings.rs`
 (`only_addresses_the_certificate_covers_are_accepted`,
 `enrollment_urls_use_the_orgs_address_and_keep_the_pin`), `tests::agent_addresses_are_checked_and_normalized`,
-`scoped_admins_see_and_change_only_their_orgs` (another org's settings answer 404);
+`scoped_admins_see_and_change_only_their_orgs` (another org's settings and exceptions answer 404, and no exception can be made there);
 `samara-e2e/tests/admin_sso.rs`, against a mock provider
 (`samara-e2e/src/idp.rs`) that checks client authentication, redirect URI,
 single-use codes and PKCE like a real one:
@@ -443,6 +464,10 @@ every endpoint-controlled field. The browser test checks:
 - every payload is shown as text in every column it was planted in;
 - no element the console doesn't create exists in the page, and the only
   link is the sign-on link (hidden without SSO);
+- per-device exceptions: the failing checks offered (hostile titles shown as
+  text), none saved without a reason, a payload reason shown as text, the
+  check shown as Accepted, revoking keeps the record, a revoked device
+  offers none, and sign-out clears them;
 - a single sign-on session that ends (simulated: `/auth/session` answered
   as signed in, the next API call then gets 401) returns to a login offering SSO first, with the
   token form folded away;

@@ -157,6 +157,43 @@ try {
   const text = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).textContent`);
   const click = (sel) => evaluate(`(() => { const b = document.querySelector(${JSON.stringify(sel)});
     if (!b || b.hidden || b.disabled) return false; b.click(); return true; })()`);
+
+  // Per-device exceptions. The failing checks (hostile titles) are offered
+  // as options, shown as text; the reason is a payload too.
+  const exOptions = () => evaluate(`[...document.getElementById("ex-check").options].map((o) => o.value).join()`);
+  check(await evaluate(`!document.getElementById("ex-controls").hidden
+    && document.getElementById("exceptions").tBodies[0].textContent === "None."`), "exception controls shown, none yet");
+  check(await exOptions() === "firewall,disk_encryption,screen_lock,antivirus", "failing required checks offered");
+  const optText = await textOf("#ex-check option");
+  check(fx.payloads.every((p) => optText.includes(p)), "check titles shown as text in the exception picker");
+  await evaluate(`document.getElementById("ex-check").value = "disk_encryption"; true`);
+  check(await click("#ex-add"), "accept button shown");
+  await sleep(500);
+  check(await text("action-status") === "Say why this failure is accepted."
+    && await evaluate(`document.getElementById("exceptions").tBodies[0].textContent === "None."`),
+    "no exception without a reason");
+  await evaluate(`document.getElementById("ex-reason").value = ${JSON.stringify(fx.payloads[0])};
+    document.getElementById("ex-days").value = "30"; true`);
+  await click("#ex-add");
+  await sleep(1500);
+  const exRow = `document.querySelector("#exceptions tbody tr")`;
+  check(await text("action-status") === "Accepted disk_encryption on this device."
+    && await evaluate(`${exRow}.children[0].textContent === "disk_encryption"
+      && ${exRow}.children[1].textContent === ${JSON.stringify(fx.payloads[0])}
+      && ${exRow}.children[5].textContent === "In force"
+      && ${exRow}.children[4].textContent !== "Until revoked"`), "exception listed, reason shown as text");
+  check(await evaluate(`[...document.querySelectorAll("#checks tbody tr")].some((r) =>
+      r.children[1].textContent === "Accepted" && r.children[4].textContent.includes("accepted on this device"))`),
+    "accepted check shown as Accepted with why");
+  check(await exOptions() === "firewall,screen_lock,antivirus" && await evaluate(`document.getElementById("ex-reason").value === ""`),
+    "accepted check no longer offered; reason cleared");
+  check(await evaluate(`window.__xss === undefined`), "no payload executed by exceptions");
+  check(await click("#exceptions tbody button.danger"), "exception revoke button shown");
+  await sleep(1500);
+  check(await text("action-status") === "Exception revoked: disk_encryption counts again on this device."
+    && await evaluate(`${exRow}.children[5].textContent.startsWith("Revoked by admin-token")
+      && !${exRow}.querySelector("button")`), "exception revoked, kept on record");
+  check(await exOptions() === "firewall,disk_encryption,screen_lock,antivirus", "revoked check offered again");
   check(await evaluate(`!document.getElementById("new-org").hidden
     && !document.getElementById("enroll-controls").hidden
     && !document.getElementById("compliance").hidden
@@ -485,6 +522,20 @@ try {
   const tags2 = await evaluate(`[...new Set([...document.body.querySelectorAll("*")].map((e) => e.localName))]`);
   check(tags2.every((t) => ALLOWED_TAGS.includes(t)), "admin actions render no markup");
 
+  // A device's exceptions on screen, with a reason typed, to check
+  // sign-out forgets them too.
+  await tabTo("devices");
+  await evaluate(`(() => { const sel = document.getElementById("org");
+    sel.value = [...sel.options].find((o) => o.textContent !== ${JSON.stringify(orgName)}).value;
+    sel.dispatchEvent(new Event("change")); return true; })()`);
+  await sleep(1500);
+  await evaluate(`document.querySelector("#agents tbody tr").click(); true`);
+  await sleep(1500);
+  await evaluate(`document.getElementById("ex-reason").value = "half-typed"; true`);
+  // (The device was revoked above, so no new exceptions can be added.)
+  check(await evaluate(`document.querySelectorAll("#exceptions tr td, #ex-check option").length > 0
+    && document.getElementById("ex-controls").hidden`), "revoked device: exceptions listed, none can be added");
+
   // A fresh enrollment URL on screen, to check sign-out forgets it.
   await tabTo("enrollment");
   await click("#enroll-create");
@@ -506,6 +557,9 @@ try {
     && ["set-agent-url"].every((id) => document.getElementById(id).value === "")
     && ["set-names", "set-default", "set-msg", "enroll-address"].every((id) => document.getElementById(id).textContent === "")
     && document.getElementById("set-save").hidden
+    && document.querySelectorAll("#exceptions tr td, #ex-check option").length === 0
+    && document.getElementById("ex-reason").value === ""
+    && document.getElementById("ex-controls").hidden
     && document.getElementById("tabbtn-policies").hidden`), "sign out clears the dashboard");
   const before = events.filter((e) => e.method === "Network.requestWillBeSent").length;
   await sleep(6000);
