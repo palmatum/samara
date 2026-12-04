@@ -71,7 +71,7 @@ re!(
     MRN,
     concat!(
         kw!(r"mrn|medical record(?: number| no\.?| #)?|patient id"),
-        r"(?P<v>[A-Z0-9][A-Z0-9-]{4,14})\b"
+        r"(?P<v>[A-Za-z0-9][A-Za-z0-9-]{4,})"
     )
 );
 re!(
@@ -97,7 +97,7 @@ re!(
 );
 re!(
     EMAIL,
-    r"\b(?P<v>[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24})\b"
+    r"\b(?P<v>[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b"
 );
 
 // --- Financial ---
@@ -132,7 +132,9 @@ re!(
 );
 re!(
     PRIVATE_KEY,
-    r"(?P<v>-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----)"
+    // The whole block to its END line; without one, the rest of the line
+    // (a key in one line of JSON or an .env file).
+    r"(?P<v>-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----(?:(?s:.*?)-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|[^\r\n]*))"
 );
 re!(
     GITHUB_TOKEN,
@@ -142,7 +144,7 @@ re!(
     GITLAB_TOKEN,
     r"\b(?P<v>glpat-[A-Za-z0-9_-]{20})(?:[^A-Za-z0-9_-]|$)"
 );
-re!(SLACK_TOKEN, r"\b(?P<v>xox[abposr]-[A-Za-z0-9-]{10,72})\b");
+re!(SLACK_TOKEN, r"\b(?P<v>xox[abposr]-[A-Za-z0-9-]{10,})");
 re!(
     SLACK_WEBHOOK,
     r"(?P<v>https://hooks\.slack\.com/services/T[A-Z0-9]{6,12}/B[A-Z0-9]{6,12}/[A-Za-z0-9]{24})"
@@ -151,7 +153,7 @@ re!(
     GOOGLE_API_KEY,
     r"\b(?P<v>AIza[0-9A-Za-z_-]{35})(?:[^0-9A-Za-z_-]|$)"
 );
-re!(STRIPE_KEY, r"\b(?P<v>(?:sk|rk)_live_[0-9A-Za-z]{24,99})\b");
+re!(STRIPE_KEY, r"\b(?P<v>(?:sk|rk)_live_[0-9A-Za-z]{24,})");
 re!(
     JWT,
     r"\b(?P<v>eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
@@ -159,11 +161,14 @@ re!(
 re!(AZURE_STORAGE_KEY, r"AccountKey=(?P<v>[A-Za-z0-9+/]{86}==)");
 re!(
     PASSWORD_ASSIGNMENT,
-    r#"(?i:\b(?:password|passwd|pwd)\b)\s*[:=]\s*["']?(?P<v>[^\s"']{8,64})"#
+    // The value runs to its closing quote, or to the end of the line (a
+    // passphrase can have spaces): masking too much is safe, too little
+    // shows part of it.
+    r#"(?i:\b(?:password|passwd|pwd|passphrase)\b)["']?\s*[:=]\s*(?P<v>"[^"\r\n]*"|'[^'\r\n]*'|["'][^\r\n]*|[^\s"'][^\r\n]*)"#
 );
 re!(
     CREDENTIAL_URL,
-    r"(?i:\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|ftp|sftp)://)[^\s:/@]{1,64}:(?P<v>[^\s@/]{3,128})@"
+    r"(?i:\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|ftp|sftp)://)[^\s:/@]+:(?P<v>[^\s@]+)@"
 );
 
 /// All built-in classifiers, addressable by id from policy rules.
@@ -351,7 +356,7 @@ pub static DETECTORS: &[Detector] = &[
         name: "Password in text (\"password = ...\")",
         category: Category::Secrets,
         regex: &PASSWORD_ASSIGNMENT,
-        validate: always,
+        validate: password_long_enough,
     },
     Detector {
         id: "credential_url",
@@ -372,6 +377,15 @@ fn digits(raw: &[u8]) -> Vec<u32> {
         .filter(|b| b.is_ascii_digit())
         .map(|b| u32::from(b - b'0'))
         .collect()
+}
+
+/// At least 4 characters besides quotes and spaces ("password: x" is
+/// usually a form label, not a password).
+fn password_long_enough(raw: &[u8]) -> bool {
+    raw.iter()
+        .filter(|b| !matches!(b, b'"' | b'\'') && !b.is_ascii_whitespace())
+        .count()
+        >= 4
 }
 
 fn has_digit(raw: &[u8]) -> bool {

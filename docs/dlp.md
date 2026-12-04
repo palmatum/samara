@@ -28,15 +28,23 @@ masked whole, never shown in part.
 
 - Identifiers keep their last 4 letters and digits when they have more
   than 8, so `123-45-6789` becomes `***-**-6789`. Shorter values are
-  fully masked: `01/02/1980` becomes `**/**/****`.
+  fully masked: `01/02/1980` becomes `**/**/****`. ASCII punctuation and
+  spaces are kept; every other character, in any script, is masked.
 - Secrets show only their length, such as `[secret, 23 chars]`. Any part
-  of a key or password helps guess it.
+  of a key or password helps guess it. A private key is masked from its
+  header to its `-----END` line, and a password to the end of its line.
 - A value matched by two classifiers is masked as a secret if either one
   is. A password that looks like an email address shows no tail.
+- Every built-in runs, even those a policy doesn't report, so their values
+  are masked in the samples of those it does.
+- A classifier counts at most 100,000 matches (the finding says it was
+  `capped`). Past 100,000 values in one file, no samples are kept at all.
 
 The words around a match are shown as they are, so a sample can show the
 label of a value ("Patient SSN ***-**-6789"). That is the point: it says
-what was found without showing it.
+what was found without showing it. The flip side: a sensitive value that
+no classifier recognises, sitting within 40 bytes of one that is, is shown
+as it is.
 
 ## Built-in classifiers
 
@@ -65,7 +73,7 @@ need a keyword just before the value (up to 4 separators such as `:`,
 | **Secrets** | | |
 | `aws_access_key` | AWS access key ID | |
 | `aws_secret_key` | 40-character key near "aws" and "secret" | |
-| `private_key` | PEM or PGP private key header | |
+| `private_key` | PEM or PGP private key | |
 | `github_token` | GitHub tokens (`ghp_` and others, fine-grained) | |
 | `gitlab_token` | GitLab personal access token | |
 | `slack_token` | Slack bot, user and app tokens | |
@@ -74,7 +82,7 @@ need a keyword just before the value (up to 4 separators such as `:`,
 | `stripe_key` | Stripe live secret or restricted key | |
 | `jwt` | JSON Web Token | |
 | `azure_storage_key` | Azure storage `AccountKey=` | |
-| `password_assignment` | `password = ...` and the like, 8-64 chars | |
+| `password_assignment` | `password = ...`, `passphrase: ...` and the like | at least 4 characters |
 | `credential_url` | Password in a database or service URL | |
 
 Categories map to frameworks: PHI/PII to HIPAA, financial to SOC 2, and
@@ -105,22 +113,30 @@ Before scanning, `extract::text` turns a file into text:
   and slides. Table cells and spreadsheet cells are kept apart by tabs, and
   paragraphs and rows by newlines, so a label and its value stay on one
   line. Files embedded in them are read too.
-- **Zip archives**: each entry, and zips inside zips, 2 levels deep.
+- **Zip archives**: each entry, and zips inside zips, 2 levels deep. A
+  zip with something in front of it (a self-extracting archive) is found
+  by its end record. Every Office part is read, document properties
+  included; XML attributes and comments are read too.
 - **UTF-16 text** with a byte-order mark, converted.
 - Anything else is scanned as it is.
 
 Files are untrusted, so extraction is bounded:
 
 - total text at most 32 MiB;
-- each entry read at most 16 MiB, so a zip bomb inflates no further;
-- at most 5,000 entries;
+- each entry read at most 16 MiB, and all entries together, at every
+  depth, inflate at most 128 MiB, so a zip bomb inflates no further;
+- an archive listing more than 10,000 entries isn't opened;
+- entries whose data overlaps an entry already read are skipped, so
+  thousands of entries pointing at one block cost one read;
 - only stored and deflated entries are read. Encrypted entries, and other
   compression methods, are skipped and counted;
+- XML that can't be parsed is scanned as it is from where parsing failed;
 - XML is read as a stream. No DTD is loaded, and only the five predefined
   entities and character references are expanded.
 
 When a limit cuts something off, the result says so (`truncated`), as it
-does for entries it couldn't read (`skipped`).
+does for an archive nested too deep to open, and for entries it couldn't
+read (`skipped`).
 
 ## Blind spots
 
@@ -129,10 +145,10 @@ does for entries it couldn't read (`skipped`).
   Their compressed text isn't seen.
 - Password-protected Office files and encrypted zip entries can't be read.
   They are counted as skipped, so a policy can treat them as unscannable.
-- Office document properties (title, author) and other non-text parts
-  aren't read.
 - A value split by formatting inside a Word run is joined. A value split
   across table cells or lines isn't.
+- A sensitive value no classifier matches is shown as it is in a nearby
+  sample (see above).
 - Keyword-anchored classifiers miss values without their keyword. That is
   the trade for fewer false positives.
 - Someone determined to get data out can encode or encrypt it first.

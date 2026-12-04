@@ -933,22 +933,37 @@ surveillance store.
   shorter ones are fully masked. Secrets show only their length. Values
   that overlap (one value matched by two classifiers) are masked as one, as
   a secret if either is a secret, so a password that looks like an email
-  address shows no tail. Samples are made printable (`display_safe`).
-  Residual: context words around a match are shown as they are.
-- **Organization classifiers are bounded** (`CustomDetector::new`): an id
+  address shows no tail. A private key is masked to its `-----END` line
+  and a password to the end of its line. Identifier masking keeps only
+  ASCII punctuation and spaces, so no script or combining mark leaks.
+  Every built-in runs for masking even when a policy doesn't report it.
+  Matches are capped at 100,000 per classifier (`capped`) and values at
+  100,000 per file, past which no sample is kept, so span memory is
+  bounded. Samples are made printable (`display_safe`). Residual: context
+  words around a match are shown as they are, including a sensitive value
+  no classifier recognises (organizations can add a classifier for it).
+- **Organization classifiers are bounded** (`CustomDetector::new`), and can
+  be marked secret so their values show only a length: an id
   of 1-64 `[a-z0-9_]` that isn't a built-in's, a pattern of 1-512 bytes
   compiled by the `regex` crate (linear-time matching, no backreferences)
   with a 1 MiB program limit, a 1 MiB lazy-DFA cache and nesting depth 32,
   and no pattern that matches empty text. At most 20 are used.
 - **Files are untrusted input to extraction** (`extract::text`). Office files
-  and zips are read only as stored or deflated entries; encrypted or
-  otherwise compressed ones are skipped and counted. Each entry is read at
-  most 16 MiB (a zip bomb inflates no further), at most 5,000 entries are
-  looked at, total text is capped at 32 MiB, and archives inside archives
-  are opened 2 deep. Office XML is read as a stream: no DTD, and no entity
-  beyond the five predefined ones and character references is expanded
-  (no XXE). Anything cut off by a limit is flagged `truncated`. Blind spots
-  are listed in docs/dlp.md.
+  and zips (found by their end record, so a prefixed zip is too) are read
+  only as stored or deflated entries; encrypted or otherwise compressed
+  ones are skipped and counted. Each entry is read at most 16 MiB, and all
+  entries at every depth inflate at most 128 MiB together. An archive is
+  not opened if its end record lists more than 10,000 entries (zip64
+  counts included), so its central directory is never loaded whole.
+  Entries whose data overlaps one already read are skipped, so overlapping
+  entries can't multiply work. Total text is capped at 32 MiB (UTF-16 is
+  decoded only within it), and archives inside archives are opened 2 deep.
+  Every entry is read, so nothing in an Office file goes unscanned; XML is
+  read as a stream: no DTD, and no entity beyond the five predefined ones
+  and character references is expanded (no XXE). Attributes and comments
+  are read too, and malformed XML is scanned raw from where parsing failed.
+  Anything a limit stops, including an archive nested too deep, is flagged
+  `truncated`. Blind spots are listed in docs/dlp.md.
 - The DLP engine has no I/O and is platform-independent, which makes it easy
   to test and fuzz.
 - **Agent reports are untrusted input.** Posture reports
@@ -1012,8 +1027,12 @@ surveillance store.
 
 **Tests:** `samara-dlp` unit tests (every built-in finds its data and not
 a near miss; samples mask every value in view, whole, and a value that is
-also a secret as one; custom classifiers bounded; Office text and XML
-entities; zip bombs, entry and depth limits; unreadable entries skipped),
+also a secret as one; long, spaced and multi-line values masked whole;
+custom classifiers bounded, secret and masking any script; unreported
+built-ins still mask; match and value caps; Office text, attributes,
+comments and XML entities; zip bombs, shared-data entries, the inflate
+budget across entries and depth, entry and depth limits flagged, prefixed
+zips, malformed XML; unreadable entries skipped),
 `posture::tests`, and
 `samara-e2e/tests/posture.rs` (`malformed_reports_are_dropped_alone_and_do_not_replace_good_posture`,
 `hostile_text_and_enums_are_neutralised`), `samara-e2e/tests/compliance.rs`

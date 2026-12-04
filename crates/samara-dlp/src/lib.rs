@@ -51,11 +51,19 @@ const CONTEXT: usize = 40;
 pub const MAX_CUSTOM_PATTERN: usize = 512;
 pub const MAX_CUSTOM: usize = 20;
 
+/// Matches counted per classifier; past this, counting stops
+/// ([`Finding::capped`]).
+pub const MAX_MATCHES: u32 = 100_000;
+/// Values kept for masking samples, across all classifiers. Past this the
+/// masking of samples can't be guaranteed, so no samples are given.
+pub const MAX_VALUES: usize = 100_000;
+
 /// An organization's own classifier: a regular expression from policy.
 #[derive(Debug, Clone)]
 pub struct CustomDetector {
     id: String,
     name: String,
+    secret: bool,
     regex: Regex,
 }
 
@@ -64,7 +72,8 @@ impl CustomDetector {
     /// [`MAX_CUSTOM_PATTERN`] bytes, a small compiled size, shallow nesting,
     /// and they must not match empty text (which would match everywhere).
     /// A `v` group, if present, marks the value to mask; else the match.
-    pub fn new(id: &str, name: &str, pattern: &str) -> Result<Self, String> {
+    /// A `secret` classifier's values are masked as secrets (length only).
+    pub fn new(id: &str, name: &str, pattern: &str, secret: bool) -> Result<Self, String> {
         if id.is_empty()
             || id.len() > 64
             || !id
@@ -97,6 +106,7 @@ impl CustomDetector {
         Ok(Self {
             id: id.into(),
             name: name.chars().take(100).collect(),
+            secret,
             regex,
         })
     }
@@ -108,6 +118,10 @@ impl CustomDetector {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    pub fn secret(&self) -> bool {
+        self.secret
+    }
 }
 
 /// What one classifier found in some text.
@@ -115,8 +129,12 @@ impl CustomDetector {
 pub struct Finding {
     pub detector: String,
     pub category: Category,
+    /// Matches, up to [`MAX_MATCHES`].
     pub count: u32,
+    /// Counting stopped at [`MAX_MATCHES`]: there are at least that many.
+    pub capped: bool,
     /// Up to [`MAX_SAMPLES`] redacted samples: the match in context, masked.
+    /// Empty when the text has more than [`MAX_VALUES`] values in all.
     pub samples: Vec<String>,
 }
 
@@ -130,6 +148,9 @@ pub struct Engine {
 struct Classifier<'a> {
     id: &'a str,
     category: Category,
+    secret: bool,
+    /// Reported; else run only so its values are masked in samples.
+    report: bool,
     regex: &'a Regex,
     validate: fn(&[u8]) -> bool,
 }
@@ -172,20 +193,32 @@ impl Engine {
         self.builtin.is_empty() && self.custom.is_empty()
     }
 
+    /// The chosen classifiers, then every other built-in: those aren't
+    /// reported, but their values are still masked in samples, so a policy
+    /// that looks only for PHI can't show a key next to a match.
     fn classifiers(&self) -> impl Iterator<Item = Classifier<'_>> {
-        let builtin = self.builtin.iter().map(|d| Classifier {
+        let builtin = |d: &'static Detector, report| Classifier {
             id: d.id,
             category: d.category,
+            secret: d.category == Category::Secrets,
+            report,
             regex: d.regex,
             validate: d.validate,
-        });
+        };
+        let chosen = self.builtin.iter().map(move |d| builtin(d, true));
         let custom = self.custom.iter().map(|c| Classifier {
             id: &c.id,
             category: Category::Custom,
+            secret: c.secret,
+            report: true,
             regex: &c.regex,
             validate: |_| true,
         });
-        builtin.chain(custom)
+        let others = DETECTORS
+            .iter()
+            .filter(|d| !self.builtin.iter().any(|c| c.id == d.id))
+            .map(move |d| builtin(d, false));
+        chosen.chain(custom).chain(others)
     }
 
     /// Scan `text`: one [`Finding`] per classifier that matched, in
@@ -199,7 +232,8 @@ impl Engine {
         }
         let mut hits: Vec<Hits> = vec![];
         // Every value found, to mask any that show up in another's sample.
-        let mut spans: Vec<(usize, usize, Category)> = vec![];
+        let mut spans: Vec<(usize, usize, bool)> = vec![];
+        let mut too_many = false;
         for c in self.classifiers() {
             let mut h = Hits {
                 id: c.id,
@@ -214,13 +248,20 @@ impl Engine {
                 if m.is_empty() || !(c.validate)(m.as_bytes()) {
                     continue;
                 }
-                h.count = h.count.saturating_add(1);
+                if spans.len() < MAX_VALUES {
+                    spans.push((m.start(), m.end(), c.secret));
+                } else {
+                    too_many = true;
+                }
+                h.count += 1;
                 if h.first.len() < MAX_SAMPLES {
                     h.first.push((m.start(), m.end()));
                 }
-                spans.push((m.start(), m.end(), c.category));
+                if h.count >= MAX_MATCHES {
+                    break;
+                }
             }
-            if h.count > 0 {
+            if c.report && h.count > 0 {
                 hits.push(h);
             }
         }
@@ -230,11 +271,15 @@ impl Engine {
                 detector: h.id.to_string(),
                 category: h.category,
                 count: h.count,
-                samples: h
-                    .first
-                    .iter()
-                    .map(|&(s, e)| sample(text, s, e, &spans))
-                    .collect(),
+                capped: h.count >= MAX_MATCHES,
+                samples: if too_many {
+                    vec![]
+                } else {
+                    h.first
+                        .iter()
+                        .map(|&(s, e)| sample(text, s, e, &spans))
+                        .collect()
+                },
             })
             .collect()
     }
@@ -244,18 +289,16 @@ impl Engine {
 /// matched by two classifiers, or two values sharing text) become one span,
 /// masked as a secret if any of them is one, so a sample never shows part
 /// of a secret under a weaker classifier's masking.
-fn merge(mut spans: Vec<(usize, usize, Category)>) -> Vec<(usize, usize, Category)> {
+fn merge(mut spans: Vec<(usize, usize, bool)>) -> Vec<(usize, usize, bool)> {
     spans.sort_unstable();
-    let mut out: Vec<(usize, usize, Category)> = Vec::with_capacity(spans.len());
-    for (s, e, c) in spans {
+    let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(spans.len());
+    for (s, e, secret) in spans {
         match out.last_mut() {
             Some(last) if s < last.1 => {
                 last.1 = last.1.max(e);
-                if c == Category::Secrets {
-                    last.2 = c;
-                }
+                last.2 |= secret;
             }
-            _ => out.push((s, e, c)),
+            _ => out.push((s, e, secret)),
         }
     }
     out
@@ -263,7 +306,7 @@ fn merge(mut spans: Vec<(usize, usize, Category)>) -> Vec<(usize, usize, Categor
 
 /// The match at `start..end` with up to [`CONTEXT`] bytes either side on
 /// its line, every found value in view masked, made printable.
-fn sample(text: &[u8], start: usize, end: usize, spans: &[(usize, usize, Category)]) -> String {
+fn sample(text: &[u8], start: usize, end: usize, spans: &[(usize, usize, bool)]) -> String {
     let line_start = text[..start]
         .iter()
         .rposition(|&b| b == b'\n')
@@ -289,9 +332,9 @@ fn sample(text: &[u8], start: usize, end: usize, spans: &[(usize, usize, Categor
     }
     let mut i = from;
     // Spans are disjoint and sorted, and none crosses `from` or `to`.
-    for &(s, e, category) in spans.iter().filter(|(s, e, _)| *e > from && *s < to) {
+    for &(s, e, secret) in spans.iter().filter(|(s, e, _)| *e > from && *s < to) {
         out.extend(&text[i..s]);
-        out.extend(redact(&text[s..e], category).as_bytes());
+        out.extend(mask(&text[s..e], secret).as_bytes());
         i = e;
     }
     if i < to {
@@ -309,25 +352,31 @@ fn sample(text: &[u8], start: usize, end: usize, spans: &[(usize, usize, Categor
     samara_common::display_safe(&printable, MAX_SAMPLE_CHARS)
 }
 
-/// Mask a value. Identifiers keep their last 4 letters and digits when
-/// they have more than 8 (`***-**-6789`); shorter ones keep none. Secrets
-/// show only their length: any part of a password or random key helps
-/// guess it, and the classifier already names the kind.
+/// Mask a value as its category is masked in samples.
 pub fn redact(raw: &[u8], category: Category) -> String {
+    mask(raw, category == Category::Secrets)
+}
+
+/// Secrets show only their length: any part of a password or random key
+/// helps guess it, and the classifier already names the kind. Otherwise
+/// only ASCII punctuation and spaces are kept (the format, `***-**-6789`),
+/// and the last 4 other characters when there are more than 8.
+fn mask(raw: &[u8], secret: bool) -> String {
     let s = String::from_utf8_lossy(raw);
-    if category == Category::Secrets {
+    if secret {
         return format!("[secret, {} chars]", s.chars().count());
     }
-    let total = s.chars().filter(|c| c.is_alphanumeric()).count();
+    let shown = |c: char| c.is_ascii_punctuation() || c == ' ';
+    let total = s.chars().filter(|&c| !shown(c)).count();
     let keep = if total > 8 { 4 } else { 0 };
     let mut seen = 0;
     s.chars()
         .map(|c| {
-            if c.is_alphanumeric() {
+            if shown(c) {
+                c
+            } else {
                 seen += 1;
                 if seen > total - keep { c } else { '*' }
-            } else {
-                c
             }
         })
         .collect()

@@ -182,7 +182,7 @@ fn cases() -> Vec<(&'static str, String, String, String)> {
             "password_assignment",
             "password = Tr0ub4dor&3x".into(),
             "Tr0ub4dor&3x",
-            "password = short".into(),
+            "password: x".into(),
         ),
         c(
             "credential_url",
@@ -286,7 +286,7 @@ fn samples_stay_on_the_line_and_are_bounded() {
     let many = rep("SSN 123-45-6789 ", 5);
     let ssn = find(&scan(&many), "us_ssn").unwrap().clone();
     assert_eq!((ssn.count, ssn.samples.len()), (5, MAX_SAMPLES));
-    let x = CustomDetector::new("long", "Long", "X+").unwrap();
+    let x = CustomDetector::new("long", "Long", "X+", false).unwrap();
     let (e, _) = Engine::new([], vec![x]);
     let f = e.scan(rep("X", 10_000).as_bytes());
     assert!(f[0].samples[0].chars().count() <= MAX_SAMPLE_CHARS);
@@ -294,7 +294,7 @@ fn samples_stay_on_the_line_and_are_bounded() {
 
 #[test]
 fn custom_classifiers_are_bounded() {
-    let ok = CustomDetector::new("employee_id", "Employee ID", r"EMP-(?P<v>\d{6})").unwrap();
+    let ok = CustomDetector::new("employee_id", "Employee ID", r"EMP-(?P<v>\d{6})", false).unwrap();
     assert_eq!(ok.name(), "Employee ID");
     let (e, unknown) = Engine::new(["us_ssn", "us_ssn", "nope"], vec![ok]);
     assert_eq!(unknown, ["nope"]);
@@ -304,7 +304,7 @@ fn custom_classifiers_are_bounded() {
     assert_eq!(f[1].category, Category::Custom);
     assert_eq!(f[1].samples, ["badge EMP-****** SSN ***-**-6789"]);
 
-    let err = |id: &str, p: &str| CustomDetector::new(id, "x", p).unwrap_err();
+    let err = |id: &str, p: &str| CustomDetector::new(id, "x", p, false).unwrap_err();
     assert!(err("a", &rep("a", MAX_CUSTOM_PATTERN + 1)).contains("bytes"));
     assert!(err("a", "").contains("bytes"));
     assert!(err("a", "(").contains("not a valid"));
@@ -312,15 +312,15 @@ fn custom_classifiers_are_bounded() {
     // Bounded below the regex crate's own default (which would allow it).
     assert!(err("a", r"\w{64}").contains("too complex"));
     assert!(regex::bytes::Regex::new(r"\w{64}").is_ok());
-    assert!(CustomDetector::new("a", "x", r"\w{20}").is_ok());
+    assert!(CustomDetector::new("a", "x", r"\w{20}", false).is_ok());
     assert!(err("us_ssn", "x").contains("built-in"));
     assert!(err("Bad-Id", "x").contains("id must"));
     assert!(err(&rep("a", 65), "x").contains("id must"));
     let nested = format!("{}a{}", rep("(", 40), rep(")", 40));
-    assert!(CustomDetector::new("a", "x", &nested).is_err());
+    assert!(CustomDetector::new("a", "x", &nested, false).is_err());
 
     let custom: Vec<_> = (0..MAX_CUSTOM + 10)
-        .map(|i| CustomDetector::new(&format!("c{i}"), "x", &format!("q{i}z")).unwrap())
+        .map(|i| CustomDetector::new(&format!("c{i}"), "x", &format!("q{i}z"), false).unwrap())
         .collect();
     let text: String = (0..MAX_CUSTOM + 10).map(|i| format!("q{i}z ")).collect();
     let (e, _) = Engine::new([], custom);
@@ -371,7 +371,7 @@ fn office_text_is_extracted_with_cells_and_paragraphs_apart() {
     let x = extract::text(&doc, Limits::default());
     assert_eq!(x.kind, Kind::Office);
     assert!(
-        x.text.starts_with(b"SSN\t123-45-6789\nnext\n"),
+        has(&x.text, b"\nSSN\t123-45-6789\nnext\n"),
         "{:?}",
         String::from_utf8_lossy(&x.text)
     );
@@ -398,7 +398,7 @@ fn xml_entities_beyond_the_predefined_are_not_expanded() {
     let d = docx(dtd);
     let x = extract::text(&d, Limits::default());
     assert!(
-        x.text.starts_with(b"SSN \n"),
+        has(&x.text, b"\nSSN \n"),
         "{:?}",
         String::from_utf8_lossy(&x.text)
     );
@@ -406,7 +406,7 @@ fn xml_entities_beyond_the_predefined_are_not_expanded() {
     let d = docx(&refs);
     let x = extract::text(&d, Limits::default());
     assert!(
-        x.text.starts_with(b"SSN 123-45-6789 <ok> &"),
+        has(&x.text, b"SSN 123-45-6789 <ok> &"),
         "{:?}",
         String::from_utf8_lossy(&x.text)
     );
@@ -520,4 +520,193 @@ fn plain_text_utf16_and_fakes() {
         },
     );
     assert!(x.truncated && x.text.len() <= 5);
+}
+
+fn has(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+// --- From the security review ---
+
+fn samples(f: &[Finding]) -> String {
+    f.iter()
+        .flat_map(|x| x.samples.clone())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+#[test]
+fn long_and_spaced_values_are_masked_whole() {
+    let cases = [
+        format!("password = {}TAIL99", rep("A", 64)),
+        "password: 'Tr0ub4dor&3 extra TAIL99 words'".to_string(),
+        "password: correct horse TAIL99 staple".to_string(),
+        r#"{"password": "Tr0ub4dor TAIL99", "user": "x"}"#.to_string(),
+        "user alice@example.com password=TAIL99".to_string(),
+        format!("token {}-{}-{}TAIL99", "xoxp", "1234567890", rep("1", 60)),
+        "MRN: 1234-5678-9012-3456-TAIL99".to_string(),
+        format!("mail {}TAIL99@example.com", rep("a", 70)),
+        format!("postgres://app:{}TAIL99@db/x", rep("p", 130)),
+        format!("{}_{}_{}TAIL99", "sk", "live", rep("a1", 60)),
+    ];
+    for text in &cases {
+        let f = scan(text);
+        assert!(!f.is_empty(), "nothing found in {text}");
+        let s = samples(&f);
+        assert!(!s.contains("TAIL99"), "{text} -> {s}");
+    }
+}
+
+#[test]
+fn a_private_key_is_masked_to_its_end() {
+    let body = format!(
+        "{}{}",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "BKcwggSjAgEAAoIBAQC7"
+    );
+    let header = format!("-----BEGIN {}-----", "PRIVATE KEY");
+    let footer = format!("-----END {}-----", "PRIVATE KEY");
+    // One line of JSON, with escaped newlines.
+    let json = format!(r#"{{"private_key": "{header}\n{body}\n{footer}\n", "x": 1}}"#);
+    // And with no END at all.
+    let cut = format!(r#"{{"private_key": "{header}\n{body}"#);
+    // A PEM file, and another value next to it.
+    let pem = format!("{header}\n{body}\n{body}\n{footer}\nSSN 123-45-6789");
+    for text in [&json, &cut, &pem] {
+        let f = scan(text);
+        assert!(find(&f, "private_key").is_some(), "{text}");
+        let s = samples(&f);
+        assert!(!s.contains("MIIEvQ") && !s.contains("BKcwgg"), "{s}");
+    }
+}
+
+#[test]
+fn custom_classifiers_can_be_secret_and_mask_any_script() {
+    let key =
+        CustomDetector::new("internal_key", "Internal key", r"IK-[A-Za-z0-9]{24}", true).unwrap();
+    assert!(key.secret());
+    let (e, _) = Engine::new([], vec![key]);
+    let f = e.scan(format!("key IK-{}WXYZ", rep("a", 20)).as_bytes());
+    assert_eq!(f[0].samples, ["key [secret, 27 chars]"]);
+    // Identifiers keep only ASCII punctuation and spaces, and a tail.
+    assert_eq!(redact("नाम्क".as_bytes(), Category::Custom), "*****");
+    assert_eq!(redact("डॉक्टर".as_bytes(), Category::Custom), "******");
+}
+
+#[test]
+fn classifiers_a_policy_leaves_out_still_mask_their_values() {
+    let key = format!("{}{}", "AKIA", "ABCDEFGHIJKLMNOP");
+    let (e, _) = Engine::new(["email_address"], vec![]);
+    let f = e.scan(format!("alice@example.com {key}").as_bytes());
+    assert_eq!(f.len(), 1, "only what the policy asked for is reported");
+    assert!(!f[0].samples[0].contains("ABCDEFGH"), "{}", f[0].samples[0]);
+}
+
+#[test]
+fn matches_and_values_are_capped() {
+    let a = CustomDetector::new("a", "a", "a", false).unwrap();
+    let b = CustomDetector::new("b", "b", "b", false).unwrap();
+    let text = rep("a b ", MAX_MATCHES as usize + 10);
+    let (e, _) = Engine::new([], vec![a.clone()]);
+    let f = e.scan(text.as_bytes());
+    assert_eq!((f[0].count, f[0].capped), (MAX_MATCHES, true));
+    assert_eq!(f[0].samples.len(), MAX_SAMPLES);
+    // Too many values to mask them all: no samples at all.
+    let (e, _) = Engine::new([], vec![a, b]);
+    let f = e.scan(text.as_bytes());
+    assert!(f.iter().all(|x| x.samples.is_empty()));
+}
+
+/// A zip whose central directory lists the same entry twice.
+fn zip_with_shared_data(data: &[u8]) -> Vec<u8> {
+    let z = zip(&[("a.txt", data, true)]);
+    let cd = z.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let eocd = z.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+    let rec = &z[cd..eocd];
+    let mut twin = rec.to_vec();
+    twin[46] = b'b';
+    let mut out = z[..eocd].to_vec();
+    out.extend(&twin);
+    let mut end = z[eocd..].to_vec();
+    end[8..10].copy_from_slice(&2u16.to_le_bytes());
+    end[10..12].copy_from_slice(&2u16.to_le_bytes());
+    end[12..16].copy_from_slice(&((rec.len() * 2) as u32).to_le_bytes());
+    out.extend(end);
+    out
+}
+
+#[test]
+fn entries_sharing_data_are_read_once() {
+    let z = zip_with_shared_data(b"SSN 123-45-6789");
+    let x = extract::text(&z, Limits::default());
+    assert_eq!((x.kind, x.skipped), (Kind::Zip, 1));
+    assert_eq!(
+        find(&Engine::all().scan(&x.text), "us_ssn").unwrap().count,
+        1
+    );
+}
+
+#[test]
+fn inflating_is_bounded_across_entries_and_depth() {
+    let zeros = vec![b'0'; 1 << 20];
+    let names: Vec<String> = (0..8).map(|i| format!("{i}.bin")).collect();
+    let entries: Vec<(&str, &[u8], bool)> = names
+        .iter()
+        .map(|n| (n.as_str(), &zeros[..], true))
+        .collect();
+    let inner = zip(&entries);
+    let outer = zip(&[("1.zip", &inner, false), ("2.zip", &inner, false)]);
+    let limits = Limits {
+        max_inflated: 3 << 20,
+        ..Limits::default()
+    };
+    let x = extract::text(&outer, limits);
+    assert!(x.truncated && x.text.len() <= 3 << 20, "{}", x.text.len());
+}
+
+#[test]
+fn nothing_in_an_archive_goes_unread_unflagged() {
+    // Not an Office part name, in a zip that looks like Office.
+    let z = zip(&[
+        ("[Content_Types].xml", b"<Types/>", true),
+        ("a.txt", b"SSN 123-45-6789", true),
+    ]);
+    assert!(ssn_in(&z, Limits::default()));
+    let custom = zip(&[
+        ("[Content_Types].xml", b"<Types/>", true),
+        (
+            "word/main.xml",
+            para("<w:p><w:r><w:t>SSN 123-45-6789</w:t></w:r></w:p>").as_bytes(),
+            true,
+        ),
+    ]);
+    assert!(ssn_in(&custom, Limits::default()));
+    // Attributes, comments and deleted text.
+    for xml in [
+        para(r#"<w:p w:descr="SSN 123-45-6789"/>"#),
+        para("<!-- SSN 123-45-6789 --><w:p/>"),
+        para("<w:p><w:del><w:r><w:delText>SSN 123-45-6789</w:delText></w:r></w:del></w:p>"),
+        // Malformed before the value: the rest is read as it is.
+        para("<w:p><w:t>ok</w:t></w:p><!-- unclosed SSN 123-45-6789"),
+    ] {
+        assert!(ssn_in(&docx(&xml), Limits::default()), "{xml}");
+    }
+    // A zip with data in front of it (a self-extractor) is still opened.
+    let mut sfx = b"MZ stub".to_vec();
+    sfx.extend(zip(&[("a.txt", b"SSN 123-45-6789 SSN 123-45-6789", true)]));
+    assert!(ssn_in(&sfx, Limits::default()));
+    // Too deep or too many entries to open: flagged.
+    let inner = zip(&[("c.txt", b"SSN 123-45-6789", true)]);
+    let deep = zip(&[("m.zip", &zip(&[("i.zip", &inner, false)]), false)]);
+    assert!(extract::text(&deep, Limits::default()).truncated);
+    let many = zip(&[("a", b"x", false), ("b", b"y", false)]);
+    assert!(
+        extract::text(
+            &many,
+            Limits {
+                max_entries: 1,
+                ..Limits::default()
+            }
+        )
+        .truncated
+    );
 }
