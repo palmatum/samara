@@ -48,7 +48,10 @@ pub async fn run(store: Store) -> Result<()> {
     tokio::spawn(dlp::watch::run(
         tx.clone(),
         scanner_rx,
-        dlp::watch::Removable::default(),
+        (
+            dlp::watch::Removable::default(),
+            dlp::watch::CloudSync::default(),
+        ),
     ));
     let (posture_interval, posture_interval_rx) = watch::channel(0u32);
     let outbox = posture::Outbox::default();

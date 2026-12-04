@@ -45,16 +45,72 @@ pub const MAX_SEEN: usize = 100_000;
 /// Files handed to the scan worker and not yet taken; the rest wait.
 const SCAN_QUEUE: usize = 64;
 
-/// A volume to watch, and the channel files written to it leave by.
+/// A folder to watch, and the channel files written to it leave by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     pub path: PathBuf,
+    /// The trusted directory paths into the folder are walked from (see
+    /// [`super::Place`]).
+    pub anchor: PathBuf,
     pub channel: &'static str,
 }
 
-/// Where the volumes to watch come from.
+impl Root {
+    /// A folder walked from itself, like a drive's mount point.
+    pub fn at(path: PathBuf, channel: &'static str) -> Self {
+        Self {
+            anchor: path.clone(),
+            path,
+            channel,
+        }
+    }
+}
+
+/// Where the folders to watch come from.
 pub trait Discover: Send {
     fn roots(&mut self) -> impl Future<Output = Vec<Root>> + Send;
+}
+
+/// Both sources' folders.
+impl<A: Discover, B: Discover> Discover for (A, B) {
+    async fn roots(&mut self) -> Vec<Root> {
+        let mut all = self.0.roots().await;
+        all.extend(self.1.roots().await);
+        all
+    }
+}
+
+/// Cloud-sync folders in users' homes, as the cloud-sync channel.
+pub struct CloudSync {
+    homes: Option<PathBuf>,
+}
+
+impl Default for CloudSync {
+    fn default() -> Self {
+        Self {
+            homes: super::cloud::homes(),
+        }
+    }
+}
+
+impl Discover for CloudSync {
+    async fn roots(&mut self) -> Vec<Root> {
+        let Some(homes) = self.homes.clone() else {
+            return vec![];
+        };
+        tokio::task::spawn_blocking(move || {
+            super::cloud::folders(&homes)
+                .into_iter()
+                .map(|path| Root {
+                    path,
+                    anchor: homes.clone(),
+                    channel: super::CLOUD_SYNC,
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
 }
 
 /// Removable drives, as the USB channel.
@@ -66,10 +122,7 @@ impl Discover for Removable {
         volumes::removable(&mut self.0)
             .await
             .into_iter()
-            .map(|path| Root {
-                path,
-                channel: super::USB,
-            })
+            .map(|path| Root::at(path, super::USB))
             .collect()
     }
 }
@@ -90,6 +143,10 @@ fn ignored(root: &Path, path: &Path) -> bool {
             ".TemporaryItems",
             "System Volume Information",
             "$RECYCLE.BIN",
+            // Sync clients' own caches and transfers in progress.
+            ".dropbox.cache",
+            ".tmp.drivedownload",
+            ".tmp.driveupload",
         ]
         .iter()
         .any(|n| first.eq_ignore_ascii_case(n))
@@ -101,7 +158,11 @@ fn ignored(root: &Path, path: &Path) -> bool {
         .file_name()
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
-    name.starts_with("._") || name.starts_with("~$") || name == ".DS_Store"
+    name.starts_with("._")
+        || name.starts_with("~$")
+        || [".DS_Store", ".dropbox", "desktop.ini", "Icon\r"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n))
 }
 
 /// Watch what `discover` finds while the policy covers it, and report what
@@ -112,10 +173,9 @@ pub async fn run(
     mut discover: impl Discover,
 ) {
     let (tx, mut written) = mpsc::channel::<PathBuf>(MAX_PENDING);
-    let missed = Arc::new(AtomicU64::new(0));
     let (jobs, jobs_rx) = mpsc::channel::<Job>(SCAN_QUEUE);
     let worker = tokio::spawn(scan(sink.clone(), scanner.clone(), jobs_rx));
-    let mut watchers: HashMap<PathBuf, (notify::RecommendedWatcher, &'static str)> = HashMap::new();
+    let mut watchers: HashMap<PathBuf, Watched> = HashMap::new();
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -124,7 +184,10 @@ pub async fn run(
         tokio::select! {
             p = written.recv() => {
                 let Some(p) = p else { break };
-                if !queue_file(&mut pending, p, Instant::now()) {
+                let owner = owner(&watchers, &p).map(|w| w.missed.clone());
+                if !queue_file(&mut pending, p, Instant::now())
+                    && let Some(missed) = owner
+                {
                     missed.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -143,10 +206,17 @@ pub async fn run(
                     next_discover = now + DISCOVER_EVERY;
                     let current = scanner.borrow().clone();
                     let want = wanted(discover.roots().await, &current);
-                    watchers.retain(|path, _| {
-                        let keep = want.iter().any(|r| &r.path == path);
+                    // What went unscanned in folders about to be dropped is
+                    // still reported.
+                    for ev in gaps(&watchers) {
+                        if sink.send(ev).await.is_err() {
+                            return;
+                        }
+                    }
+                    watchers.retain(|path, w| {
+                        let keep = want.contains(&w.root);
                         if !keep {
-                            info!(volume = %path.display(), "no longer watching for DLP");
+                            info!(folder = %path.display(), "no longer watching for DLP");
                         }
                         keep
                     });
@@ -154,19 +224,13 @@ pub async fn run(
                         if watchers.contains_key(&r.path) {
                             continue;
                         }
+                        let missed = Arc::new(AtomicU64::new(0));
                         match start(&r.path, tx.clone(), missed.clone()) {
-                            Ok(w) => {
-                                info!(volume = %r.path.display(), channel = r.channel, "watching for DLP");
-                                watchers.insert(r.path, (w, r.channel));
+                            Ok(watcher) => {
+                                info!(folder = %r.path.display(), channel = r.channel, "watching for DLP");
+                                watchers.insert(r.path.clone(), Watched { _watcher: watcher, root: r, missed });
                             }
-                            Err(e) => warn!(volume = %r.path.display(), "can't watch for DLP: {e}"),
-                        }
-                    }
-                    let n = missed.swap(0, Ordering::Relaxed);
-                    if n > 0 {
-                        warn!(files = n, "files written to watched volumes weren't scanned");
-                        if sink.send(gap(&watchers, n)).await.is_err() {
-                            break;
+                            Err(e) => warn!(folder = %r.path.display(), "can't watch for DLP: {e}"),
                         }
                     }
                 }
@@ -176,20 +240,15 @@ pub async fn run(
                     .map(|(p, _)| p.clone())
                     .collect();
                 for path in due {
-                    let Some((root, channel)) = watchers
-                        .iter()
-                        .filter(|(r, _)| path.starts_with(r))
-                        .max_by_key(|(r, _)| r.as_os_str().len())
-                        .map(|(r, (_, c))| (r.clone(), *c))
-                    else {
+                    let Some(root) = owner(&watchers, &path).map(|w| w.root.clone()) else {
                         pending.remove(&path);
                         continue;
                     };
-                    if ignored(&root, &path) {
+                    if ignored(&root.path, &path) {
                         pending.remove(&path);
                         continue;
                     }
-                    match jobs.try_send(Job { root, path: path.clone(), channel }) {
+                    match jobs.try_send(Job { root, path: path.clone() }) {
                         Ok(()) => {
                             pending.remove(&path);
                         }
@@ -204,6 +263,23 @@ pub async fn run(
     worker.abort();
 }
 
+/// A folder being watched, and the files written there that weren't
+/// scanned since last reported.
+struct Watched {
+    _watcher: notify::RecommendedWatcher,
+    root: Root,
+    missed: Arc<AtomicU64>,
+}
+
+/// The watched folder `path` is in (the innermost, if they nest).
+fn owner<'a>(watchers: &'a HashMap<PathBuf, Watched>, path: &Path) -> Option<&'a Watched> {
+    watchers
+        .iter()
+        .filter(|(r, _)| path.starts_with(r))
+        .max_by_key(|(r, _)| r.as_os_str().len())
+        .map(|(_, w)| w)
+}
+
 /// The volumes found that a policy rule covers: only those are watched.
 fn wanted(found: Vec<Root>, scanner: &Scanner) -> Vec<Root> {
     found
@@ -212,30 +288,45 @@ fn wanted(found: Vec<Root>, scanner: &Scanner) -> Vec<Root> {
         .collect()
 }
 
-/// A file to scan, inside a watched volume.
+/// A file to scan, inside a watched folder.
 struct Job {
-    root: PathBuf,
+    root: Root,
     path: PathBuf,
-    channel: &'static str,
 }
 
-/// The report of `n` files written to the watched volumes and not scanned.
-fn gap(watchers: &HashMap<PathBuf, (notify::RecommendedWatcher, &'static str)>, n: u64) -> Event {
-    let mut volumes: Vec<String> = watchers.keys().map(|p| p.display().to_string()).collect();
-    volumes.sort();
-    let channel = watchers.values().next().map_or(super::USB, |(_, c)| *c);
-    Event {
-        id: uuid::Uuid::new_v4().to_string(),
-        timestamp_ms: samara_common::now_ms(),
-        severity: Severity::Medium as i32,
-        kind: Some(event::Kind::DlpViolation(DlpViolation {
-            channel: channel.to_string(),
-            resource: volumes.join(", "),
-            action_taken: Action::Audit as i32,
-            unscanned: n,
-            ..Default::default()
-        })),
+/// Reports of the files written to watched folders and not scanned since
+/// the last: one per channel, naming the folders.
+fn gaps(watchers: &HashMap<PathBuf, Watched>) -> Vec<Event> {
+    let mut by_channel: HashMap<&'static str, (u64, Vec<String>)> = HashMap::new();
+    for (path, w) in watchers {
+        let n = w.missed.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            let e = by_channel.entry(w.root.channel).or_default();
+            e.0 += n;
+            e.1.push(path.display().to_string());
+        }
     }
+    let mut out = vec![];
+    for (channel, (n, mut folders)) in by_channel {
+        folders.sort();
+        warn!(
+            files = n,
+            channel, "files written to watched folders weren't scanned"
+        );
+        out.push(Event {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp_ms: samara_common::now_ms(),
+            severity: Severity::Medium as i32,
+            kind: Some(event::Kind::DlpViolation(DlpViolation {
+                channel: channel.to_string(),
+                resource: folders.join(", "),
+                action_taken: Action::Audit as i32,
+                unscanned: n,
+                ..Default::default()
+            })),
+        });
+    }
+    out
 }
 
 /// Scan the files handed over, each once per size and modification time,
@@ -246,17 +337,17 @@ async fn scan(
     mut jobs: mpsc::Receiver<Job>,
 ) {
     let mut seen: HashMap<PathBuf, (u64, Option<SystemTime>)> = HashMap::new();
-    while let Some(Job {
-        root,
-        path,
-        channel,
-    }) = jobs.recv().await
-    {
+    while let Some(Job { root, path }) = jobs.recv().await {
+        let channel = root.channel;
         let p = path.clone();
         // Opened without following links (`open_inside`); what's opened is
         // what's checked and scanned.
         let opened = tokio::task::spawn_blocking(move || {
-            let (file, size) = super::open_inside(&root, &p)?;
+            let place = super::Place {
+                anchor: &root.anchor,
+                root: &root.path,
+            };
+            let (file, size) = super::open_inside(place, &p)?;
             let modified = file.metadata().ok().and_then(|m| m.modified().ok());
             Ok::<_, super::Skip>((file, size, modified))
         })
@@ -377,19 +468,74 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[tokio::test]
+    async fn sync_folders_are_walked_from_the_homes_as_cloud_sync() {
+        let homes = std::env::temp_dir().join(format!("samara-cs-{}", uuid::Uuid::new_v4()));
+        #[cfg(not(windows))]
+        let folder = homes.join("alice").join("Dropbox");
+        #[cfg(windows)]
+        let folder = homes.join("alice").join("OneDrive");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut d = CloudSync {
+            homes: Some(homes.clone()),
+        };
+        let roots = d.roots().await;
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, folder);
+        // The walk starts above the home the user controls.
+        assert_eq!(roots[0].anchor, homes);
+        assert_eq!(roots[0].channel, super::super::CLOUD_SYNC);
+        assert!(CloudSync { homes: None }.roots().await.is_empty());
+        std::fs::remove_dir_all(&homes).unwrap();
+    }
+
+    #[test]
+    fn gaps_are_reported_per_channel_naming_the_folders() {
+        let watched = |path: &str, channel: &'static str, n: u64| {
+            let w = Watched {
+                _watcher: notify::recommended_watcher(|_| {}).unwrap(),
+                root: Root::at(path.into(), channel),
+                missed: Arc::new(AtomicU64::new(n)),
+            };
+            (PathBuf::from(path), w)
+        };
+        let watchers: HashMap<PathBuf, Watched> = [
+            watched("/Volumes/B", "usb", 2),
+            watched("/Volumes/A", "usb", 3),
+            watched("/Volumes/C", "usb", 0),
+            watched("/Users/a/Dropbox", "cloud_sync", 1),
+        ]
+        .into_iter()
+        .collect();
+        let mut got: Vec<(String, String, u64)> = gaps(&watchers)
+            .into_iter()
+            .map(|e| match e.kind {
+                Some(event::Kind::DlpViolation(d)) => {
+                    assert!(d.matches.is_empty());
+                    (d.channel, d.resource, d.unscanned)
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ("cloud_sync".into(), "/Users/a/Dropbox".into(), 1),
+                ("usb".into(), "/Volumes/A, /Volumes/B".into(), 5),
+            ]
+        );
+        // Reported once.
+        assert!(gaps(&watchers).is_empty());
+    }
+
     #[test]
     fn only_volumes_a_rule_covers_are_watched() {
         use samara_proto::v1::{DlpRule, Policy};
         let found = || {
             vec![
-                Root {
-                    path: "/Volumes/A".into(),
-                    channel: "usb",
-                },
-                Root {
-                    path: "/Users/a/Dropbox".into(),
-                    channel: "cloud",
-                },
+                Root::at("/Volumes/A".into(), "usb"),
+                Root::at("/Users/a/Dropbox".into(), "cloud"),
             ]
         };
         let rule = |channels: &[&str]| Policy {
@@ -442,6 +588,10 @@ mod tests {
             "/Volumes/STICK/docs/._report.docx",
             "/Volumes/STICK/docs/~$report.docx",
             "/Volumes/STICK/.DS_Store",
+            "/Volumes/STICK/.dropbox.cache/2026/x.txt",
+            "/Volumes/STICK/.tmp.drivedownload/123",
+            "/Volumes/STICK/docs/desktop.ini",
+            "/Volumes/STICK/.dropbox",
             "/Users/alice/elsewhere.txt",
         ] {
             assert!(ignored(root, Path::new(p)), "{p}");

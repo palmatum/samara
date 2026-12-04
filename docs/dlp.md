@@ -5,7 +5,7 @@ agent hands it a file's bytes and gets back one finding per classifier
 that matched. This page covers what it finds, what it reports, the
 policy that says what to look for, and how findings are kept on the
 server, and how the agent watches the channels data leaves by: removable
-drives now, then cloud sync folders, the browser, email and print.
+drives and cloud-sync folders now, then the browser, email and print.
 
 Try it on a file with the agent's developer command:
 
@@ -200,11 +200,13 @@ When a limit cuts something off, the result says so (`truncated`), as it
 does for an archive nested too deep to open, and for entries it couldn't
 read (`skipped`).
 
-## On the device: removable drives
+## On the device: removable drives and cloud-sync folders
 
-The agent watches removable drives (channel `usb`) while a rule in the
+The agent watches a channel's folders only while a rule in the
 organization's policy covers that channel. Without one, it watches
-nothing. A drive is removable if:
+nothing.
+
+**Removable drives** (channel `usb`). A drive is removable if:
 
 - **Windows:** Windows calls it removable, or its disk is on a USB, SD,
   MMC or FireWire bus. USB disks often present as fixed, so the bus is
@@ -212,37 +214,61 @@ nothing. A drive is removable if:
 - **macOS:** `diskutil` reports it as external or removable media. Disk
   images and the boot volume never are.
 
-Each file written to the drive is scanned once it has been unwritten for
-2 seconds, and again only if its size or modification time changes. The
-rules that match are reported as findings with the file's path on the
-drive and its size. Agents can't warn or block yet, so a finding is
-recorded as audited, and the server decides from the policy whether it
-alerts.
+**Cloud-sync folders** (channel `cloud_sync`): what is saved there, the
+sync client uploads. In every person's home directory (not `Shared`,
+`Public`, `Default` or `Guest`):
+
+- **macOS:** each provider's folder in `~/Library/CloudStorage` (current
+  OneDrive, Dropbox, Google Drive and Box clients), iCloud Drive
+  (`~/Library/Mobile Documents/com~apple~CloudDocs`), and an older
+  `~/Dropbox`.
+- **Windows:** folders named `OneDrive*` (personal and "OneDrive -
+  Organization"), `Dropbox*`, `iCloudDrive` and `Box`.
+- A home or folder that is a link is skipped: where it points is the
+  user's choice.
+
+Each file written to a watched folder is scanned once it has been
+unwritten for 2 seconds, and again only if its size or modification time
+changes. The rules that match are reported as findings with the file's
+path and size. Agents can't warn or block yet, so a finding is recorded as
+audited, and the server decides from the policy whether it alerts.
 
 What the agent reads, and how much:
 
-- Only regular files on the drive, reached without following a link
-  anywhere on the way. The path is walked from the drive's root one name
-  at a time, and a name that is a link (a symbolic link, or on Windows a
-  junction or other reparse point) is refused, even one pointing
-  elsewhere on the drive. So a directory swapped for a link between the
-  write and the scan can't lead the read off the drive, and on Windows a
-  link to a network share can't make the device sign in to it. Pipes and
-  devices aren't opened.
+- Only regular files in the folder, reached without following a link
+  anywhere on the way. The path is walked one name at a time from a
+  directory no user can replace: the drive's root, or for a sync folder
+  the directory holding the homes (`/Users`, `C:\Users`). A name that is
+  a link (a symbolic link, or on Windows a junction, mount point or other
+  name-surrogate reparse point) is refused, even one pointing elsewhere in
+  the folder. So a directory swapped for a link between the write and the
+  scan can't lead the read elsewhere, and on Windows a link to a network
+  share can't make the device sign in to it. Pipes and devices aren't
+  opened. On macOS and Linux, a hard link to a file owned by someone other
+  than the folder's owner is refused too, since macOS lets anyone link a
+  file they can't read into their own folder. Other reparse points, such as OneDrive's own files, are read.
+- Only content that is on the device. A cloud-only placeholder is skipped,
+  never downloaded: on macOS a dataless file, which the agent's reads are
+  set to fail on rather than download; on Windows a file marked offline or
+  recalled on open or on access.
 - At most 64 MiB of a file; beyond that the finding says `truncated`.
-- The drives' own bookkeeping (`.Spotlight-V100`, `.fseventsd`,
-  `.Trashes`, `System Volume Information`, `$RECYCLE.BIN`), Office lock
-  files (`~$...`), AppleDouble files (`._...`) and `.DS_Store` are
-  skipped.
+- Bookkeeping is skipped: the drives' own (`.Spotlight-V100`,
+  `.fseventsd`, `.Trashes`, `System Volume Information`, `$RECYCLE.BIN`),
+  the sync clients' (`.dropbox`, `.dropbox.cache`, Google Drive's
+  `.tmp.drivedownload` and `.tmp.driveupload`, `desktop.ini`), Office lock
+  files (`~$...`), AppleDouble files (`._...`) and `.DS_Store`.
 - At most 10,000 files wait to be scanned at once. Files past that, and
   any the system says it lost track of, aren't scanned. The agent reports
-  how many as a **gap**: a report with no matches and `unscanned` set.
-  The server raises a medium alert, "Files not scanned for sensitive data
-  via usb" (`dlp:unscanned`), whatever the policy's action, and doesn't
-  store it as a finding. Flooding a drive to hide a copy therefore shows
-  up.
+  how many as a **gap**: a report with no matches and `unscanned` set,
+  one per channel, naming the folders. The server raises a medium alert,
+  "Files not scanned for sensitive data via usb" (or `cloud_sync`;
+  `dlp:unscanned`), whatever the policy's action, and doesn't store it as
+  a finding. Flooding a folder to hide a copy therefore shows up.
 - File and folder names are sent as they are, in the finding's path. A
   sensitive value in a file name isn't masked.
+- **macOS privacy (TCC):** cloud folders are protected. The agent needs
+  Full Disk Access, granted by an MDM privacy profile, to read them;
+  without it those files are unreadable and nothing is reported.
 
 ## Blind spots
 
@@ -257,6 +283,18 @@ What the agent reads, and how much:
     within that time, may not be scanned.
   - Files that went unscanned in a gap aren't scanned later unless they
     are written again.
+- **Cloud-sync folders:**
+  - A file the sync client downloads (changed on another device, or
+    shared with the user) is a write too, and is reported as if it were
+    going up. Until findings can say which program wrote a file, expect
+    findings for inbound files.
+  - Files already in the folder aren't scanned; only what is written
+    while the agent watches.
+  - Google Drive on Windows presents My Drive as its own drive letter,
+    not a folder in the home, and isn't watched. Nor are sync folders
+    moved out of the home directory, or other providers' folders.
+  - A user can make their sync folder a link to elsewhere; it is then
+    skipped, not followed.
 
 - PDFs, images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and
   other archive formats (7z, rar, tar, gzip) are scanned as raw bytes.
