@@ -107,6 +107,9 @@ pub fn required_role(method: &Method, route: &str) -> Option<Role> {
         "/orgs/{org}/detections" if method == Method::PUT => PolicyAdmin,
         "/orgs/{org}/policy" if read => Viewer,
         "/orgs/{org}/policy" if method == Method::PUT => PolicyAdmin,
+        // The browser extension's rules, part of the policy.
+        "/orgs/{org}/browser" if read => Viewer,
+        "/orgs/{org}/browser" if method == Method::PUT => PolicyAdmin,
         "/orgs/{org}/events" if read => Viewer,
         // Masked samples and full paths of what left the org's devices.
         "/orgs/{org}/dlp/findings" if read => Viewer,

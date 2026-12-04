@@ -973,6 +973,7 @@
   // Forget both policies and everything their forms show.
   function resetPolicies() {
     resetDlp();
+    resetUrlRules();
     det = null;
     detBuiltin = [];
     comp = null;
@@ -1394,6 +1395,7 @@
       loadCompliance();
       loadDetections();
       loadDlpPolicy();
+      loadUrlRules();
     }
   }
 
@@ -1462,6 +1464,115 @@
   let dlpRuleIdTouched = false;
   let dlpClsIdTouched = false;
 
+  // ---- Browser: blocked pages ----
+  const URL_MATCH = { domain: "Site", prefix: "Starts with", regex: "Regular expression" };
+  const URL_WHEN = { always: "Always", not_compliant: "While not compliant" };
+  const URL_HINT = {
+    domain: "A host name such as emr.example.com. Its subdomains are blocked too.",
+    prefix: "An address such as https://example.com/admin. Anything starting with it is blocked.",
+    regex: "An RE2 regular expression, matched against the whole address.",
+  };
+  let urlRules = null; // the rules being edited
+  let urlLoads = 0;
+  let urlAt = null; // rule index in the editor; -1 = new; null = closed
+  let urlIdTouched = false;
+
+  async function loadUrlRules() {
+    const ep = epoch;
+    const o = org;
+    const n = ++urlLoads;
+    if (!o) return;
+    try {
+      const b = await api("/orgs/" + enc(o) + "/browser");
+      if (ep !== epoch || o !== org || n !== urlLoads) return;
+      if (!b || !Array.isArray(b.url_rules)) throw new Error("unexpected reply");
+      urlRules = b.url_rules.map((r) => ({
+        id: String(r.id), name: String(r.name), match: String(r.match),
+        pattern: String(r.pattern), when: String(r.when), message: String(r.message || ""),
+      }));
+      clearUrlEditor();
+      renderUrlRules();
+      $("url-msg").textContent = "";
+    } catch (e) {
+      if (ep !== epoch || o !== org || n !== urlLoads) return;
+      if (e instanceof AuthError) return signOut(rejected());
+      setMsg("url-msg", "Load failed: " + e.message, "error");
+    }
+  }
+
+  function renderUrlRules() {
+    if (!urlRules) return;
+    const busy = urlAt !== null;
+    fill($("url-rules").tBodies[0], urlRules.map((r, i) => el("tr", i === urlAt ? "selected" : null,
+      el("td", null, r.name, el("div", "muted", r.id)),
+      el("td", "detail", named(URL_MATCH, r.match) + ": ", el("code", null, r.pattern)),
+      el("td", null, named(URL_WHEN, r.when)),
+      el("td", "detail", r.message),
+      el("td", "actions",
+        formButton("Edit", busy, () => openUrlRule(i)),
+        formButton("Remove", busy, () => {
+          urlRules.splice(i, 1);
+          renderUrlRules();
+          urlChanged();
+        })))), 5, "No rules: the browser opens every page.");
+    $("url-rule-add").disabled = busy;
+  }
+
+  function urlChanged() {
+    setMsg("url-msg", "Unsaved changes: Save to deploy them.", "warn");
+  }
+
+  function openUrlRule(i) {
+    const r = i < 0
+      ? { id: "", name: "", match: "domain", pattern: "", when: "always", message: "" }
+      : urlRules[i];
+    urlAt = i;
+    urlIdTouched = i >= 0;
+    $("url-rule-title").textContent = i < 0 ? "New rule" : "Edit rule";
+    $("url-rule-apply").textContent = i < 0 ? "Add rule" : "Update rule";
+    $("url-r-name").value = r.name;
+    $("url-r-id").value = r.id;
+    $("url-r-match").value = Object.hasOwn(URL_HINT, r.match) ? r.match : "domain";
+    $("url-r-pattern").value = r.pattern;
+    $("url-r-when").value = r.when === "not_compliant" ? "not_compliant" : "always";
+    $("url-r-message").value = r.message;
+    $("url-r-hint").textContent = URL_HINT[$("url-r-match").value];
+    $("url-rule-msg").textContent = "";
+    $("url-rule-editor").hidden = false;
+    renderUrlRules();
+    $("url-r-name").focus();
+  }
+
+  // The rule in the editor, or an error saying what to fix. The server
+  // checks and normalizes the pattern.
+  function urlRuleFromEditor() {
+    const name = $("url-r-name").value.trim();
+    const id = $("url-r-id").value.trim();
+    const pattern = $("url-r-pattern").value.trim();
+    const message = $("url-r-message").value.trim();
+    if (!name || name.length > 100 || CONTROL.test(name)) throw new Error("Give the rule a name (up to 100 characters).");
+    if (!/^[a-z0-9_]{1,64}$/.test(id)) throw new Error("The ID is 1-64 of a-z, 0-9 and _.");
+    if (urlRules.some((r, j) => r.id === id && j !== urlAt)) throw new Error("Another rule has this ID.");
+    if (!pattern || pattern.length > 1000 || CONTROL.test(pattern)) throw new Error("The pattern is 1-1,000 characters.");
+    if (message.length > 500 || CONTROL.test(message)) throw new Error("The message is up to 500 characters.");
+    return { id, name, match: $("url-r-match").value, pattern, when: $("url-r-when").value, message };
+  }
+
+  function clearUrlEditor() {
+    urlAt = null;
+    $("url-rule-editor").hidden = true;
+    for (const id of ["url-r-name", "url-r-id", "url-r-pattern", "url-r-message"]) $(id).value = "";
+    $("url-r-hint").textContent = "";
+    $("url-rule-msg").textContent = "";
+  }
+
+  function resetUrlRules() {
+    urlRules = null;
+    clearUrlEditor();
+    $("url-rules").tBodies[0].replaceChildren();
+    $("url-msg").textContent = "";
+  }
+
   function renderFindings(findings, agents) {
     const host = new Map(agents.map((a) => [a.id, a.hostname || a.id]));
     const rows = findings.map((f) => {
@@ -1488,7 +1599,10 @@
   // An agent policy in the shape the form edits, copied field by field;
   // throws on anything the form can't show.
   function normalizeAgentPolicy(v) {
-    onlyKeys(v, ["version", "collectors", "dlp_rules", "dlp_classifiers", "posture_interval_secs"], "policy");
+    // The browser rules have a tab of their own and are saved alone; this
+    // form leaves them out, so the server keeps them as they are.
+    onlyKeys(v, ["version", "collectors", "dlp_rules", "dlp_classifiers", "posture_interval_secs",
+      "browser"], "policy");
     const list = (x, what) => {
       if (x === undefined || x === null) return [];
       if (!Array.isArray(x)) throw new Error(what + " must be a list");
@@ -1756,6 +1870,7 @@
       $("detections").hidden = !can("policy_admin");
       $("dlp-policy").hidden = !can("policy_admin");
       $("tabbtn-policies").hidden = !can("policy_admin");
+      $("tabbtn-browser").hidden = !can("policy_admin");
       $("set-save").hidden = !can("owner");
       $("set-agent-url").readOnly = !can("owner");
       showTab("devices");
@@ -1966,6 +2081,53 @@
         if (ep !== epoch || o !== org) return null;
         setMsg("detections-msg", "Saved as version " + saved.version + ".");
         return "Detection rules saved.";
+      });
+    });
+    $("url-load").addEventListener("click", () => loadUrlRules());
+    $("url-rule-add").addEventListener("click", () => {
+      if (urlRules) openUrlRule(-1);
+    });
+    $("url-rule-cancel").addEventListener("click", () => {
+      clearUrlEditor();
+      renderUrlRules();
+    });
+    $("url-r-name").addEventListener("input", () => {
+      if (!urlIdTouched) $("url-r-id").value = slug($("url-r-name").value);
+    });
+    $("url-r-id").addEventListener("input", () => {
+      urlIdTouched = true;
+    });
+    $("url-r-match").addEventListener("change", () => {
+      $("url-r-hint").textContent = URL_HINT[$("url-r-match").value];
+    });
+    $("url-rule-apply").addEventListener("click", () => {
+      let rule;
+      try {
+        rule = urlRuleFromEditor();
+      } catch (e) {
+        $("url-rule-msg").textContent = e.message;
+        return;
+      }
+      if (urlAt < 0) urlRules.push(rule);
+      else urlRules[urlAt] = rule;
+      clearUrlEditor();
+      renderUrlRules();
+      urlChanged();
+    });
+    $("url-save").addEventListener("click", (ev) => {
+      const o = org;
+      if (!urlRules) return;
+      if (urlAt !== null) return setMsg("url-msg", "Finish or cancel the rule you're editing first.", "error");
+      const ep = epoch;
+      const body = { url_rules: urlRules };
+      $("url-msg").textContent = "";
+      run(ev.currentTarget, async () => {
+        const saved = await mutate("PUT", "/orgs/" + enc(o) + "/browser", body);
+        if (ep !== epoch || o !== org) return null;
+        await loadUrlRules();
+        if (ep !== epoch || o !== org) return null;
+        setMsg("url-msg", "Saved as policy version " + saved.version + ".");
+        return "Browser rules saved.";
       });
     });
     $("dlp-load").addEventListener("click", () => loadDlpPolicy());

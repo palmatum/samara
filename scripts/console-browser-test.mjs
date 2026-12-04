@@ -645,6 +645,49 @@ try {
   check(await evaluate(`!document.getElementById("dlp-form").hidden`), "back to the DLP form");
   check(await evaluate(`window.__xss === undefined`), "no payload executed by DLP views");
 
+  // Browser rules: their own tab, saved alone; names, patterns and
+  // messages are text; the server's refusal is shown; saving the DLP rules
+  // keeps them.
+  await tabTo("browser");
+  await sleep(500);
+  const urlText = await textOf("#url-rules tbody");
+  check([0, 1, 3].every((i) => urlText.includes(fx.payloads[i])), "URL rule name, pattern and message shown as text");
+  check(urlText.includes("While not compliant"), "compliance condition shown");
+  const urlRows = () => evaluate(`document.querySelectorAll("#url-rules tbody tr").length`);
+  check(await click("#url-rule-add"), "add URL rule offered");
+  await setValue("url-r-name", "Paste sites", "input");
+  check(await value("url-r-id") === "paste_sites", "URL rule ID made from the name");
+  await click("#url-rule-apply");
+  check(await text("url-rule-msg") === "The pattern is 1-1,000 characters.", "URL rule without a pattern refused");
+  await setValue("url-r-pattern", "*.paste.example");
+  await click("#url-rule-apply");
+  await click("#url-save");
+  await sleep(1500);
+  const urlRefusal = await text("action-status");
+  check(urlRefusal.startsWith("Failed: HTTP 422") && urlRefusal.includes("not a host name"),
+    "server refusal of a wildcard domain shown");
+  await click("#url-load");
+  await sleep(500);
+  check(await urlRows() === 1, "reload discards the refused rule");
+  await click("#url-rule-add");
+  await setValue("url-r-name", "Paste sites", "input");
+  await setValue("url-r-pattern", "Paste.Example");
+  await setValue("url-r-when", "not_compliant");
+  await click("#url-rule-apply");
+  await click("#url-save");
+  await sleep(1500);
+  const urlMsg = await text("url-msg");
+  check(urlMsg.startsWith("Saved as policy version"), "URL rules saved" + (urlMsg.startsWith("Saved") ? "" : ": " + urlMsg + " / " + await text("action-status")));
+  check(await urlRows() === 2 && (await textOf("#url-rules tbody tr:nth-child(2)")).includes("paste.example"),
+    "saved rule reloads in the form the browser matches");
+  await tabTo("policies");
+  await click("#dlp-save");
+  await sleep(1500);
+  check(await evaluate(`(async () => (await (await fetch("/api/v1/orgs/" + ${JSON.stringify(fx.org)} + "/browser",
+    { headers: { Authorization: "Bearer " + ${JSON.stringify(fx.token)} } })).json()).url_rules.length)()`) === 2,
+    "saving the DLP rules keeps the browser rules");
+  check(await evaluate(`window.__xss === undefined`), "no payload executed by the browser tab");
+
   await click("#det-add");
   await setValue("det-title", "Draft rule", "input");
   await setValue("comp-lock", "3", "input");
