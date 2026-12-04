@@ -242,7 +242,7 @@ fn checked(file: &File, bounds: Option<Bounds>) -> Result<u64, Skip> {
         if attributes & NOT_LOCAL != 0 {
             return Err(Skip::NotLocal);
         }
-        return Ok(meta.len());
+        Ok(meta.len())
     }
     #[cfg(not(windows))]
     {

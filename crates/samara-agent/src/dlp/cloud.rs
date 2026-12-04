@@ -97,6 +97,7 @@ fn in_home(home: &Path) -> Vec<PathBuf> {
 }
 
 /// Whether `p` is a directory itself, not a link to one.
+#[cfg(not(windows))]
 fn is_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
