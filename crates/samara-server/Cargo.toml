@@ -38,6 +38,9 @@ url = "2.5.9"
 # Checks browser URL rules' regular expressions (already in the tree via
 # samara-dlp).
 regex = "1.13.2"
+# Its parser, to refuse syntax that RE2 (the browser's regex engine) reads
+# differently (already in the tree via regex).
+regex-syntax = "0.8.12"
 # Server only: the OIDC client verifies the identity provider against
 # Mozilla's roots. The agent must never use public roots (deny.toml).
 webpki-roots = "1.0.12"

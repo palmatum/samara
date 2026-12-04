@@ -58,11 +58,26 @@ refused, not passed on:
   `^` and `|`, which the browser's URL filters treat as wildcards and
   anchors with no way to escape them. Use a regular expression for those.
 - A regular expression must compile and stay small: at most 1,000 bytes,
-  50 such rules per organization. The browser checks it again when the
-  extension adds it, since a few rarely used forms differ between Rust's
-  regex syntax and RE2.
+  50 such rules per organization. Rust's regex syntax is RE2's plus a few
+  forms, and those are refused, since RE2 would read some of them as
+  something else (`[a-z&&[^x]]` is literal text to it): classes inside
+  classes, class set operations (`&&`, `--`, `~~`), the `x`, `R` and `u`
+  flags, and assertions other than `^`, `$`, `\A`, `\z`, `\b` and `\B`.
+  The browser checks each expression again when the extension adds it (it
+  has a smaller memory limit), and the extension reports any it refuses.
 
 There are at most 500 rules per organization.
+
+### Matching in the browser
+
+A rule must not be weaker in the browser than it reads in the console. A
+prefix rule for `https://emr.example.com/` is matched on the host and the
+path, not as a plain string, so these all count as the same address: the
+host with a trailing dot (`emr.example.com.`), a user name in the address
+(`https://u@emr.example.com/`), and an explicit default port. A domain rule
+covers the trailing-dot form too. An address by IP instead of the name
+isn't covered by a name rule; add a rule for the address if the site
+answers on it.
 
 ## How the extension learns the device's compliance
 

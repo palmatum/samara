@@ -422,8 +422,11 @@ scoped to one organization reaching another.
     of the filter syntax `*`, `^` or `|`, which can't be escaped. It is
     stored normalized, and refused if normalizing makes it longer than
     1,000 bytes;
-  - a regular expression compiles (Rust's regex syntax is RE2's) within a
-    64 KiB program and is at most 1,000 bytes.
+  - a regular expression compiles within a 64 KiB program and is at most
+    1,000 bytes, and uses only syntax RE2 reads the same way: classes
+    inside classes, class set operations, the `x`, `R` and `u` flags and
+    extended word boundaries are refused (`[a-z&&[^x]]` would be literal
+    text to RE2, a different and weaker rule).
 - **Saving one part of the policy never drops another.** The browser rules
   and the DLP rules are saved from different tabs; each save is a
   read-modify-write in one store transaction (`update_policy`), and a

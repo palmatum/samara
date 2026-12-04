@@ -1686,6 +1686,7 @@ mod console_tests {
                 "\"post\", \"/orgs/\" + enc(o) + \"/enrollment-tokens/\" + enc(t.id) + \"/revoke\")",
                 "\"post\", \"/orgs/\" + enc(o) + \"/exceptions\", exception)",
                 "\"post\", \"/orgs/\" + enc(o) + \"/exceptions/\" + enc(x.id) + \"/revoke\")",
+                "\"put\", \"/orgs/\" + enc(o) + \"/browser\", body)",
                 "\"put\", \"/orgs/\" + enc(o) + \"/compliance\", policy)",
                 "\"put\", \"/orgs/\" + enc(o) + \"/detections\", rules)",
                 "\"put\", \"/orgs/\" + enc(o) + \"/policy\", agentpolicy)",

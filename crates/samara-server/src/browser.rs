@@ -225,6 +225,10 @@ fn regex(p: &str) -> Result<String, String> {
     if p.chars().any(|c| c.is_control()) {
         return Err("pattern has control characters".into());
     }
+    let ast = regex_syntax::ast::parse::Parser::new()
+        .parse(p)
+        .map_err(|e| format!("not a regular expression: {e}"))?;
+    regex_syntax::ast::visit(&ast, Re2)?;
     regex::RegexBuilder::new(p)
         .size_limit(1 << 16)
         .build()
@@ -233,6 +237,70 @@ fn regex(p: &str) -> Result<String, String> {
             e => format!("not a regular expression: {e}"),
         })?;
     Ok(p.to_string())
+}
+
+/// Refuses what Rust's regex syntax has and RE2 doesn't, where RE2 would
+/// read the pattern as something else (a nested class or set operation is
+/// literal text to RE2) or the browser would refuse it.
+struct Re2;
+
+impl regex_syntax::ast::Visitor for Re2 {
+    type Output = ();
+    type Err = String;
+
+    fn finish(self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn visit_pre(&mut self, ast: &regex_syntax::ast::Ast) -> Result<(), String> {
+        use regex_syntax::ast::{AssertionKind as A, Ast, Flag, FlagsItemKind, GroupKind};
+        let flags = match ast {
+            Ast::Flags(f) => Some(&f.flags),
+            Ast::Group(g) => match &g.kind {
+                GroupKind::NonCapturing(f) => Some(f),
+                _ => None,
+            },
+            Ast::Assertion(a) => {
+                return match a.kind {
+                    A::StartLine
+                    | A::EndLine
+                    | A::StartText
+                    | A::EndText
+                    | A::WordBoundary
+                    | A::NotWordBoundary => Ok(()),
+                    _ => Err("RE2 has only ^, $, \\A, \\z, \\b and \\B as assertions".into()),
+                };
+            }
+            _ => None,
+        };
+        for item in flags.map(|f| f.items.as_slice()).unwrap_or_default() {
+            if let FlagsItemKind::Flag(Flag::IgnoreWhitespace | Flag::CRLF | Flag::Unicode) =
+                item.kind
+            {
+                return Err("RE2 has only the i, m, s and U flags".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_class_set_item_pre(
+        &mut self,
+        item: &regex_syntax::ast::ClassSetItem,
+    ) -> Result<(), String> {
+        match item {
+            regex_syntax::ast::ClassSetItem::Bracketed(_) => {
+                Err("RE2 has no classes inside classes ([a[b]])".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn visit_class_set_binary_op_pre(
+        &mut self,
+        _: &regex_syntax::ast::ClassSetBinaryOp,
+    ) -> Result<(), String> {
+        Err("RE2 has no class set operations (&&, --, ~~)".into())
+    }
 }
 
 #[cfg(test)]
@@ -320,6 +388,25 @@ mod tests {
             ok(r"^https://[a-z]+\.example\.com/admin"),
             r"^https://[a-z]+\.example\.com/admin"
         );
+        // What RE2 reads differently or the browser refuses.
+        assert_eq!(
+            ok(r"(?i)^https://(?:www\.)?[^/]+\.example\b"),
+            r"(?i)^https://(?:www\.)?[^/]+\.example\b"
+        );
+        for re2 in [
+            r"[a-z&&[^x]]",
+            r"[a-z--x]",
+            r"[a~~b]",
+            r"[a[bc]]",
+            r"(?x) a",
+            r"(?R)^a$",
+            r"(?u:\w)",
+            r"\<word\>",
+            r"\b{start}x",
+        ] {
+            let e = one(rule("regex", re2)).unwrap_err();
+            assert!(e.contains("RE2"), "{re2:?}: {e}");
+        }
         for bad in ["", "(", r"(?=x)", r"(a)\1", "\u{7}", r"\w{1000}"] {
             assert!(one(rule("regex", bad)).is_err(), "{bad:?}");
         }
