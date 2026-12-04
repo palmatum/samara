@@ -221,16 +221,28 @@ alerts.
 
 What the agent reads, and how much:
 
-- Only regular files whose real location is on the drive. Links aren't
-  followed, whether at the end of the path or anywhere in it, and pipes
-  and devices aren't opened.
+- Only regular files on the drive, reached without following a link
+  anywhere on the way. The path is walked from the drive's root one name
+  at a time, and a name that is a link (a symbolic link, or on Windows a
+  junction or other reparse point) is refused, even one pointing
+  elsewhere on the drive. So a directory swapped for a link between the
+  write and the scan can't lead the read off the drive, and on Windows a
+  link to a network share can't make the device sign in to it. Pipes and
+  devices aren't opened.
 - At most 64 MiB of a file; beyond that the finding says `truncated`.
 - The drives' own bookkeeping (`.Spotlight-V100`, `.fseventsd`,
   `.Trashes`, `System Volume Information`, `$RECYCLE.BIN`), Office lock
   files (`~$...`), AppleDouble files (`._...`) and `.DS_Store` are
   skipped.
-- At most 10,000 files wait to be scanned at once. Past that, files are
-  dropped and the agent logs how many.
+- At most 10,000 files wait to be scanned at once. Files past that, and
+  any the system says it lost track of, aren't scanned. The agent reports
+  how many as a **gap**: a report with no matches and `unscanned` set.
+  The server raises a medium alert, "Files not scanned for sensitive data
+  via usb" (`dlp:unscanned`), whatever the policy's action, and doesn't
+  store it as a finding. Flooding a drive to hide a copy therefore shows
+  up.
+- File and folder names are sent as they are, in the finding's path. A
+  sensitive value in a file name isn't masked.
 
 ## Blind spots
 
@@ -243,6 +255,8 @@ What the agent reads, and how much:
     aren't scanned as USB.
   - A file written and removed within 2 seconds, or a drive pulled out
     within that time, may not be scanned.
+  - Files that went unscanned in a gap aren't scanned later unless they
+    are written again.
 
 - PDFs, images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and
   other archive formats (7z, rar, tar, gzip) are scanned as raw bytes.

@@ -131,18 +131,33 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
         scan_file(&s, &root, &root.join("gone"), USB),
         Err(Skip::Unreadable)
     );
+    // Nothing outside the volume, however the path is spelt.
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, &two).unwrap();
+    assert_eq!(scan_file(&s, &root, &secret, USB), Err(Skip::Outside));
+    let up = root
+        .join("..")
+        .join(outside.file_name().unwrap())
+        .join("secret.txt");
+    assert_eq!(scan_file(&s, &root, &up, USB), Err(Skip::Outside));
     #[cfg(unix)]
     {
-        // A link on the volume to a file elsewhere isn't followed out.
-        let secret = outside.join("secret.txt");
-        std::fs::write(&secret, &two).unwrap();
+        // A link on the volume to a file elsewhere isn't followed.
         let link = root.join("link.txt");
         std::os::unix::fs::symlink(&secret, &link).unwrap();
-        assert_eq!(scan_file(&s, &root, &link, USB), Err(Skip::Outside));
-        // Nor is a linked directory.
+        assert_eq!(scan_file(&s, &root, &link, USB), Err(Skip::NotAFile));
+        // Nor is a linked directory, to elsewhere or even within the volume.
         std::os::unix::fs::symlink(&outside, root.join("d")).unwrap();
         assert_eq!(
             scan_file(&s, &root, &root.join("d/secret.txt"), USB),
+            Err(Skip::Outside)
+        );
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/inner.txt"), &two).unwrap();
+        assert!(scan_file(&s, &root, &root.join("sub/inner.txt"), USB).is_ok());
+        std::os::unix::fs::symlink(root.join("sub"), root.join("alias")).unwrap();
+        assert_eq!(
+            scan_file(&s, &root, &root.join("alias/inner.txt"), USB),
             Err(Skip::Outside)
         );
         // A pipe is refused without waiting for a writer.
@@ -153,13 +168,48 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
         let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
         assert_eq!(rc, 0);
         assert_eq!(scan_file(&s, &root, &fifo, USB), Err(Skip::NotAFile));
-        // And the final-component check holds on its own.
-        assert_eq!(open_no_follow(&link).err(), Some(Skip::NotAFile));
         // And a file on another device than the volume's is refused.
         use std::os::unix::fs::MetadataExt;
         let dev = std::fs::metadata(&root).unwrap().dev();
-        assert!(open_checked(&doc, Some(dev)).is_ok());
-        assert_eq!(open_checked(&doc, Some(dev ^ 1)).err(), Some(Skip::Outside));
+        let f = std::fs::File::open(&doc).unwrap();
+        assert_eq!(checked(&f, Some(dev)), Ok(two.len() as u64));
+        assert_eq!(checked(&f, Some(dev ^ 1)), Err(Skip::Outside));
+    }
+    #[cfg(windows)]
+    {
+        // A junction (no privilege needed to make one) isn't followed out,
+        // nor within the volume.
+        let junction = |link: &Path, target: &Path| {
+            let ok = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "mklink /J");
+        };
+        junction(&root.join("j"), &outside);
+        assert_eq!(
+            scan_file(&s, &root, &root.join("j").join("secret.txt"), USB),
+            Err(Skip::Outside)
+        );
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("inner.txt"), &two).unwrap();
+        assert!(scan_file(&s, &root, &root.join("sub").join("inner.txt"), USB).is_ok());
+        junction(&root.join("alias"), &root.join("sub"));
+        assert_eq!(
+            scan_file(&s, &root, &root.join("alias").join("inner.txt"), USB),
+            Err(Skip::Outside)
+        );
+        // The junction itself isn't a file to read.
+        assert_eq!(
+            scan_file(&s, &root, &root.join("j"), USB),
+            Err(Skip::NotAFile)
+        );
     }
     // A big file is read up to the limit, and says so.
     let big = root.join("big.txt");
@@ -278,4 +328,33 @@ async fn files_written_to_a_watched_volume_are_reported_once_policy_covers_it() 
     task.abort();
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&outside).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_written_too_fast_to_scan_are_reported_as_a_gap() {
+    let root = canon(&tmp("flood"));
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy())));
+    let task = tokio::spawn(super::watch::run(
+        sink,
+        scanner_rx,
+        Fixed(vec![Root {
+            path: root.clone(),
+            channel: USB,
+        }]),
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // More files at once than wait to be scanned.
+    for i in 0..super::watch::MAX_PENDING + 500 {
+        std::fs::write(root.join(format!("f{i}")), b"x").unwrap();
+    }
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("a gap report");
+    assert!(v.unscanned > 0, "{v:?}");
+    assert!(v.matches.is_empty());
+    assert_eq!(v.channel, "usb");
+    assert_eq!(v.resource, root.display().to_string());
+    task.abort();
+    std::fs::remove_dir_all(&root).unwrap();
 }

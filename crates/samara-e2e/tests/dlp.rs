@@ -253,6 +253,53 @@ async fn hostile_findings_are_cleaned_and_bounded() {
 }
 
 #[tokio::test]
+async fn files_an_agent_could_not_scan_alert_as_a_gap_even_under_an_audit_rule() {
+    let server = Server::start().await;
+    let (org, _, mut c) = setup(&server, "Acme").await;
+    call(
+        &server,
+        "PUT",
+        &format!("/api/v1/orgs/{org}/policy"),
+        Some(policy("audit", "low")),
+    )
+    .await;
+    let gap = |channel: &str| Event {
+        id: format!("d{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+        timestamp_ms: samara_common::now_ms(),
+        severity: Severity::Medium as i32,
+        kind: Some(event::Kind::DlpViolation(DlpViolation {
+            channel: channel.into(),
+            resource: "E:\\\u{202e}".into(),
+            unscanned: 10_500,
+            ..Default::default()
+        })),
+    };
+    send(&mut c, vec![gap("usb"), gap("<b>")]).await;
+    let (_, body) = call(&server, "GET", &format!("/api/v1/orgs/{org}/alerts"), None).await;
+    let gaps: Vec<&Value> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["check_id"] == "dlp:unscanned")
+        .collect();
+    assert_eq!(gaps.len(), 1, "one alert per device and key: {body}");
+    assert_eq!(gaps[0]["severity"], "medium");
+    assert_eq!(gaps[0]["kind"], "dlp_violation");
+    assert_eq!(
+        gaps[0]["title"],
+        "Files not scanned for sensitive data via usb"
+    );
+    let text = body.to_string();
+    assert!(text.contains("10500 files written to"), "{text}");
+    assert!(
+        !text.contains('\u{202e}') && !text.contains("<b>"),
+        "{text}"
+    );
+    // Not a finding: nothing was found.
+    assert!(findings(&server, &org, "").await.is_empty());
+}
+
+#[tokio::test]
 async fn revoked_agents_findings_are_not_stored() {
     let server = Server::start().await;
     let (org, id, mut c) = setup(&server, "Acme").await;

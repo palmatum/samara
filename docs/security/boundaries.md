@@ -970,24 +970,40 @@ surveillance store.
   to test and fuzz.
 - **The agent reads users' files with its privileges only where it must**
   (`samara-agent/src/dlp`). It watches removable drives only while a policy
-  rule covers `usb`. It reads a file only if it is a regular file whose
-  canonical path is inside the drive's mount point. On Unix it opens the
-  file with `O_NOFOLLOW | O_NONBLOCK` and checks that the opened file is
-  on the drive's device, so a link or a swapped directory can't lead the
-  read to another disk (such as a system file) and a pipe can't hang it.
-  On Windows it opens the reparse point itself, refuses one, and shares
-  read, write and delete so the user's program isn't blocked. At most
-  64 MiB of a file is read (`truncated` beyond that), then extraction's
-  limits apply. Work is bounded: 10,000 files wait at most (the rest are
-  dropped and counted), each is scanned once per size and modification
-  time (100,000 remembered), and one at a time. Only masked samples leave
-  the device, in a queue lane of their own (1,000), so a process flood
-  can't crowd out findings, and a flood of findings can't crowd out
-  sign-ins. Drive detection on macOS runs `/usr/sbin/diskutil` through
-  the hardened exec path (B6) and parses its plist without a DTD; on
-  Windows it queries the drive's bus with no access rights asked for.
-  Residual: the agent can't tell who wrote the file, and a determined
-  local admin can stop the agent (B6).
+  rule covers `usb`. It reads a file only if it is a regular file inside
+  the drive, reached without following a link: the path is never resolved
+  as a whole. It is walked from the drive's root one name at a time, and
+  any name that is a link is refused.
+  - On Unix, each name is opened with `openat(O_NOFOLLOW)` relative to the
+    directory before it, so a directory swapped for a link mid-walk is
+    refused. The file is opened with `O_NONBLOCK`, so a pipe can't hang
+    the read, and must be on the drive's device.
+  - On Windows, each directory is opened as itself
+    (`FILE_FLAG_OPEN_REPARSE_POINT`) and refused if it is a reparse point
+    (a junction or symbolic link). It is held open without sharing delete
+    until the file is open, so it can't be renamed or replaced mid-walk. A
+    link to a network share therefore can't make SYSTEM sign in to it.
+    The file's final path (`GetFinalPathNameByHandleW`) must still be
+    under the drive's root. The file shares read, write and delete, so the
+    user's program isn't blocked.
+  - At most 64 MiB of a file is read (`truncated` beyond that), then
+    extraction's limits apply.
+  - Work is bounded: 10,000 files wait at most, each is scanned once per
+    size and modification time (100,000 remembered), and one at a time
+    by a worker of its own. Files dropped past the limit, or lost by the
+    system's file watcher, are reported as a gap (`unscanned`). The server
+    alerts on a gap at medium whatever the policy, so a flood can't hide
+    a copy unnoticed.
+  - Only masked samples leave the device; file paths are sent as they
+    are. They go in a queue lane of their own (1,000), so a process flood
+    can't crowd out findings, and a flood of findings can't crowd out
+    sign-ins.
+  - Drive detection on macOS runs `/usr/sbin/diskutil` through the
+    hardened exec path (B6) and parses its plist without a DTD; on
+    Windows it queries the drive's bus with no access rights asked for.
+  - Residual: the agent can't tell who wrote the file, files missed in a
+    gap aren't scanned later, and a determined local admin can stop the
+    agent (B6).
 - **Agent reports are untrusted input.** Posture reports
   (`samara-server/src/posture.rs`) are rejected if they are empty, have
   more than 64 checks, or contain invalid (`[a-z0-9_]{1,64}`) or duplicate

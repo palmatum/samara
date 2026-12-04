@@ -6,7 +6,8 @@
 //!
 //! The agent runs privileged and the files are the user's (boundary B6,
 //! B8), so a file is read only if it is a regular file inside the watched
-//! volume, without following links, and only up to [`MAX_READ`] bytes;
+//! volume, reached without following any link ([`open_inside`]), and only
+//! up to [`MAX_READ`] bytes;
 //! extraction has its own limits (`samara_dlp::extract`). Only masked
 //! samples leave the device. Agents can't warn or block yet, so every
 //! finding is reported as audited, and the server decides whether it
@@ -17,7 +18,7 @@ pub mod watch;
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use samara_dlp::{CustomDetector, Engine};
 use samara_proto::v1::{Action, DlpMatch, DlpRule, DlpViolation, Policy};
@@ -122,8 +123,18 @@ pub fn scan_file(
     path: &Path,
     channel: &str,
 ) -> Result<Vec<DlpViolation>, Skip> {
-    let file = open_inside(root, path)?;
-    let size = file.metadata().map_err(|_| Skip::Unreadable)?.len();
+    let (file, size) = open_inside(root, path)?;
+    scan_open(scanner, file, size, path, channel)
+}
+
+/// Scan an opened file of `size` bytes, named `path`.
+pub fn scan_open(
+    scanner: &Scanner,
+    file: File,
+    size: u64,
+    path: &Path,
+    channel: &str,
+) -> Result<Vec<DlpViolation>, Skip> {
     let mut bytes = Vec::with_capacity(size.min(MAX_READ) as usize);
     file.take(MAX_READ)
         .read_to_end(&mut bytes)
@@ -140,42 +151,42 @@ pub fn scan_file(
     Ok(found)
 }
 
-/// Open `path` for reading only if it is a regular file whose real
-/// location is inside `root`, without following a link at the end of the
-/// path, and without blocking on a pipe.
-fn open_inside(root: &Path, path: &Path) -> Result<File, Skip> {
-    // A link anywhere in the path could lead out of the volume.
-    let real = path.canonicalize().map_err(|_| Skip::Unreadable)?;
-    let root = root.canonicalize().map_err(|_| Skip::Unreadable)?;
-    if !real.starts_with(&root) {
-        return Err(Skip::Outside);
+/// Open `path` for reading, with its size, only if it is a regular file
+/// inside `root` reached without following a link anywhere on the way.
+///
+/// The path is never resolved as a whole (that would follow links, and on
+/// Windows a link to a network share would sign the device in to it). It
+/// is walked from `root` one name at a time instead, refusing any name that
+/// is a link, so a directory swapped for a link between the write and the
+/// scan can't lead the read elsewhere.
+pub fn open_inside(root: &Path, path: &Path) -> Result<(File, u64), Skip> {
+    let rel = path.strip_prefix(root).map_err(|_| Skip::Outside)?;
+    let mut names = vec![];
+    for c in rel.components() {
+        match c {
+            Component::Normal(n) => names.push(n),
+            _ => return Err(Skip::Outside),
+        }
     }
-    #[cfg(unix)]
-    let device = {
-        use std::os::unix::fs::MetadataExt;
-        Some(
-            std::fs::metadata(&root)
-                .map_err(|_| Skip::Unreadable)?
-                .dev(),
-        )
+    let Some((last, dirs)) = names.split_last() else {
+        return Err(Skip::NotAFile);
     };
-    #[cfg(not(unix))]
-    let device = None;
-    open_checked(&real, device)
+    let (file, device) = walk::open(root, dirs, last)?;
+    let size = checked(&file, device)?;
+    Ok((file, size))
 }
 
-/// Open `real` if it is a regular file, and (on Unix) on `device`.
-fn open_checked(real: &Path, device: Option<u64>) -> Result<File, Skip> {
-    let file = open_no_follow(real)?;
+/// The size of the opened `file` if it is a regular file (and, on Unix, on
+/// `device`, the volume's).
+fn checked(file: &File, device: Option<u64>) -> Result<u64, Skip> {
     // What was opened, not what the path named a moment ago.
     let meta = file.metadata().map_err(|_| Skip::Unreadable)?;
     if !meta.is_file() {
         return Err(Skip::NotAFile);
     }
-    // And on the volume itself: a directory swapped for a link after the
-    // check above can't lead the read to another disk.
     #[cfg(unix)]
     {
+        // Something mounted inside the volume is another disk.
         use std::os::unix::fs::MetadataExt;
         if device.is_some_and(|d| d != meta.dev()) {
             return Err(Skip::Outside);
@@ -185,45 +196,161 @@ fn open_checked(real: &Path, device: Option<u64>) -> Result<File, Skip> {
     {
         use std::os::windows::fs::MetadataExt;
         let _ = device;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if meta.file_attributes() & walk::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(Skip::NotAFile);
         }
     }
-    Ok(file)
+    Ok(meta.len())
 }
 
 #[cfg(unix)]
-fn open_no_follow(path: &Path) -> Result<File, Skip> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        // A link is refused (ELOOP); a pipe opens without waiting for a
-        // writer, and is then refused as not a file.
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .map_err(|e| {
+mod walk {
+    use std::ffi::{CString, OsStr};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+
+    use super::Skip;
+
+    /// Never follow a link; don't wait on a pipe or take a terminal.
+    const FLAGS: i32 =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+
+    /// Open `root/dirs.../last`, each name relative to the directory before
+    /// it; with the volume's device.
+    pub fn open(root: &Path, dirs: &[&OsStr], last: &OsStr) -> Result<(File, Option<u64>), Skip> {
+        // The volume itself was found by the agent, not named by the user.
+        let top = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(root)
+            .map_err(|_| Skip::Unreadable)?;
+        let device = top.metadata().map_err(|_| Skip::Unreadable)?.dev();
+        let mut dir = OwnedFd::from(top);
+        for d in dirs {
+            dir = at(&dir, d, FLAGS | libc::O_DIRECTORY).map_err(|e| match e.raw_os_error() {
+                // A link (or a file) where a directory was.
+                Some(libc::ELOOP | libc::ENOTDIR) => Skip::Outside,
+                _ => Skip::Unreadable,
+            })?;
+        }
+        let file = at(&dir, last, FLAGS).map_err(|e| {
             if e.raw_os_error() == Some(libc::ELOOP) {
                 Skip::NotAFile
             } else {
                 Skip::Unreadable
             }
-        })
+        })?;
+        Ok((File::from(file), Some(device)))
+    }
+
+    pub(super) fn at(dir: &OwnedFd, name: &OsStr, flags: i32) -> io::Result<OwnedFd> {
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated
+        // string, both alive for the call.
+        #[allow(unsafe_code)]
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened and nothing else owns it.
+        #[allow(unsafe_code)]
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
 }
 
 #[cfg(windows)]
-fn open_no_follow(path: &Path) -> Result<File, Skip> {
-    use std::os::windows::fs::OpenOptionsExt;
-    // The link itself, not its target; and sharing everything, so the
-    // user's own program isn't blocked from writing or deleting the file.
+mod walk {
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    use super::Skip;
+
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    /// The link itself, never its target.
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .map_err(|_| Skip::Unreadable)
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+
+    /// Open `root\dirs...\last`. Each directory on the way is opened
+    /// (as itself, if it is a link), refused if it is a link, and held open
+    /// without sharing delete until the file is open: while held it can't
+    /// be renamed, deleted or replaced, so the next name is looked up in
+    /// the directory that was checked.
+    pub fn open(root: &Path, dirs: &[&OsStr], last: &OsStr) -> Result<(File, Option<u64>), Skip> {
+        let top = dir(root)?;
+        let mut held = vec![];
+        let mut at = root.to_path_buf();
+        for d in dirs {
+            at.push(d);
+            held.push(dir(&at)?);
+        }
+        at.push(last);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            // The user's own programs can still write or delete the file.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&at)
+            .map_err(|_| Skip::Unreadable)?;
+        // And where it really is: inside the volume, whatever happened to
+        // the directories on the way.
+        match (final_path(&top), final_path(&file)) {
+            (Some(r), Some(f)) if f.starts_with(&r) => {}
+            (Some(_), Some(_)) => return Err(Skip::Outside),
+            _ => return Err(Skip::Unreadable),
+        }
+        drop(held);
+        Ok((file, None))
+    }
+
+    fn dir(p: &Path) -> Result<File, Skip> {
+        let d = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(p)
+            .map_err(|_| Skip::Unreadable)?;
+        let meta = d.metadata().map_err(|_| Skip::Unreadable)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+            return Err(Skip::Outside);
+        }
+        Ok(d)
+    }
+
+    /// The path Windows has for an open file, e.g. `\\?\E:\docs\a.txt`.
+    fn final_path(f: &File) -> Option<PathBuf> {
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: the handle is open while `f` lives; `buf` has room for
+            // `buf.len()` UTF-16 units. Flags 0: normalized, with the drive
+            // letter.
+            #[allow(unsafe_code)]
+            let n = unsafe {
+                GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+            } as usize;
+            if n == 0 || n > 32_768 {
+                return None;
+            }
+            if n < buf.len() {
+                return Some(PathBuf::from(OsString::from_wide(&buf[..n])));
+            }
+            buf.resize(n + 1, 0);
+        }
+    }
 }
 
 #[cfg(test)]

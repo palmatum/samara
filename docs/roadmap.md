@@ -66,7 +66,8 @@ rest.
   - [ ] files written to cloud-sync folders (OneDrive, Dropbox, iCloud
     Drive, Google Drive).
   - Follow-up: scan files already on a drive when it is plugged in, and
-    say which program wrote a file (with the kernel-level sensors).
+    files missed in a gap (a bounded walk that follows no links); say which
+    program wrote a file (with the kernel-level sensors).
 
 ## Next
 

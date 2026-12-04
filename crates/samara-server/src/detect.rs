@@ -736,6 +736,26 @@ fn describe(run: &[(i64, &SignIn)], window: i64) -> String {
 /// Agent-side DLP findings become alerts as reported. Redacted samples are
 /// left out: only detector names and counts are kept.
 fn dlp(d: &DlpViolation) -> Vec<Hit> {
+    let channel = samara_common::display_safe(&d.channel, 64);
+    // No matches and files not scanned: a gap in what the agent saw.
+    if d.matches.is_empty() && d.unscanned > 0 {
+        return vec![Hit {
+            kind: "dlp_violation",
+            key: "dlp:unscanned".into(),
+            title: samara_common::display_safe(
+                &format!("Files not scanned for sensitive data via {channel}"),
+                MAX_TITLE,
+            ),
+            severity: "medium",
+            detail: samara_common::display_safe(
+                &format!(
+                    "{} files written to {} weren't scanned: too many at once, or the system lost track",
+                    d.unscanned, d.resource
+                ),
+                MAX_DETAIL,
+            ),
+        }];
+    }
     let rule = d
         .matches
         .first()
@@ -754,7 +774,6 @@ fn dlp(d: &DlpViolation) -> Vec<Hit> {
             )
         })
         .collect();
-    let channel = samara_common::display_safe(&d.channel, 64);
     vec![Hit {
         kind: "dlp_violation",
         key: format!("dlp:{rule}"),
@@ -1043,6 +1062,40 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(hits[0].key, "dlp:unknown");
+        // A gap report alerts as a gap; with matches it is a finding.
+        let gap = DlpViolation {
+            channel: "usb".into(),
+            resource: "E:\\".into(),
+            unscanned: 12,
+            ..Default::default()
+        };
+        let hits = e.evaluate(&event::Kind::DlpViolation(gap.clone()));
+        assert_eq!(
+            (hits[0].kind, hits[0].key.as_str(), hits[0].severity),
+            ("dlp_violation", "dlp:unscanned", "medium")
+        );
+        assert_eq!(
+            hits[0].title,
+            "Files not scanned for sensitive data via usb"
+        );
+        assert!(
+            hits[0].detail.starts_with("12 files written to E:\\ "),
+            "{}",
+            hits[0].detail
+        );
+        let hits = e.evaluate(&event::Kind::DlpViolation(DlpViolation {
+            matches: vec![DlpMatch {
+                rule_id: "pci".into(),
+                detector: "credit_card".into(),
+                count: 1,
+                ..Default::default()
+            }],
+            ..gap
+        }));
+        assert_eq!(
+            (hits[0].kind, hits[0].key.as_str()),
+            ("dlp_violation", "dlp:pci")
+        );
     }
 
     #[test]

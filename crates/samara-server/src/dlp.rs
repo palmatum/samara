@@ -490,6 +490,7 @@ mod tests {
             truncated: true,
             skipped: 2,
             size: 99,
+            unscanned: 0,
         };
         let f = Finding::from_report(&d, i64::MAX, 10);
         assert_eq!(f.timestamp_ms, 10);
