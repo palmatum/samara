@@ -70,7 +70,8 @@ pub fn diskutil_says_removable(plist: &str) -> bool {
     }
     let flag = |k: &str| values.get(k).is_some_and(|n| n.has_tag_name("true"));
     let text = |k: &str| values.get(k).and_then(|n| n.text()).unwrap_or("");
-    if flag("Error") || text("MountPoint") == "/" || text("BusProtocol") == "Disk Image" {
+    // An error answer has none of these, so it is never removable.
+    if text("MountPoint") == "/" || text("BusProtocol") == "Disk Image" {
         return false;
     }
     flag("RemovableMediaOrExternalDevice")
@@ -281,6 +282,12 @@ mod tests {
             "<key>Error</key><true/><key>ErrorMessage</key><string>Could not find disk</string>",
         );
         assert!(!diskutil_says_removable(&boot));
+        // Booted from an external disk: still the boot volume.
+        let external_boot = plist(
+            "<key>BusProtocol</key><string>USB</string><key>Internal</key><false/>\
+             <key>MountPoint</key><string>/</string><key>RemovableMediaOrExternalDevice</key><true/>",
+        );
+        assert!(!diskutil_says_removable(&external_boot));
         assert!(!diskutil_says_removable(&recovery));
         assert!(!diskutil_says_removable(&image));
         assert!(!diskutil_says_removable(&error));

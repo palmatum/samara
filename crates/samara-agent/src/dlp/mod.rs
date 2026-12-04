@@ -150,7 +150,23 @@ fn open_inside(root: &Path, path: &Path) -> Result<File, Skip> {
     if !real.starts_with(&root) {
         return Err(Skip::Outside);
     }
-    let file = open_no_follow(&real)?;
+    #[cfg(unix)]
+    let device = {
+        use std::os::unix::fs::MetadataExt;
+        Some(
+            std::fs::metadata(&root)
+                .map_err(|_| Skip::Unreadable)?
+                .dev(),
+        )
+    };
+    #[cfg(not(unix))]
+    let device = None;
+    open_checked(&real, device)
+}
+
+/// Open `real` if it is a regular file, and (on Unix) on `device`.
+fn open_checked(real: &Path, device: Option<u64>) -> Result<File, Skip> {
+    let file = open_no_follow(real)?;
     // What was opened, not what the path named a moment ago.
     let meta = file.metadata().map_err(|_| Skip::Unreadable)?;
     if !meta.is_file() {
@@ -161,16 +177,14 @@ fn open_inside(root: &Path, path: &Path) -> Result<File, Skip> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let root_dev = std::fs::metadata(&root)
-            .map_err(|_| Skip::Unreadable)?
-            .dev();
-        if meta.dev() != root_dev {
+        if device.is_some_and(|d| d != meta.dev()) {
             return Err(Skip::Outside);
         }
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
+        let _ = device;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(Skip::NotAFile);

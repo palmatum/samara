@@ -155,6 +155,11 @@ fn files_are_read_only_inside_the_volume_and_only_if_regular() {
         assert_eq!(scan_file(&s, &root, &fifo, USB), Err(Skip::NotAFile));
         // And the final-component check holds on its own.
         assert_eq!(open_no_follow(&link).err(), Some(Skip::NotAFile));
+        // And a file on another device than the volume's is refused.
+        use std::os::unix::fs::MetadataExt;
+        let dev = std::fs::metadata(&root).unwrap().dev();
+        assert!(open_checked(&doc, Some(dev)).is_ok());
+        assert_eq!(open_checked(&doc, Some(dev ^ 1)).err(), Some(Skip::Outside));
     }
     // A big file is read up to the limit, and says so.
     let big = root.join("big.txt");
@@ -249,13 +254,11 @@ async fn files_written_to_a_watched_volume_are_reported_once_policy_covers_it() 
         std::fs::write(&secret, &two).unwrap();
         std::os::unix::fs::symlink(&secret, root.join("link.txt")).unwrap();
     }
-    // And a file isn't reported again while it hasn't changed.
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&doc)
-        .unwrap()
-        .sync_all()
-        .unwrap();
+    // And a file isn't reported again while its size and time haven't
+    // changed (a permission change is an event, but not new content).
+    let mut perms = std::fs::metadata(&doc).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&doc, perms).unwrap();
     assert!(
         next_finding(&mut rx, Duration::from_secs(5))
             .await

@@ -114,9 +114,7 @@ pub async fn run(
         tokio::select! {
             p = written.recv() => {
                 let Some(p) = p else { return };
-                if pending.len() < MAX_PENDING || pending.contains_key(&p) {
-                    pending.insert(p, Instant::now());
-                } else {
+                if !queue_file(&mut pending, p, Instant::now()) {
                     dropped += 1;
                 }
             }
@@ -218,6 +216,16 @@ pub async fn run(
     }
 }
 
+/// Note that `path` was written at `now`; false if it can't wait (too
+/// many files are waiting already). A file already waiting waits longer.
+fn queue_file(pending: &mut HashMap<PathBuf, Instant>, path: PathBuf, now: Instant) -> bool {
+    if pending.len() >= MAX_PENDING && !pending.contains_key(&path) {
+        return false;
+    }
+    pending.insert(path, now);
+    true
+}
+
 /// A recursive watcher on `root` that passes on the paths written.
 fn start(root: &Path, tx: mpsc::Sender<PathBuf>) -> notify::Result<notify::RecommendedWatcher> {
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -242,6 +250,25 @@ fn start(root: &Path, tx: mpsc::Sender<PathBuf>) -> notify::Result<notify::Recom
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_files_are_bounded() {
+        let mut pending = HashMap::new();
+        let t0 = Instant::now();
+        for i in 0..MAX_PENDING {
+            assert!(queue_file(
+                &mut pending,
+                PathBuf::from(format!("/v/{i}")),
+                t0
+            ));
+        }
+        assert!(!queue_file(&mut pending, PathBuf::from("/v/more"), t0));
+        assert_eq!(pending.len(), MAX_PENDING);
+        // One already waiting is still noted, and waits from its last write.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(queue_file(&mut pending, PathBuf::from("/v/7"), t1));
+        assert_eq!(pending[Path::new("/v/7")], t1);
+    }
 
     #[test]
     fn bookkeeping_files_are_ignored() {
