@@ -683,6 +683,8 @@ async fn session_info(State(s): State<AdminState>, headers: HeaderMap) -> Respon
     }
     Json(serde_json::json!({
         "signed_in": true,
+        // Also when signed in: the console offers SSO again when this ends.
+        "sso": s.auth.oidc.is_some(),
         "email": p.who,
         "role": p.role,
         "orgs": orgs,
