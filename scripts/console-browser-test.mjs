@@ -47,7 +47,7 @@ const failures = [];
 // Tags the console itself creates. Anything else in the page is injected markup.
 const ALLOWED_TAGS = ["header", "strong", "span", "label", "select", "option", "button", "main",
   "section", "h1", "h2", "p", "form", "input", "div", "table", "thead", "tbody", "tr", "th",
-  "td", "footer", "small", "script", "a", "textarea", "code"];
+  "td", "footer", "small", "script", "a", "textarea", "code", "nav", "fieldset", "legend", "h3"];
 const check = (ok, what) => { if (!ok) failures.push(what); console.log((ok ? "ok   " : "FAIL ") + what); };
 try {
   const wsUrl = await new Promise((resolve, reject) => {
@@ -90,6 +90,14 @@ try {
   await sleep(1500);
 
   check(await evaluate(`document.getElementById("dashboard").hidden === false`), "signed in, dashboard shown");
+  // Tabs: one panel at a time, starting with the devices.
+  const shownPanels = () => evaluate(`[...document.querySelectorAll("[role=tabpanel]")]
+    .filter((p) => !p.hidden).map((p) => p.id).join()`);
+  check(await shownPanels() === "tab-devices", "devices tab shown first, alone");
+  check(await evaluate(`document.getElementById("tabbtn-devices").ariaSelected === "true"
+    && document.getElementById("tabbtn-alerts").ariaSelected === "false"`), "selected tab marked for assistive tech");
+  check(/^[1-9]\d*$/.test(await evaluate(`document.getElementById("alerts-count").textContent`)),
+    "alerts tab shows the open alert count");
   check(await evaluate(`window.__xss === undefined`), "no payload executed");
   const tags = await evaluate(`[...new Set([...document.body.querySelectorAll("*")].map((e) => e.localName))]`);
   const foreign = tags.filter((t) => !ALLOWED_TAGS.includes(t));
@@ -148,7 +156,18 @@ try {
     && !document.getElementById("enroll-controls").hidden
     && !document.getElementById("compliance").hidden
     && !document.getElementById("detections").hidden
+    && !document.getElementById("tabbtn-policies").hidden
     && !document.getElementById("revoke-agent").hidden`), "owner sees every admin control");
+  const tabTo = async (name) => {
+    const ok = await click("#tabbtn-" + name);
+    check(ok && await shownPanels() === "tab-" + name, name + " tab shows its panel alone");
+  };
+  await tabTo("alerts");
+  // Arrow keys move along the tabs.
+  await evaluate(`document.getElementById("tabbtn-alerts").dispatchEvent(new KeyboardEvent("keydown",
+    { key: "ArrowRight", bubbles: true })); true`);
+  check(await shownPanels() === "tab-enrollment", "arrow key moves to the next tab");
+  await tabTo("alerts");
 
   const buttons = (label) => evaluate(`[...document.querySelectorAll("#alerts tbody button")]
     .filter((b) => b.textContent === ${JSON.stringify(label)}).length`);
@@ -170,6 +189,7 @@ try {
   check(await text("action-status") === "Alert resolved." && await buttons("Resolve") === 0,
     "detection alert resolved");
 
+  await tabTo("enrollment");
   await evaluate(`document.getElementById("enroll-uses").value = "2"; true`);
   check(await click("#enroll-create"), "enrollment button shown");
   await sleep(1500);
@@ -190,52 +210,142 @@ try {
   check(await text("action-status") === "Enrollment token revoked." &&
     await evaluate(`(${newRow})?.children[3].textContent === "Revoked"`), "new token revoked");
 
+  // Policies: forms for normal use, JSON for experts. Both send the same PUTs.
+  await tabTo("policies");
   await sleep(500);
-  check((await evaluate(`document.getElementById("compliance-json").value`)).includes('"rules"'),
-    "compliance rules loaded");
-  await evaluate(`document.getElementById("compliance-json").value = "{nope"; true`);
+  const value = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).value`);
+  const setValue = (id, v, ev) => evaluate(`(() => { const e = document.getElementById(${JSON.stringify(id)});
+    e.value = ${JSON.stringify(v)}; ${ev ? `e.dispatchEvent(new Event(${JSON.stringify(ev)}));` : ""} return true; })()`);
+  const modeOf = (label) => evaluate(`document.querySelector("#comp-checks select[aria-label=" +
+    JSON.stringify(${JSON.stringify(label)}) + "]")?.value`);
+  check(await evaluate(`document.querySelectorAll("#comp-checks tbody tr").length === 13
+    && document.getElementById("compliance-json").hidden`), "compliance form lists every check");
+  check(await click("#compliance-mode"), "compliance JSON mode offered");
+  check(await evaluate(`!document.getElementById("compliance-json").hidden
+    && document.getElementById("compliance-form").hidden`), "compliance JSON editor shown instead of the form");
+  check((await value("compliance-json")).includes('"rules"'), "compliance rules loaded");
+  await setValue("compliance-json", "{nope");
   await click("#compliance-save");
   await sleep(500);
   check((await text("compliance-msg")).startsWith("Not valid JSON"), "invalid JSON refused locally");
   // The server's rejection names the bad field: a payload, shown as text.
-  await evaluate(`document.getElementById("compliance-json").value =
-    JSON.stringify({ rules: [], [${JSON.stringify(fx.payloads[0])}]: 1 }); true`);
+  await setValue("compliance-json", JSON.stringify({ rules: [], [fx.payloads[0]]: 1 }));
   await click("#compliance-save");
   await sleep(1500);
   const refusal = await text("action-status");
   check(refusal.startsWith("Failed: HTTP 422") && refusal.includes(fx.payloads[0]),
     "server rejection shown as text");
   check(await text("compliance-msg") === "", "earlier message cleared on save");
-  await evaluate(`document.getElementById("compliance-json").value =
-    JSON.stringify({ rules: [{ check: "firewall", mode: "ignore" }] }); true`);
+  // And the form refuses what it can't show, staying in JSON mode.
+  await click("#compliance-mode");
+  check((await text("compliance-msg")).startsWith("Can't switch: policy: unknown field") &&
+    await evaluate(`document.getElementById("compliance-form").hidden`), "form refuses a policy it can't show");
+  await setValue("compliance-json", JSON.stringify({ rules: [{ check: "firewall", mode: "ignore" }] }));
   await click("#compliance-save");
   await sleep(1500);
   const saved = await text("compliance-msg");
   check(saved.startsWith("Saved as version"), "compliance rules saved" + (saved.startsWith("Saved") ? "" : ": " + saved + " / " + await text("action-status")));
-
-  check((await evaluate(`document.getElementById("detections-json").value`)).includes('"rules"'),
-    "detection rules loaded");
-  check((await text("detections-builtin")).includes("shadow_copy_deletion (critical)"),
-    "built-in detection rules listed");
-  await evaluate(`document.getElementById("detections-json").value =
-    JSON.stringify({ rules: [{ id: "x", title: "t", severity: "high", process: { executable: ["a*b"] } }] }); true`);
-  await click("#detections-save");
+  check(await click("#compliance-mode") && await modeOf("Firewall, all platforms") === "ignore",
+    "saved rule shown in the form");
+  // Now through the form only.
+  await evaluate(`(() => { const s = document.querySelector("#comp-checks select[aria-label=" +
+    JSON.stringify("Disk encryption (BitLocker, FileVault), macOS") + "]");
+    s.value = "advisory"; s.dispatchEvent(new Event("change")); return true; })()`);
+  await setValue("comp-lock", "10", "input");
+  await setValue("comp-min-macos", "14.6", "input");
+  check((await text("compliance-msg")).startsWith("Unsaved changes"), "form edits marked unsaved");
+  await click("#compliance-save");
   await sleep(1500);
-  check((await text("action-status")).startsWith("Failed: HTTP 422"), "invalid detection rule refused");
-  await evaluate(`document.getElementById("detections-json").value =
-    JSON.stringify({ disabled_builtin: ["certutil_download"], rules: [{ id: "ncat", title: "Netcat",
-      severity: "medium", process: { executable: ["*/ncat"] } }] }); true`);
+  check((await text("compliance-msg")).startsWith("Saved as version"), "compliance form saved");
+  check(await value("comp-lock") === "10" && await modeOf("Disk encryption (BitLocker, FileVault), macOS") === "advisory",
+    "form shows the saved policy after reload");
+  await click("#compliance-mode");
+  const cj = JSON.parse(await value("compliance-json"));
+  check(cj.max_screen_lock_secs === 600 && cj.min_os_version.macos === "14.6" &&
+    cj.rules.some((r) => r.check === "disk_encryption" && r.platform === "macos" && r.mode === "advisory") &&
+    cj.rules.some((r) => r.check === "firewall" && !r.platform && r.mode === "ignore") && cj.rules.length === 2,
+    "form built the policy the server saved");
+  await click("#compliance-mode");
+
+  check((await textOf("#det-builtin tbody td")).includes("shadow_copy_deletion") &&
+    await evaluate(`[...document.querySelectorAll("#det-builtin tbody tr")].some((r) =>
+      r.textContent.includes("shadow_copy_deletion") && r.children[2].textContent === "critical")`),
+    "built-in detection rules listed");
+  check(await evaluate(`(() => { const r = [...document.querySelectorAll("#det-builtin tbody tr")]
+    .find((r) => r.textContent.includes("certutil_download")); const box = r && r.querySelector("input");
+    if (!box || !box.checked) return false; box.click(); return !box.checked; })()`), "built-in rule turned off");
+  // A rule through the form. Its title is a payload: shown as text everywhere.
+  check(await click("#det-add") && !(await evaluate(`document.getElementById("det-editor").hidden`)),
+    "rule editor opens");
+  await setValue("det-title", fx.payloads[1], "input");
+  check(await value("det-id") === "script_window_xss_2_script", "rule ID made from the title");
+  await setValue("det-p-executable", "a*b");
+  await click("#det-apply");
+  check((await text("det-editor-msg")).includes("in the middle") &&
+    await evaluate(`document.querySelectorAll("#det-rules tbody td.empty").length === 1`),
+    "bad pattern refused in the editor");
+  check((await text("detections-msg")) !== "" && !(await click("#det-add")), "add disabled while editing");
+  await click("#detections-save");
+  check((await text("detections-msg")).startsWith("Add or cancel"), "save waits for the open rule");
+  await setValue("det-p-executable", "*/ncat\n*\\ncat.exe");
+  await click("#det-apply");
+  const ruleRow = `document.querySelector("#det-rules tbody tr")`;
+  check(await evaluate(`document.getElementById("det-editor").hidden
+    && ${ruleRow}.children[0].textContent === ${JSON.stringify(fx.payloads[1])}`), "rule added, title shown as text");
+  check((await text("detections-msg")).startsWith("Unsaved changes"), "new rule marked unsaved");
   await click("#detections-save");
   await sleep(1500);
   const savedD = await text("detections-msg");
-  check(savedD === "Saved as version 1.", "detection rules saved" + (savedD ? ": " + savedD : ""));
+  check(savedD === "Saved as version 1.", "detection rules saved from the form" + (savedD ? ": " + savedD : ""));
+  check(await evaluate(`${ruleRow}.children[0].textContent === ${JSON.stringify(fx.payloads[1])}
+    && ${ruleRow}.children[3].textContent === "Process starts: executable */ncat or *\\\\ncat.exe"`),
+    "saved rule reloaded from the server, as text");
+  // Edit it into a file rule.
+  check(await evaluate(`(() => { const b = [...${ruleRow}.querySelectorAll("button")].find((b) => b.textContent === "Edit");
+    if (!b) return false; b.click(); return true; })()`), "edit button shown");
+  check(await value("det-title") === fx.payloads[1] && await value("det-id") === "script_window_xss_2_script",
+    "editor opens with the rule");
+  await setValue("det-kind", "file", "change");
+  check(await evaluate(`document.getElementById("det-process").hidden && !document.getElementById("det-file").hidden`),
+    "file fields replace process fields");
+  await setValue("det-f-path", "*.pem");
+  await evaluate(`document.getElementById("det-f-op-delete").click(); true`);
+  await click("#det-apply");
+  await click("#detections-save");
+  await sleep(1500);
+  check(await text("detections-msg") === "Saved as version 2.", "edited rule saved");
+  check(await click("#detections-mode"), "detection JSON mode offered");
+  const dj = JSON.parse(await value("detections-json"));
+  check(JSON.stringify(dj) === JSON.stringify({ disabled_builtin: ["certutil_download"], rules: [{
+    id: "script_window_xss_2_script", title: fx.payloads[1], severity: "medium",
+    file: { path: ["*.pem"], operation: ["delete"] } }] }), "form built the detection policy the server saved");
+  await setValue("detections-json", JSON.stringify({ rules: [{ id: "x", title: "t", severity: "high", process: { executable: ["a*b"] } }] }));
+  await click("#detections-save");
+  await sleep(1500);
+  check((await text("action-status")).startsWith("Failed: HTTP 422"), "invalid detection rule refused");
+  await setValue("detections-json", JSON.stringify({ disabled_builtin: ["certutil_download"], rules: [{ id: "ncat", title: "Netcat",
+    severity: "medium", process: { executable: ["*/ncat"] } }] }));
+  await click("#detections-save");
+  await sleep(1500);
+  check(await text("detections-msg") === "Saved as version 3.", "detection rules saved as JSON");
+  check(await click("#detections-mode") &&
+    await evaluate(`${ruleRow}.children[1].textContent === "ncat"`), "JSON edits shown in the form");
 
+  await tabTo("devices");
   await evaluate(`window.confirm = () => true; true`);
   check(await click("#revoke-agent"), "revoke device button shown");
   await sleep(1500);
   check(await text("action-status") === "Device revoked." &&
     await evaluate(`document.getElementById("revoke-agent").hidden`), "device revoked");
 
+  // An unsaved draft and an open rule editor, which the org switch below must drop.
+  await tabTo("policies");
+  await click("#det-add");
+  await setValue("det-title", "Draft rule", "input");
+  await setValue("comp-lock", "3", "input");
+  await setValue("det-p-executable", " padded");
+  await click("#det-apply");
+  check((await text("det-editor-msg")).includes("starts or ends with a space"), "pattern with an outer space refused, not trimmed");
   const orgName = fx.payloads[0] + " " + fx.payloads[2]; // names are capped at 100
   await evaluate(`document.getElementById("new-org-name").value = ${JSON.stringify(orgName)}; true`);
   check(await click("#new-org-create"), "new organization button shown");
@@ -243,10 +353,16 @@ try {
   check(await text("action-status") === "Organization created." &&
     await evaluate(`document.getElementById("org").selectedOptions[0].textContent === ${JSON.stringify(orgName)}`),
     "new organization created and selected");
+  await sleep(1000);
+  check(await evaluate(`document.getElementById("det-editor").hidden && document.getElementById("det-title").value === ""
+    && document.querySelectorAll("#det-rules tbody td.empty").length === 1
+    && document.getElementById("comp-lock").value === ""
+    && document.querySelectorAll("#comp-checks tbody tr").length === 13`), "org switch drops the draft and shows the new org's policies");
   // Back to the first organization: its audit log has every action above.
   await evaluate(`const o = document.getElementById("org"); o.value = ${JSON.stringify(fx.org)};
     o.dispatchEvent(new Event("change")); true`);
   await sleep(1500);
+  await tabTo("audit");
   const actions = await evaluate(`[...document.querySelectorAll("#audit tbody td:nth-child(3)")].map((t) => t.textContent)`);
   for (const a of ["POST /orgs/{org}/alerts/{id}/acknowledge", "POST /orgs/{org}/enrollment-tokens",
     "POST /orgs/{org}/enrollment-tokens/{id}/revoke", "PUT /orgs/{org}/compliance",
@@ -261,6 +377,7 @@ try {
   check(tags2.every((t) => ALLOWED_TAGS.includes(t)), "admin actions render no markup");
 
   // A fresh enrollment URL on screen, to check sign-out forgets it.
+  await tabTo("enrollment");
   await click("#enroll-create");
   await sleep(1500);
   check((await evaluate(`document.getElementById("enroll-url").value`)).includes("/enroll/"),
@@ -274,7 +391,10 @@ try {
     && document.getElementById("enroll-url").value === ""
     && document.getElementById("compliance-json").value === ""
     && document.getElementById("detections-json").value === ""
-    && document.getElementById("detections-builtin").textContent === ""`), "sign out clears the dashboard");
+    && document.querySelectorAll("#det-builtin tr td, #det-rules tr td, #comp-checks tr td").length === 0
+    && ["det-title", "det-p-executable", "comp-lock", "comp-min-windows"].every((id) => document.getElementById(id).value === "")
+    && document.getElementById("alerts-count").textContent === ""
+    && document.getElementById("tabbtn-policies").hidden`), "sign out clears the dashboard");
   const before = events.filter((e) => e.method === "Network.requestWillBeSent").length;
   await sleep(6000);
   const after = events.filter((e) => e.method === "Network.requestWillBeSent").length;
@@ -311,6 +431,10 @@ try {
     await sleep(1500);
     const { data } = await s("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
     writeFileSync(shot, Buffer.from(data, "base64"));
+    await evaluate(`document.getElementById("tabbtn-policies").click(); true`);
+    await sleep(1000);
+    const policies = await s("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
+    writeFileSync(shot.replace(/(\.png)?$/, "-policies.png"), Buffer.from(policies.data, "base64"));
   }
 } finally {
   browser?.close();

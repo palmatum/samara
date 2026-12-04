@@ -272,9 +272,19 @@ scoped to one organization reaching another.
   lacks are hidden, but only as a convenience: the server checks the role,
   organization and CSRF token on every request. Revoking a device asks for
   confirmation. A new enrollment URL is shown once, in a read-only input,
-  and cleared on org switch and sign-out. Compliance rules are edited as
-  JSON, loaded on demand rather than polled, so a refresh never overwrites
-  an edit. Server error text (for example why a policy was rejected) is
+  and cleared on org switch and sign-out. Compliance and detection rules
+  are edited in forms, or as JSON in an expert mode. Both are loaded on
+  demand rather than polled, so a refresh never overwrites an edit. The
+  forms only build the same JSON for the same two PUTs; their checks are
+  hints, and the server validates every policy. Rule titles and patterns,
+  which any policy admin of the organization can set, are rendered as
+  text like endpoint data. JSON the form can't represent (an unknown
+  field) stays in the JSON editor rather than losing the field, and the
+  form never trims or rewrites a pattern (one with an outer space is
+  refused). Only the latest load renders, so a slow reload can't show,
+  and a later save restore, an older policy. The
+  sections are tabs, which are page state only (never in the URL); the
+  Policies tab is hidden below policy admin, as a convenience. Server error text (for example why a policy was rejected) is
   shown as text, capped at 300 characters. Endpoint-controlled strings (hostnames, OS versions, check
   titles and details) are rendered only as text nodes, never parsed as
   HTML. The page's one link is the sign-on link to `/auth/login`. The
@@ -410,17 +420,21 @@ every endpoint-controlled field. The browser test checks:
 - Trusted Types blocks `innerHTML`;
 - there is no password field;
 - nothing is in storage or cookies;
+- one tab panel is shown at a time, by click or arrow key;
 - as owner, every admin action works through the UI (acknowledge, resolve
   a detection alert (and no Resolve button on posture alerts), save
-  detection rules (an invalid pattern shows the 422), create
+  compliance and detection rules through the forms (a rule whose title is
+  a payload is shown as text after reloading from the server; a bad
+  pattern is refused in the editor; the form's JSON is exactly what the
+  server saved) and as JSON (an invalid pattern shows the 422), create
   and revoke an enrollment URL, reject invalid JSON locally, show the
   server's 422 text with a payload in it as text, save rules, revoke the
   device, create an organization with a payload name) and each appears in
   the audit table; no payload runs or becomes markup;
 - the enrollment URL is read-only, never page text, and forgotten on org
   switch;
-- sign-out clears the page (including the URL and the rules editor) and
-  stops polling;
+- sign-out clears the page (including the URL, the rule forms and editors)
+  and stops polling;
 - a response held in flight across sign-out is dropped.
 
 The audit log: `store.rs` (`audit_log_is_append_only_and_chained`;
