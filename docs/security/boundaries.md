@@ -924,9 +924,31 @@ alters its state, or silences it.
 surveillance store.
 
 **Controls**
-- The DLP engine reports **redacted** samples only (`redact`): values of up
-  to 8 alphanumerics are fully masked, and longer ones show only the last 4.
-  Raw matches never leave `samara-dlp`.
+- The DLP engine reports a **count and redacted samples** per classifier,
+  never a raw value (`Engine::scan`, docs/dlp.md). A sample is the match
+  with up to 40 bytes of context on its own line, and at most 3 samples per
+  classifier, each at most 160 characters. Every value any classifier found
+  in view is masked, widened so that none is shown in part. Identifiers keep
+  only their last 4 letters and digits when they have more than 8, and
+  shorter ones are fully masked. Secrets show only their length. Values
+  that overlap (one value matched by two classifiers) are masked as one, as
+  a secret if either is a secret, so a password that looks like an email
+  address shows no tail. Samples are made printable (`display_safe`).
+  Residual: context words around a match are shown as they are.
+- **Organization classifiers are bounded** (`CustomDetector::new`): an id
+  of 1-64 `[a-z0-9_]` that isn't a built-in's, a pattern of 1-512 bytes
+  compiled by the `regex` crate (linear-time matching, no backreferences)
+  with a 1 MiB program limit, a 1 MiB lazy-DFA cache and nesting depth 32,
+  and no pattern that matches empty text. At most 20 are used.
+- **Files are untrusted input to extraction** (`extract::text`). Office files
+  and zips are read only as stored or deflated entries; encrypted or
+  otherwise compressed ones are skipped and counted. Each entry is read at
+  most 16 MiB (a zip bomb inflates no further), at most 5,000 entries are
+  looked at, total text is capped at 32 MiB, and archives inside archives
+  are opened 2 deep. Office XML is read as a stream: no DTD, and no entity
+  beyond the five predefined ones and character references is expanded
+  (no XXE). Anything cut off by a limit is flagged `truncated`. Blind spots
+  are listed in docs/dlp.md.
 - The DLP engine has no I/O and is platform-independent, which makes it easy
   to test and fuzz.
 - **Agent reports are untrusted input.** Posture reports
@@ -983,13 +1005,16 @@ surveillance store.
   4 KiB, which bounds per-event memory across the per-org event cap.
   Posture events are stored as a count summary rather than the raw report.
 
-**Code:** `crates/samara-dlp/src/lib.rs`, `crates/samara-server/src/posture.rs`,
+**Code:** `crates/samara-dlp/src/{lib,detectors,extract}.rs`, `crates/samara-server/src/posture.rs`,
 `crates/samara-server/src/detect.rs`, `crates/samara-server/src/signin.rs`,
 `crates/samara-server/src/grpc.rs` (`report_events`), `store.rs` (`record_hits`,
 `add_sign_ins`).
 
-**Tests:** `samara-dlp` unit tests (including
-`redaction_never_leaks_short_values`), `posture::tests`, and
+**Tests:** `samara-dlp` unit tests (every built-in finds its data and not
+a near miss; samples mask every value in view, whole, and a value that is
+also a secret as one; custom classifiers bounded; Office text and XML
+entities; zip bombs, entry and depth limits; unreadable entries skipped),
+`posture::tests`, and
 `samara-e2e/tests/posture.rs` (`malformed_reports_are_dropped_alone_and_do_not_replace_good_posture`,
 `hostile_text_and_enums_are_neutralised`), `samara-e2e/tests/compliance.rs`
 (`a_flapping_agent_cannot_flood_alerts`,

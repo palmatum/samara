@@ -1,0 +1,140 @@
+# DLP content inspection
+
+`samara-dlp` is the engine that looks inside files. It has no I/O: the
+agent hands it a file's bytes and gets back one finding per classifier
+that matched. This page covers what it finds and what it reports. Policy
+and the channels it watches (USB, cloud sync folders, email, print) come
+in later changes.
+
+Try it on a file with the agent's developer command:
+
+```
+samara-agent scan report.docx
+```
+
+## What leaves the device
+
+For each classifier that matched, a finding has:
+
+- the classifier id and its category: `phi_pii`, `financial`, `secrets`
+  or `custom`;
+- how many matches there were;
+- up to 3 samples. A sample is a match with up to 40 bytes of context on
+  its own line, at most 160 characters.
+
+In a sample, **every** value any classifier found is masked, not just the
+one the sample is for. A value that crosses the edge of the context is
+masked whole, never shown in part.
+
+- Identifiers keep their last 4 letters and digits when they have more
+  than 8, so `123-45-6789` becomes `***-**-6789`. Shorter values are
+  fully masked: `01/02/1980` becomes `**/**/****`.
+- Secrets show only their length, such as `[secret, 23 chars]`. Any part
+  of a key or password helps guess it.
+- A value matched by two classifiers is masked as a secret if either one
+  is. A password that looks like an email address shows no tail.
+
+The words around a match are shown as they are, so a sample can show the
+label of a value ("Patient SSN ***-**-6789"). That is the point: it says
+what was found without showing it.
+
+## Built-in classifiers
+
+Several formats are too common to match on their own. Those classifiers
+need a keyword just before the value (up to 4 separators such as `:`,
+`#` or spaces), or a checksum.
+
+| Id | Finds | Check |
+|----|-------|-------|
+| **PHI / PII** | | |
+| `us_ssn` | Social Security number, `123-45-6789` or spaced | no 000, 666 or 9xx area; no 00 group or 0000 serial |
+| `us_ssn_bare` | 9 digits after "SSN" or "social security" | as above |
+| `us_itin` | Individual Taxpayer Identification number | 9xx and the ITIN group ranges |
+| `medicare_mbi` | Medicare Beneficiary Identifier | format (letters S, L, O, I, B, Z excluded) |
+| `npi` | National Provider Identifier after "NPI" | Luhn with the 80840 prefix |
+| `medical_record_number` | After "MRN", "medical record" or "patient id" | has a digit |
+| `date_of_birth` | A date after "DOB", "date of birth" or "birthdate" | |
+| `icd10_code` | ICD-10 code after "ICD", "diagnosis" or "dx" | |
+| `us_passport` | Passport number after "passport" | |
+| `email_address` | Email address | |
+| **Financial** | | |
+| `credit_card` | Card number (13-19 digits, Amex 4-6-5 too) | Luhn; one kind of separator; not all one digit |
+| `iban` | International bank account number | ISO 13616 mod 97 |
+| `aba_routing` | US routing number after "routing", "ABA" or "RTN" | ABA checksum |
+| `bank_account` | 6-17 digits after "account" or "acct" | |
+| **Secrets** | | |
+| `aws_access_key` | AWS access key ID | |
+| `aws_secret_key` | 40-character key near "aws" and "secret" | |
+| `private_key` | PEM or PGP private key header | |
+| `github_token` | GitHub tokens (`ghp_` and others, fine-grained) | |
+| `gitlab_token` | GitLab personal access token | |
+| `slack_token` | Slack bot, user and app tokens | |
+| `slack_webhook` | Slack incoming webhook URL | |
+| `google_api_key` | Google API key | |
+| `stripe_key` | Stripe live secret or restricted key | |
+| `jwt` | JSON Web Token | |
+| `azure_storage_key` | Azure storage `AccountKey=` | |
+| `password_assignment` | `password = ...` and the like, 8-64 chars | |
+| `credential_url` | Password in a database or service URL | |
+
+Categories map to frameworks: PHI/PII to HIPAA, financial to SOC 2, and
+secrets to both.
+
+## Your own classifiers
+
+An organization can add up to 20 classifiers of its own, each a regular
+expression. Matching uses the `regex` crate, which runs in time linear in
+the text, and has no backreferences or lookaround. A pattern:
+
+- has an id of 1-64 `a-z`, `0-9` and `_` that isn't a built-in's;
+- is 1-512 bytes long;
+- must compile within 1 MiB. Long repeats of Unicode classes are large:
+  `\w{20}` fits but `\w{64}` doesn't. Use `[A-Za-z0-9_]{64}` instead;
+- must not match empty text.
+
+A group named `v` marks the value to mask, so the rest of the match stays
+readable. For example, `EMP-(?P<v>\d{6})` shows `EMP-******`. Without one,
+the whole match is masked.
+
+## Documents
+
+Before scanning, `extract::text` turns a file into text:
+
+- **Word, Excel and PowerPoint** (`.docx`, `.xlsx`, `.pptx`): the text of
+  the body, headers and footers, notes, comments, shared strings, sheets
+  and slides. Table cells and spreadsheet cells are kept apart by tabs, and
+  paragraphs and rows by newlines, so a label and its value stay on one
+  line. Files embedded in them are read too.
+- **Zip archives**: each entry, and zips inside zips, 2 levels deep.
+- **UTF-16 text** with a byte-order mark, converted.
+- Anything else is scanned as it is.
+
+Files are untrusted, so extraction is bounded:
+
+- total text at most 32 MiB;
+- each entry read at most 16 MiB, so a zip bomb inflates no further;
+- at most 5,000 entries;
+- only stored and deflated entries are read. Encrypted entries, and other
+  compression methods, are skipped and counted;
+- XML is read as a stream. No DTD is loaded, and only the five predefined
+  entities and character references are expanded.
+
+When a limit cuts something off, the result says so (`truncated`), as it
+does for entries it couldn't read (`skipped`).
+
+## Blind spots
+
+- PDFs, images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and
+  other archive formats (7z, rar, tar, gzip) are scanned as raw bytes.
+  Their compressed text isn't seen.
+- Password-protected Office files and encrypted zip entries can't be read.
+  They are counted as skipped, so a policy can treat them as unscannable.
+- Office document properties (title, author) and other non-text parts
+  aren't read.
+- A value split by formatting inside a Word run is joined. A value split
+  across table cells or lines isn't.
+- Keyword-anchored classifiers miss values without their keyword. That is
+  the trade for fewer false positives.
+- Someone determined to get data out can encode or encrypt it first.
+  Content inspection catches mistakes and casual misuse, not every
+  adversary.

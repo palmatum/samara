@@ -3,117 +3,327 @@
 //! Content inspection engine for Samara DLP.
 //!
 //! This crate is platform-independent and has no I/O: callers hand it bytes
-//! (file contents, clipboard text, upload bodies) and get back matches. That
-//! keeps it fast to test and easy to fuzz.
+//! (a file's contents) and get back findings. [`extract::text`] turns
+//! documents (Office files, zips, UTF-16 text) into scannable text first.
+//! That keeps it fast to test and easy to fuzz.
+//!
+//! What leaves the device is a [`Finding`] per classifier: how many matches,
+//! and a few short, redacted samples. The raw value is never kept: a sample
+//! shows the words around a match with the match (and any other match in
+//! view) masked. See `docs/dlp.md`.
 
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
+mod detectors;
+pub mod extract;
 
-use regex::bytes::Regex;
+use regex::bytes::{Regex, RegexBuilder};
 
-/// A single detector hit. `redacted` is safe to log or ship to the server;
-/// the raw sensitive value is never stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Match {
-    pub detector: &'static str,
-    pub offset: usize,
-    pub redacted: String,
+pub use detectors::{DETECTORS, Detector, detector};
+
+/// What kind of data a classifier finds, for compliance mapping: PHI/PII
+/// (HIPAA), secrets (HIPAA and SOC 2), financial (SOC 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Category {
+    PhiPii,
+    Financial,
+    Secrets,
+    Custom,
 }
 
-/// A built-in detector: a regex pre-filter plus an optional validator to cut
-/// false positives (e.g. Luhn for card numbers).
-pub struct Detector {
-    pub id: &'static str,
-    pub description: &'static str,
-    regex: &'static LazyLock<Regex>,
+impl Category {
+    pub fn id(self) -> &'static str {
+        match self {
+            Category::PhiPii => "phi_pii",
+            Category::Financial => "financial",
+            Category::Secrets => "secrets",
+            Category::Custom => "custom",
+        }
+    }
+}
+
+/// Samples kept per classifier.
+pub const MAX_SAMPLES: usize = 3;
+/// Characters of a sample, around the masked match.
+pub const MAX_SAMPLE_CHARS: usize = 160;
+/// Bytes of context taken on each side of a match (within its line).
+const CONTEXT: usize = 40;
+
+/// Limits on an organization's own classifiers, which come from policy.
+pub const MAX_CUSTOM_PATTERN: usize = 512;
+pub const MAX_CUSTOM: usize = 20;
+
+/// An organization's own classifier: a regular expression from policy.
+#[derive(Debug, Clone)]
+pub struct CustomDetector {
+    id: String,
+    name: String,
+    regex: Regex,
+}
+
+impl CustomDetector {
+    /// Compile a custom classifier. Patterns are bounded: at most
+    /// [`MAX_CUSTOM_PATTERN`] bytes, a small compiled size, shallow nesting,
+    /// and they must not match empty text (which would match everywhere).
+    /// A `v` group, if present, marks the value to mask; else the match.
+    pub fn new(id: &str, name: &str, pattern: &str) -> Result<Self, String> {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err("id must be 1-64 of a-z, 0-9 and _".into());
+        }
+        if detector(id).is_some() {
+            return Err(format!("{id} is a built-in classifier"));
+        }
+        if pattern.is_empty() || pattern.len() > MAX_CUSTOM_PATTERN {
+            return Err(format!("pattern must be 1-{MAX_CUSTOM_PATTERN} bytes"));
+        }
+        let regex = RegexBuilder::new(pattern)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .nest_limit(32)
+            .build()
+            .map_err(|e| match e {
+                regex::Error::CompiledTooBig(_) => {
+                    "pattern is too complex (long repeats of \\w or . are large; try [A-Za-z0-9_]{n})"
+                        .to_string()
+                }
+                _ => "pattern is not a valid regular expression".to_string(),
+            })?;
+        if regex.is_match(b"") {
+            return Err("pattern matches empty text".into());
+        }
+        Ok(Self {
+            id: id.into(),
+            name: name.chars().take(100).collect(),
+            regex,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// What one classifier found in some text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub detector: String,
+    pub category: Category,
+    pub count: u32,
+    /// Up to [`MAX_SAMPLES`] redacted samples: the match in context, masked.
+    pub samples: Vec<String>,
+}
+
+/// A set of classifiers to scan with.
+#[derive(Debug, Clone, Default)]
+pub struct Engine {
+    builtin: Vec<&'static Detector>,
+    custom: Vec<CustomDetector>,
+}
+
+struct Classifier<'a> {
+    id: &'a str,
+    category: Category,
+    regex: &'a Regex,
     validate: fn(&[u8]) -> bool,
 }
 
-fn always(_: &[u8]) -> bool {
-    true
-}
+impl Engine {
+    /// Every built-in classifier.
+    pub fn all() -> Self {
+        Self {
+            builtin: DETECTORS.iter().collect(),
+            custom: vec![],
+        }
+    }
 
-macro_rules! re {
-    ($name:ident, $pat:expr) => {
-        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pat).expect("valid regex"));
-    };
-}
-
-re!(CREDIT_CARD, r"\b(?:\d[ -]?){12,18}\d\b");
-re!(US_SSN, r"\b(\d{3})-(\d{2})-(\d{4})\b");
-re!(AWS_ACCESS_KEY, r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b");
-re!(
-    PRIVATE_KEY,
-    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----"
-);
-
-/// All built-in detectors, addressable by id from policy rules.
-pub static DETECTORS: &[Detector] = &[
-    Detector {
-        id: "credit_card",
-        description: "Payment card number (Luhn-validated)",
-        regex: &CREDIT_CARD,
-        validate: luhn_valid,
-    },
-    Detector {
-        id: "us_ssn",
-        description: "US Social Security Number",
-        regex: &US_SSN,
-        validate: ssn_valid,
-    },
-    Detector {
-        id: "aws_access_key",
-        description: "AWS access key id",
-        regex: &AWS_ACCESS_KEY,
-        validate: always,
-    },
-    Detector {
-        id: "private_key",
-        description: "PEM-encoded private key",
-        regex: &PRIVATE_KEY,
-        validate: always,
-    },
-];
-
-pub fn detector(id: &str) -> Option<&'static Detector> {
-    DETECTORS.iter().find(|d| d.id == id)
-}
-
-/// Scan `data` with the given detectors and return every validated match.
-pub fn scan(data: &[u8], detectors: &[&Detector]) -> Vec<Match> {
-    let mut out = Vec::new();
-    for d in detectors {
-        for m in d.regex.find_iter(data) {
-            if (d.validate)(m.as_bytes()) {
-                out.push(Match {
-                    detector: d.id,
-                    offset: m.start(),
-                    redacted: redact(m.as_bytes()),
-                });
+    /// The named built-ins (unknown ids are returned, not used) and custom
+    /// classifiers (at most [`MAX_CUSTOM`]).
+    pub fn new<'a>(
+        builtin: impl IntoIterator<Item = &'a str>,
+        mut custom: Vec<CustomDetector>,
+    ) -> (Self, Vec<String>) {
+        let mut unknown = vec![];
+        let mut chosen: Vec<&'static Detector> = vec![];
+        for id in builtin {
+            match detector(id) {
+                Some(d) if !chosen.iter().any(|c| c.id == d.id) => chosen.push(d),
+                Some(_) => {}
+                None => unknown.push(id.to_string()),
             }
+        }
+        custom.truncate(MAX_CUSTOM);
+        (
+            Self {
+                builtin: chosen,
+                custom,
+            },
+            unknown,
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.builtin.is_empty() && self.custom.is_empty()
+    }
+
+    fn classifiers(&self) -> impl Iterator<Item = Classifier<'_>> {
+        let builtin = self.builtin.iter().map(|d| Classifier {
+            id: d.id,
+            category: d.category,
+            regex: d.regex,
+            validate: d.validate,
+        });
+        let custom = self.custom.iter().map(|c| Classifier {
+            id: &c.id,
+            category: Category::Custom,
+            regex: &c.regex,
+            validate: |_| true,
+        });
+        builtin.chain(custom)
+    }
+
+    /// Scan `text`: one [`Finding`] per classifier that matched, in
+    /// classifier order.
+    pub fn scan(&self, text: &[u8]) -> Vec<Finding> {
+        struct Hits<'a> {
+            id: &'a str,
+            category: Category,
+            count: u32,
+            first: Vec<(usize, usize)>,
+        }
+        let mut hits: Vec<Hits> = vec![];
+        // Every value found, to mask any that show up in another's sample.
+        let mut spans: Vec<(usize, usize, Category)> = vec![];
+        for c in self.classifiers() {
+            let mut h = Hits {
+                id: c.id,
+                category: c.category,
+                count: 0,
+                first: vec![],
+            };
+            for caps in c.regex.captures_iter(text) {
+                let Some(m) = caps.name("v").or_else(|| caps.get(0)) else {
+                    continue;
+                };
+                if m.is_empty() || !(c.validate)(m.as_bytes()) {
+                    continue;
+                }
+                h.count = h.count.saturating_add(1);
+                if h.first.len() < MAX_SAMPLES {
+                    h.first.push((m.start(), m.end()));
+                }
+                spans.push((m.start(), m.end(), c.category));
+            }
+            if h.count > 0 {
+                hits.push(h);
+            }
+        }
+        let spans = merge(spans);
+        hits.into_iter()
+            .map(|h| Finding {
+                detector: h.id.to_string(),
+                category: h.category,
+                count: h.count,
+                samples: h
+                    .first
+                    .iter()
+                    .map(|&(s, e)| sample(text, s, e, &spans))
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+/// Found values as disjoint spans, sorted. Values that overlap (one value
+/// matched by two classifiers, or two values sharing text) become one span,
+/// masked as a secret if any of them is one, so a sample never shows part
+/// of a secret under a weaker classifier's masking.
+fn merge(mut spans: Vec<(usize, usize, Category)>) -> Vec<(usize, usize, Category)> {
+    spans.sort_unstable();
+    let mut out: Vec<(usize, usize, Category)> = Vec::with_capacity(spans.len());
+    for (s, e, c) in spans {
+        match out.last_mut() {
+            Some(last) if s < last.1 => {
+                last.1 = last.1.max(e);
+                if c == Category::Secrets {
+                    last.2 = c;
+                }
+            }
+            _ => out.push((s, e, c)),
         }
     }
     out
 }
 
-/// Count matches per detector id.
-pub fn summarize(matches: &[Match]) -> BTreeMap<&'static str, usize> {
-    let mut counts = BTreeMap::new();
-    for m in matches {
-        *counts.entry(m.detector).or_insert(0) += 1;
+/// The match at `start..end` with up to [`CONTEXT`] bytes either side on
+/// its line, every found value in view masked, made printable.
+fn sample(text: &[u8], start: usize, end: usize, spans: &[(usize, usize, Category)]) -> String {
+    let line_start = text[..start]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let line_end = text[end..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(text.len(), |i| end + i);
+    let mut from = start.saturating_sub(CONTEXT).max(line_start);
+    let mut to = (end + CONTEXT).min(line_end);
+    // Widen to whole values, so none is cut and shown in part.
+    for &(s, e, _) in spans {
+        if s < from && e > from {
+            from = s;
+        }
+        if s < to && e > to {
+            to = e;
+        }
     }
-    counts
+    let mut out: Vec<u8> = vec![];
+    if from > line_start {
+        out.extend("…".as_bytes());
+    }
+    let mut i = from;
+    // Spans are disjoint and sorted, and none crosses `from` or `to`.
+    for &(s, e, category) in spans.iter().filter(|(s, e, _)| *e > from && *s < to) {
+        out.extend(&text[i..s]);
+        out.extend(redact(&text[s..e], category).as_bytes());
+        i = e;
+    }
+    if i < to {
+        out.extend(&text[i..to]);
+    }
+    if to < line_end {
+        out.extend("…".as_bytes());
+    }
+    let s = String::from_utf8_lossy(&out);
+    let printable: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let printable = printable.split_whitespace().collect::<Vec<_>>().join(" ");
+    samara_common::display_safe(&printable, MAX_SAMPLE_CHARS)
 }
 
-/// Keep at most the last 4 alphanumeric characters; mask the rest.
-pub fn redact(raw: &[u8]) -> String {
+/// Mask a value. Identifiers keep their last 4 letters and digits when
+/// they have more than 8 (`***-**-6789`); shorter ones keep none. Secrets
+/// show only their length: any part of a password or random key helps
+/// guess it, and the classifier already names the kind.
+pub fn redact(raw: &[u8], category: Category) -> String {
     let s = String::from_utf8_lossy(raw);
-    let total = s.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    if category == Category::Secrets {
+        return format!("[secret, {} chars]", s.chars().count());
+    }
+    let total = s.chars().filter(|c| c.is_alphanumeric()).count();
     let keep = if total > 8 { 4 } else { 0 };
     let mut seen = 0;
     s.chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() {
+            if c.is_alphanumeric() {
                 seen += 1;
                 if seen > total - keep { c } else { '*' }
             } else {
@@ -123,72 +333,5 @@ pub fn redact(raw: &[u8]) -> String {
         .collect()
 }
 
-fn luhn_valid(raw: &[u8]) -> bool {
-    let digits: Vec<u32> = raw
-        .iter()
-        .filter(|b| b.is_ascii_digit())
-        .map(|b| u32::from(b - b'0'))
-        .collect();
-    if !(13..=19).contains(&digits.len()) {
-        return false;
-    }
-    let sum: u32 = digits
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(i, &d)| {
-            if i % 2 == 1 {
-                let x = d * 2;
-                if x > 9 { x - 9 } else { x }
-            } else {
-                d
-            }
-        })
-        .sum();
-    sum.is_multiple_of(10)
-}
-
-fn ssn_valid(raw: &[u8]) -> bool {
-    let s = std::str::from_utf8(raw).unwrap_or_default();
-    let mut parts = s.split('-');
-    let (Some(a), Some(g), Some(n)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    a != "000" && a != "666" && !a.starts_with('9') && g != "00" && n != "0000"
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn all() -> Vec<&'static Detector> {
-        DETECTORS.iter().collect()
-    }
-
-    #[test]
-    fn detects_valid_card_and_rejects_invalid() {
-        let hits = scan(b"card 4111 1111 1111 1111 and 4111 1111 1111 1112", &all());
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].detector, "credit_card");
-        assert_eq!(hits[0].redacted, "**** **** **** 1111");
-    }
-
-    #[test]
-    fn ssn_rules() {
-        assert_eq!(scan(b"ssn 123-45-6789", &all()).len(), 1);
-        assert!(scan(b"ssn 000-45-6789 666-12-3456", &all()).is_empty());
-    }
-
-    #[test]
-    fn aws_and_private_key() {
-        let data = b"AKIAIOSFODNN7EXAMPLE\n-----BEGIN RSA PRIVATE KEY-----";
-        let counts = summarize(&scan(data, &all()));
-        assert_eq!(counts.get("aws_access_key"), Some(&1));
-        assert_eq!(counts.get("private_key"), Some(&1));
-    }
-
-    #[test]
-    fn redaction_never_leaks_short_values() {
-        assert_eq!(redact(b"12345678"), "********");
-    }
-}
+mod tests;
