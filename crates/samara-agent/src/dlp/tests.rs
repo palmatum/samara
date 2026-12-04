@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Samara contributors
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use samara_proto::v1::{Action, DlpClassifier, DlpRule, DlpViolation, Policy, event};
+use tokio::sync::watch;
+
+use super::watch::{Discover, Root};
+use super::*;
+
+fn rule(id: &str, detectors: &[&str], channels: &[&str], min: u32) -> DlpRule {
+    DlpRule {
+        id: id.into(),
+        name: id.into(),
+        detectors: detectors.iter().map(|d| d.to_string()).collect(),
+        min_matches: min,
+        action: Action::Alert as i32,
+        channels: channels.iter().map(|c| c.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+fn policy() -> Policy {
+    Policy {
+        version: 1,
+        dlp_rules: vec![
+            rule("ssn_usb", &["us_ssn"], &["usb"], 2),
+            rule("emp", &["employee_id"], &[], 1),
+            rule("cards_email", &["credit_card"], &["email"], 1),
+        ],
+        dlp_classifiers: vec![DlpClassifier {
+            id: "employee_id".into(),
+            name: "Employee ID".into(),
+            pattern: r"EMP-(?P<v>\d{6})".into(),
+            secret: false,
+        }],
+        ..Default::default()
+    }
+}
+
+// Test values, built so the source holds no whole one.
+fn ssn(n: u32) -> String {
+    format!("SSN: {}-{}-{:04}", "123", "45", 6780 + n)
+}
+fn card() -> String {
+    ["4111", "1111", "1111", "1111"].join(" ")
+}
+
+fn rules_of(v: &[DlpViolation]) -> Vec<&str> {
+    v.iter().map(|v| v.matches[0].rule_id.as_str()).collect()
+}
+
+#[test]
+fn rules_fire_on_their_channels_classifiers_and_counts() {
+    let s = Scanner::new(&policy());
+    assert!(s.covers("usb") && s.covers("print"));
+    let one = ssn(1);
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    // One SSN is below the rule's two.
+    assert!(s.evaluate("usb", one.as_bytes()).is_empty());
+    let v = s.evaluate("usb", two.as_bytes());
+    assert_eq!(rules_of(&v), ["ssn_usb"]);
+    assert_eq!(v[0].channel, "usb");
+    assert_eq!(v[0].matches[0].count, 2);
+    assert_eq!(
+        v[0].action_taken,
+        Action::Audit as i32,
+        "agents can't block yet"
+    );
+    // Only masked samples leave: no whole value in what's reported.
+    let shown = format!("{v:?}");
+    assert!(!shown.contains("45-678"), "{shown}");
+    // Not on a channel the rule doesn't name.
+    assert!(s.evaluate("print", two.as_bytes()).is_empty());
+    // The org's own classifier, on every channel; and only the rule's own
+    // classifiers are reported with it.
+    let mixed = format!("EMP-123456 {} {}", card(), ssn(3));
+    let v = s.evaluate("usb", mixed.as_bytes());
+    assert_eq!(rules_of(&v), ["emp"]);
+    assert!(v[0].matches.iter().all(|m| m.detector == "employee_id"));
+    assert_eq!(
+        rules_of(&s.evaluate("email", mixed.as_bytes())),
+        ["emp", "cards_email"]
+    );
+    // No rule for USB: not covered.
+    let only_email = Policy {
+        dlp_rules: vec![rule("cards_email", &["credit_card"], &["email"], 1)],
+        ..Default::default()
+    };
+    let s = Scanner::new(&only_email);
+    assert!(!s.covers("usb"));
+    assert!(s.evaluate("usb", card().as_bytes()).is_empty());
+    assert!(!Scanner::default().covers("usb"));
+    // A classifier that doesn't compile is left out, not fatal.
+    let mut broken = policy();
+    broken.dlp_classifiers[0].pattern = "(".into();
+    let s = Scanner::new(&broken);
+    assert!(s.evaluate("usb", b"EMP-123456").is_empty());
+    assert_eq!(rules_of(&s.evaluate("usb", two.as_bytes())), ["ssn_usb"]);
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("samara-dlp-{name}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn files_are_read_only_inside_the_volume_and_only_if_regular() {
+    let s = Scanner::new(&policy());
+    let root = tmp("vol");
+    let outside = tmp("outside");
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    let doc = root.join("patients.txt");
+    std::fs::write(&doc, &two).unwrap();
+    let v = scan_file(&s, &root, &doc, USB).unwrap();
+    assert_eq!(rules_of(&v), ["ssn_usb"]);
+    assert_eq!(v[0].resource, doc.display().to_string());
+    assert_eq!(v[0].size, two.len() as u64);
+    assert!(!v[0].truncated);
+    // A directory isn't a file.
+    std::fs::create_dir(root.join("dir")).unwrap();
+    assert_eq!(
+        scan_file(&s, &root, &root.join("dir"), USB),
+        Err(Skip::NotAFile)
+    );
+    assert_eq!(
+        scan_file(&s, &root, &root.join("gone"), USB),
+        Err(Skip::Unreadable)
+    );
+    #[cfg(unix)]
+    {
+        // A link on the volume to a file elsewhere isn't followed out.
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, &two).unwrap();
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert_eq!(scan_file(&s, &root, &link, USB), Err(Skip::Outside));
+        // Nor is a linked directory.
+        std::os::unix::fs::symlink(&outside, root.join("d")).unwrap();
+        assert_eq!(
+            scan_file(&s, &root, &root.join("d/secret.txt"), USB),
+            Err(Skip::Outside)
+        );
+        // A pipe is refused without waiting for a writer.
+        let fifo = root.join("pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        assert_eq!(scan_file(&s, &root, &fifo, USB), Err(Skip::NotAFile));
+        // And the final-component check holds on its own.
+        assert_eq!(open_no_follow(&link).err(), Some(Skip::NotAFile));
+    }
+    // A big file is read up to the limit, and says so.
+    let big = root.join("big.txt");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&big).unwrap();
+        f.write_all(two.as_bytes()).unwrap();
+        f.set_len(MAX_READ + 10).unwrap();
+        f.flush().unwrap();
+    }
+    let v = scan_file(&s, &root, &big, USB).unwrap();
+    assert_eq!(rules_of(&v), ["ssn_usb"]);
+    assert!(v[0].truncated && v[0].size == MAX_READ + 10);
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&outside).unwrap();
+}
+
+struct Fixed(Vec<Root>);
+
+impl Discover for Fixed {
+    async fn roots(&mut self) -> Vec<Root> {
+        self.0.clone()
+    }
+}
+
+async fn next_finding(
+    rx: &mut crate::collectors::EventQueue,
+    within: Duration,
+) -> Option<DlpViolation> {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(ev)) => {
+                if let Some(event::Kind::DlpViolation(v)) = ev.kind {
+                    return Some(v);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn canon(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_written_to_a_watched_volume_are_reported_once_policy_covers_it() {
+    let root = canon(&tmp("watch"));
+    let outside = tmp("watch-outside");
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let no_usb = Policy {
+        dlp_rules: vec![rule("cards_email", &["credit_card"], &["email"], 1)],
+        ..Default::default()
+    };
+    let (scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&no_usb)));
+    let task = tokio::spawn(super::watch::run(
+        sink,
+        scanner_rx,
+        Fixed(vec![Root {
+            path: root.clone(),
+            channel: USB,
+        }]),
+    ));
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // No rule covers USB: the volume isn't watched.
+    std::fs::write(root.join("early.txt"), &two).unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(4))
+            .await
+            .is_none()
+    );
+
+    scanner.send_replace(Arc::new(Scanner::new(&policy())));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let doc = root.join("patients.txt");
+    std::fs::write(&doc, &two).unwrap();
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("finding for a file written to the volume");
+    assert_eq!(rules_of(std::slice::from_ref(&v)), ["ssn_usb"]);
+    assert_eq!(canon(Path::new(&v.resource)), doc);
+    assert_eq!(v.channel, "usb");
+
+    // Bookkeeping files and links out of the volume aren't reported.
+    std::fs::create_dir_all(root.join(".Spotlight-V100")).unwrap();
+    std::fs::write(root.join(".Spotlight-V100/store.txt"), &two).unwrap();
+    #[cfg(unix)]
+    {
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, &two).unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("link.txt")).unwrap();
+    }
+    // And a file isn't reported again while it hasn't changed.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&doc)
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(5))
+            .await
+            .is_none()
+    );
+
+    // Policy no longer covers USB: watching stops.
+    scanner.send_replace(Arc::new(Scanner::new(&no_usb)));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    std::fs::write(root.join("late.txt"), &two).unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(5))
+            .await
+            .is_none()
+    );
+
+    task.abort();
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&outside).unwrap();
+}

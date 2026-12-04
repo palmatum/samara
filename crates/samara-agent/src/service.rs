@@ -9,11 +9,14 @@ use samara_proto::v1::agent_service_client::AgentServiceClient;
 use samara_proto::v1::{
     Event, GetPolicyRequest, HeartbeatRequest, Policy, RenewCertificateRequest,
 };
+use std::sync::Arc;
+
 use tokio::sync::watch;
 use tonic::transport::Channel;
 use tracing::{info, warn};
 
 use crate::collectors;
+use crate::dlp;
 use crate::identity;
 use crate::posture;
 use crate::state::{self, Status, Store};
@@ -40,6 +43,13 @@ pub async fn run(store: Store) -> Result<()> {
     // On macOS sign-ins come from the process sensor's eslogger.
     #[cfg(windows)]
     tokio::spawn(collectors::seclog::run(tx.clone(), sensor_status.clone()));
+    // DLP watches removable drives once a policy rule covers them.
+    let (scanner, scanner_rx) = watch::channel(Arc::new(dlp::Scanner::default()));
+    tokio::spawn(dlp::watch::run(
+        tx.clone(),
+        scanner_rx,
+        dlp::watch::Removable::default(),
+    ));
     let (posture_interval, posture_interval_rx) = watch::channel(0u32);
     let outbox = posture::Outbox::default();
     tokio::spawn(posture::run(
@@ -62,7 +72,11 @@ pub async fn run(store: Store) -> Result<()> {
                 client = Some(transport::connect_anchored(&target, &roots, &identity).await?);
             }
             let c = client.as_mut().expect("connected above");
+            let version = policy.version;
             let rotated = sync_once(&store, c, &mut policy, &mut rx, &outbox, &mut status).await?;
+            if policy.version != version {
+                scanner.send_replace(Arc::new(dlp::Scanner::new(&policy)));
+            }
             posture_interval.send_if_modified(|v| {
                 let changed = *v != policy.posture_interval_secs;
                 *v = policy.posture_interval_secs;
@@ -112,7 +126,10 @@ pub async fn run(store: Store) -> Result<()> {
 
 /// Resolves once the event queue is at least half full.
 async fn filling(rx: &collectors::EventQueue) {
-    while rx.len() < QUEUE_CAPACITY / 2 && rx.sign_ins() < collectors::SIGN_IN_CAPACITY / 2 {
+    while rx.len() < QUEUE_CAPACITY / 2
+        && rx.sign_ins() < collectors::SIGN_IN_CAPACITY / 2
+        && rx.dlp() < collectors::DLP_CAPACITY / 2
+    {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
@@ -124,7 +141,9 @@ async fn upload_queued(
     rx: &mut collectors::EventQueue,
     mut upload: impl AsyncFnMut(Vec<Event>) -> Result<()>,
 ) -> Result<()> {
-    for _ in 0..(QUEUE_CAPACITY + collectors::SIGN_IN_CAPACITY).div_ceil(MAX_BATCH) {
+    for _ in 0..(QUEUE_CAPACITY + collectors::SIGN_IN_CAPACITY + collectors::DLP_CAPACITY)
+        .div_ceil(MAX_BATCH)
+    {
         let mut batch = Vec::new();
         while batch.len() < MAX_BATCH {
             match rx.try_recv() {
@@ -268,7 +287,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(sent, QUEUE_CAPACITY + collectors::SIGN_IN_CAPACITY);
+        assert_eq!(
+            sent,
+            QUEUE_CAPACITY + collectors::SIGN_IN_CAPACITY + collectors::DLP_CAPACITY
+        );
         // A failed upload stops the sync.
         let mut calls = 0;
         let r = upload_queued(&mut rx, async |_| {

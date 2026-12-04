@@ -4,8 +4,8 @@
 agent hands it a file's bytes and gets back one finding per classifier
 that matched. This page covers what it finds, what it reports, the
 policy that says what to look for, and how findings are kept on the
-server. Agents start watching channels (USB, cloud sync folders, then
-email and print) in later changes.
+server, and how the agent watches the channels data leaves by: removable
+drives now, then cloud sync folders, the browser, email and print.
 
 Try it on a file with the agent's developer command:
 
@@ -200,7 +200,49 @@ When a limit cuts something off, the result says so (`truncated`), as it
 does for an archive nested too deep to open, and for entries it couldn't
 read (`skipped`).
 
+## On the device: removable drives
+
+The agent watches removable drives (channel `usb`) while a rule in the
+organization's policy covers that channel. Without one, it watches
+nothing. A drive is removable if:
+
+- **Windows:** Windows calls it removable, or its disk is on a USB, SD,
+  MMC or FireWire bus. USB disks often present as fixed, so the bus is
+  checked too. The system drive never is.
+- **macOS:** `diskutil` reports it as external or removable media. Disk
+  images and the boot volume never are.
+
+Each file written to the drive is scanned once it has been unwritten for
+2 seconds, and again only if its size or modification time changes. The
+rules that match are reported as findings with the file's path on the
+drive and its size. Agents can't warn or block yet, so a finding is
+recorded as audited, and the server decides from the policy whether it
+alerts.
+
+What the agent reads, and how much:
+
+- Only regular files whose real location is on the drive. Links aren't
+  followed, whether at the end of the path or anywhere in it, and pipes
+  and devices aren't opened.
+- At most 64 MiB of a file; beyond that the finding says `truncated`.
+- The drives' own bookkeeping (`.Spotlight-V100`, `.fseventsd`,
+  `.Trashes`, `System Volume Information`, `$RECYCLE.BIN`), Office lock
+  files (`~$...`), AppleDouble files (`._...`) and `.DS_Store` are
+  skipped.
+- At most 10,000 files wait to be scanned at once. Past that, files are
+  dropped and the agent logs how many.
+
 ## Blind spots
+
+- **Removable drives:**
+  - Findings don't say which program or user wrote the file. That needs
+    the kernel-level sensors.
+  - Files already on a drive when it is plugged in aren't scanned; only
+    what is written while it is mounted.
+  - Files written into a mounted disk image, or to a network share,
+    aren't scanned as USB.
+  - A file written and removed within 2 seconds, or a drive pulled out
+    within that time, may not be scanned.
 
 - PDFs, images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and
   other archive formats (7z, rar, tar, gzip) are scanned as raw bytes.
