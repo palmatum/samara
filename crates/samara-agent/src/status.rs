@@ -214,7 +214,7 @@ fn compliance_label(state: &str) -> &'static str {
     }
 }
 
-fn sync_state(status: &Status, now: i64) -> &'static str {
+pub(crate) fn sync_state(status: &Status, now: i64) -> &'static str {
     let Some(last) = status.last_sync_ms else {
         return "Waiting for first sync";
     };

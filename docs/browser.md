@@ -81,15 +81,39 @@ answers on it.
 
 ## How the extension learns the device's compliance
 
-Coming in the next stage. The extension asks the Samara agent on the device,
-through the browser's native messaging, never the page. The host is
-registered for the whole machine, and the agent sets the browser policy that
-ignores per-user hosts, so a user can't put a host of their own in its
-place. The agent is the one that already knows the server's verdict.
+The extension asks the Samara agent on the device, through the browser's
+native messaging, never the page. The browser starts
+`samara-browser-host` as the signed-in user. The host reads what the agent
+service has written, and answers:
+
+- `{"type": "state"}`: whether the device counts as compliant, a reason if
+  not, the failing checks (title and how to fix it) for the block page,
+  and the policy version the rules are from.
+- `{"type": "rules", "from": 0}`: the URL rules from index `from`, as many
+  as fit in one reply, and where the next page starts (`next`, or `null`).
+
+It fails closed: the device is compliant only when the agent is enrolled
+and in sync (its last sync worked, within three heartbeats), and the
+server's last verdict was compliant. An old verdict, a check that couldn't
+run, a missing agent, or files the service didn't write all count as not
+compliant, so a "while not compliant" rule blocks.
+
+The host reads only the agent's own directory, whatever its environment
+says, and only files owned by the service and not writable by others
+(macOS and Linux; on Windows that check is still to come, see boundary B6).
+What it reports is the agent's view. A local administrator can change
+that, so a compliance rule keeps ordinary users off a site from a
+non-compliant device; it isn't proof of compliance.
+
+Still to come in this part: registering the host with Chrome and Edge for
+the whole machine, and the browser policy that ignores per-user hosts, so a
+user can't put a host of their own in its place.
 
 ## Still to come
 
 - The extension itself: blocking, the block page, and asking the agent.
+- Registering the host (machine-wide, for Chrome and Edge) and the policy
+  that ignores per-user hosts.
 - Installation that can't be removed: the agent force-installs the
   extension through browser policy and puts the policy back if it is
   changed.

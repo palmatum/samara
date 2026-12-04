@@ -64,6 +64,10 @@ pub async fn run(store: Store) -> Result<()> {
     let mut status = store.status()?;
     let mut policy = Policy::default();
     let mut client: Option<AgentServiceClient<Channel>> = None;
+    // The policy version whose URL rules are on disk. Until the first sync
+    // the file keeps the last rules received, so the extension still has
+    // them while the server can't be reached.
+    let mut browser_saved = 0;
 
     loop {
         status.last_attempt_ms = Some(samara_common::now_ms());
@@ -80,6 +84,7 @@ pub async fn run(store: Store) -> Result<()> {
             if policy.version != version {
                 scanner.send_replace(Arc::new(dlp::Scanner::new(&policy)));
             }
+            save_browser_rules(&store, &policy, &mut browser_saved);
             posture_interval.send_if_modified(|v| {
                 let changed = *v != policy.posture_interval_secs;
                 *v = policy.posture_interval_secs;
@@ -162,6 +167,18 @@ async fn upload_queued(
         info!(events = n, "uploaded events");
     }
     Ok(())
+}
+
+/// Write the policy's URL rules for the browser extension when they're
+/// from a policy not yet written, and try again next time if it fails.
+fn save_browser_rules(store: &Store, policy: &Policy, saved: &mut u64) {
+    if *saved == policy.version {
+        return;
+    }
+    match store.save_browser_rules(&crate::browser::BrowserRules::from_policy(policy)) {
+        Ok(()) => *saved = policy.version,
+        Err(e) => warn!("could not write the browser rules: {e:#}"),
+    }
 }
 
 /// One round-trip with the server. Returns true if the identity was rotated.
@@ -260,6 +277,34 @@ async fn renew_if_due(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_rules_are_written_once_per_policy_and_retried() {
+        let dir = std::env::temp_dir().join(format!("samara-svc-br-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir.clone());
+        let file = dir.join("browser.toml");
+        let mut saved = 0;
+        // Before the first sync: the last rules stay as they are.
+        save_browser_rules(&store, &Policy::default(), &mut saved);
+        assert!(!file.exists());
+        let policy = Policy {
+            version: 3,
+            ..Policy::default()
+        };
+        // The directory isn't there: the write fails and is tried again.
+        save_browser_rules(&store, &policy, &mut saved);
+        assert_eq!(saved, 0);
+        store.ensure_dir().unwrap();
+        save_browser_rules(&store, &policy, &mut saved);
+        assert_eq!(saved, 3);
+        assert_eq!(store.browser_rules().unwrap().unwrap().policy_version, 3);
+        // Same policy: not written again.
+        std::fs::remove_file(&file).unwrap();
+        save_browser_rules(&store, &policy, &mut saved);
+        assert!(!file.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn a_sync_empties_the_queue_in_batches() {

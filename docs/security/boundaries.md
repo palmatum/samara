@@ -708,6 +708,26 @@ alters its state, or silences it.
   root/admin-only tree: `/Library/Samara` via a LaunchAgent in
   `/Library/LaunchAgents`, and a quoted `Program Files` path in
   `HKLM\...\Run` (the install script refuses anything else).
+- **The browser host (`samara-browser-host`) is outside the trusted agent
+  too** (`browser.rs`). The browser starts it as the signed-in user to tell
+  the extension the organization's URL rules and whether the device is
+  compliant. Like the tray, it only reads display files (now including
+  `browser.toml`, the rules, written by the sync loop), writes nothing and
+  has no network access. The user who starts it is the one a "not while
+  non-compliant" rule is about, so it takes no data directory from its
+  arguments or `SAMARA_DATA_DIR`, and it believes the files only after
+  `check_display_source`. It **fails closed**: the device counts as
+  compliant only if it is enrolled, the files are the service's, the last
+  sync succeeded within three heartbeats, and the server's verdict was
+  `compliant`. Anything else, including an unreadable or oversized file,
+  is "not compliant" with a reason. Requests are capped at 4 KiB (a longer
+  length prefix ends the session unread). Replies stay under 512 KiB, half
+  the browser's limit, with rules sent in pages. Unknown request types
+  get an error. The agent checks the server's rules again before writing
+  them: unknown match kinds or conditions and over-long or control-
+  character patterns are dropped, and names and messages are made
+  `display_safe`. The rules file may be up to 4 MiB
+  (`MAX_BROWSER_FILE`); every other state file stays at 1 MiB.
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
   `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
   driver, no entitlement, no `unsafe` in the sensors (ETW goes through
@@ -816,15 +836,27 @@ alters its state, or silences it.
   with a SYSTEM/Administrators-only DACL, and refuse a pre-existing directory
   with any other owner or ACL. Add Windows CI tests for it. (Found by
   independent review; not yet verified on a Windows host.)
-- Status and enrollment files are not integrity-protected. Today they are
-  display-only, so they must never become inputs to security decisions.
+- Status and enrollment files are not integrity-protected. The one
+  decision they feed is the browser's "not while non-compliant" URL
+  rules, through `samara-browser-host`. That is a guard against ordinary
+  users, not conditional access. A local administrator can rewrite
+  `status.toml`, stop the agent, remove the extension or use another
+  browser. A user can use a browser the extension isn't in. On Windows
+  the files aren't owner-checked yet (below), so any user can fake them.
+  Access to a sensitive app should also be gated where the app is: the
+  identity provider asking the server (planned).
 - **Windows: the tray needs users to read the display files.** When the
   SYSTEM/Administrators-only DACL above is added, grant Users read on
-  `enrollment.toml`, `status.toml` and `posture.toml` only. `identity.pem`
+  `enrollment.toml`, `status.toml`, `posture.toml` and `browser.toml`
+  only. `identity.pem`
   and the directory itself stay admin-only, and make the tray check the
   owner and DACL as it does on macOS. Until then, the Windows tray reads
   through the default (too-open) `%ProgramData%` ACL and does no owner
-  check, so another user can spoof what it shows.
+  check, so another user can spoof what it shows. The browser host has the
+  same gap, and it follows `%ProgramData%`, which a user can set for the
+  browsers they start. So on Windows a user can make the host report
+  "compliant" until both are fixed: the DACL check, and finding the
+  directory without the environment (`SHGetKnownFolderPath`).
 - The tray is not a tamper-evident indicator: any local process can draw a
   look-alike icon. It informs users; it does not prove compliance.
 - macOS: the owner check and the read are separate steps. A non-root admin
@@ -838,7 +870,8 @@ alters its state, or silences it.
   until there is hardware-backed attestation (TPM / Secure Enclave). The
   server-side compliance verdict inherits this: "compliant" means the
   device *says* it is configured correctly. The verdict sent back to the
-  agent is display-only; the agent never acts on it. Docs:
+  agent is used for display, and by the browser host for URL rules that
+  apply while the device isn't compliant (above), which fail closed. Docs:
   [posture.md](../posture.md).
 - Third-party firewall/antivirus status comes from SecurityCenter2, which
   products register themselves. Any local admin can register a fake

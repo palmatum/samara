@@ -85,6 +85,12 @@ rest.
   - [x] URL rules (domain, prefix, regex; always or while not compliant)
     validated by the server and edited in a **Browser** tab, see
     [browser.md](browser.md) (#29).
+  - [x] The agent's side of native messaging: `samara-browser-host`
+    reports the URL rules and whether the device is compliant (failing
+    closed), from the service's files, see [browser.md](browser.md) (#30).
+    Follow-ups: register it machine-wide for Chrome and Edge with the
+    policy that ignores per-user hosts; on Windows, owner-check the files
+    and find the data directory without `%ProgramData%` (B6).
   - A block page that says why in both cases: the rule's name, and for a
     compliance block, which checks are failing and how to fix them.
   - A **Browser** tab in the console to configure all of this per
