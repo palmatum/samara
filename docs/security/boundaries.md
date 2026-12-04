@@ -725,6 +725,33 @@ alters its state, or silences it.
   user who fills the process queue with starts can't make the agent drop
   the failed sign-ins it is hiding (`a_process_flood_cannot_crowd_out_sign_ins`,
   `sign_ins_go_up_first_even_behind_a_full_queue`).
+- **Windows sign-ins come from the Security event log** (`seclog.rs`).
+  Every 10 s the agent runs `%SystemRoot%\System32\wevtutil.exe qe
+  Security` through the hardened runner (no shell, cleared environment,
+  30 s timeout, 1 MiB output cap), at most 100 events per query. The
+  query is constant except for the last record number, an integer the
+  agent parsed. No `unsafe` and no Win32 calls. The output is untrusted
+  XML: each `<Event>` is parsed on its own with `roxmltree` (no DTDs, so
+  no entity expansion; at most 1,000 nodes). One cut off by the output
+  cap has no end tag yet and is read again next time; a complete one that
+  won't parse is skipped and logged as a warning. Characters XML forbids (a
+  control character in a typed user name, raw or as `&#..;`) become
+  U+FFFD first, so they can't make a failed sign-in unparseable. Only
+  events from the `Microsoft-Windows-Security-Auditing` provider count
+  (only the system can write to the Security log anyway). Fields are
+  `display_safe` and capped like process fields. A name mangled by the
+  output's code page is resolved from the SID, for local and domain
+  account SIDs (`S-1-5-21-*`) only; a failed sign-in's typed name (NULL
+  SID) is kept as typed. System, virtual and machine accounts are skipped,
+  and the elevated twin of a linked logon is dropped, so one sign-in is
+  reported once. Failed batch and service logons (types 4 and 5) count,
+  because any user can ask for one to guess another account's password;
+  only those the system made (SYSTEM via `services.exe` or `svchost.exe`
+  in System32, a misconfigured service or task retrying) are skipped. If
+  the newest record can't be read, the agent waits rather than reading
+  the log from its start, so a glitch never replays old sign-ins. Tests:
+  `seclog::tests` (captured Windows 11 samples, hostile and broken
+  input, the follow loop with a fake log, a cleared log).
 - **Event floods** (`sensor::Emitter`, `service.rs`). Sensors never block.
   Identical starts (same parent, executable, arguments and user) after the
   first 10 in 10 s are counted, not sent; identities are hashed with a
@@ -808,9 +835,12 @@ alters its state, or silences it.
   rules see only the kept part.
 - **Sign-ins are self-reported too.** A local administrator can stop
   `eslogger` or forge events, so failed-sign-in alerts are evidence, not
-  proof. Windows reports no sign-ins yet (planned: the Security event
-  log, which needs "Audit Logon" and "Other Logon/Logoff Events"
-  auditing on). On macOS a failed SSH key offer isn't reported (only
+  proof. On Windows an administrator can also turn off logon auditing
+  or clear the Security log (the built-in `audit_policy_cleared` and
+  `powershell_event_log_cleared` rules catch the common commands). Locks
+  need "Other Logon/Logoff Events" auditing, off by default. Sign-ins
+  while the agent wasn't running are not read, and network logons to
+  file shares are not reported. On macOS a failed SSH key offer isn't reported (only
   password, keyboard-interactive and other failures are), so a key
   scanner raises no alert. `sudo` reports one failure after up to three
   wrong passwords, so the repeated-failure rule needs up to 15 guesses
