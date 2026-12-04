@@ -32,10 +32,39 @@ cheap: anything below the root can change without touching endpoints.
 | What rotates | How | Endpoint impact |
 |---|---|---|
 | Agent cert + key | Automatic: at ⅔ of lifetime the agent generates a new key and calls `RenewCertificate` over its current mTLS session. The new cert supersedes all older ones; a superseded cert being used later revokes the agent (clone detection) | None |
-| Server TLS leaf | Issue a new leaf from the intermediate and restart/reload | None (agents anchor on root) |
+| Server TLS leaf | `samara-server reissue-server-cert --dir pki --hostname <name> ...`, then restart (below) | None (agents anchor on root) |
 | Intermediate CA | Issue a new intermediate from the root (offline ceremony), deploy it, and issue new server leaf from it. Agents pick up the new chain at their next renewal | None. Old-intermediate agent certs remain valid until they expire (≤30 days), because the server trusts the root |
 | Root CA | Trust-bundle rollover (below) | None if agents are online during the overlap window |
 | Root CA **compromise** | Emergency: trust-bundle rollover signed by the old root may be attacker-controlled. Treat as full re-enrollment | Re-enrollment |
+
+### Reissuing the server certificate
+
+The server leaf lasts 90 days, and it lists the names agents connect to.
+Reissue it before it expires, or to add a name:
+
+```sh
+samara-server reissue-server-cert --dir pki \
+  --hostname agents.example.com --hostname 10.0.0.5
+```
+
+- **List every name agents use, old and new.** An agent checks the
+  certificate against the host in the URL it enrolled with, so dropping a
+  name cuts off the agents that use it. The command refuses to leave out a
+  name the current certificate has unless you also pass
+  `--drop-name <name>` for it.
+- Names must be IP addresses or DNS names agents can match: no trailing
+  dot, and a wildcard only as a whole leftmost label (`*.example.com`).
+- The root and intermediate are untouched: the enrollment pin and every
+  enrolled agent keep working. The new leaf gets a new key.
+- It refuses to issue when the intermediate isn't signed by the pinned root,
+  its key doesn't match, or it expires within 7 days (the leaf never
+  outlives it).
+- The new key and certificate are written beside the old ones and renamed
+  over them. The server checks at start that the key matches the
+  certificate, so a crash between the two renames can't make it serve a
+  broken pair.
+- The server refuses to start when `agent_public_url`'s host isn't in the
+  certificate, since agents would refuse to connect, and names this command.
 
 ### Root rollover via signed trust bundle (specified, not yet implemented)
 

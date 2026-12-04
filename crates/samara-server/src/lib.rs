@@ -111,9 +111,19 @@ impl App {
             .map(|t| load_admin_tls(&t.cert, &t.key))
             .transpose()?;
         let notify = Arc::new(notify::destinations(&cfg.notify)?);
+        let pki = pki::Pki::load(&cfg.pki_dir)?;
+        let public = url::Url::parse(&cfg.agent_public_url).context("agent_public_url")?;
+        let host = public.host().context("agent_public_url has no host")?;
+        if !pki.server_covers(&host)? {
+            bail!(
+                "agent_public_url host {host} is not in the server certificate, so agents would \
+                 refuse to connect. Add it with `samara-server reissue-server-cert --hostname {host}` \
+                 (repeat --hostname for each name agents already use)"
+            );
+        }
         Ok(Self {
             store: Arc::new(store::Store::open(&cfg.database)?),
-            pki: Arc::new(pki::Pki::load(&cfg.pki_dir)?),
+            pki: Arc::new(pki),
             auth: Arc::new(auth),
             admin_tls,
             agent_public_url: cfg.agent_public_url.clone(),
@@ -253,5 +263,56 @@ mod tests {
         assert!(tmp.path().join("state.db").exists());
         let again = App::from_config(&cfg).unwrap();
         assert_eq!(again.store.org(&org.id).unwrap().unwrap().name, "Kept");
+    }
+
+    #[test]
+    fn agent_url_must_be_covered_by_the_server_certificate() {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let pki_dir = tmp.path().join("pki");
+        pki::init_dev(&pki_dir, &["agents.example.com".into(), "10.0.0.5".into()]).unwrap();
+        let cfg = |url: &str| -> Config {
+            toml::from_str(&format!(
+                "agent_listen = \"127.0.0.1:0\"\nadmin_listen = \"127.0.0.1:0\"\n\
+                 agent_public_url = {url:?}\npki_dir = {:?}\n\
+                 database = {:?}\nadmin_token_sha256 = [\"{}\"]\n",
+                pki_dir,
+                tmp.path().join("state.db"),
+                hex::encode(store::token_hash("t")),
+            ))
+            .unwrap()
+        };
+        for ok in [
+            "https://agents.example.com:8443",
+            "https://AGENTS.example.com.",
+            "https://10.0.0.5:8443",
+        ] {
+            App::from_config(&cfg(ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        }
+        for bad in [
+            "https://console.example.com:8443",
+            "https://10.0.0.6:8443",
+            "https://example.com",
+        ] {
+            let e = App::from_config(&cfg(bad)).err().expect(bad);
+            assert!(
+                format!("{e:#}").contains("reissue-server-cert"),
+                "{bad}: {e:#}"
+            );
+        }
+        // Reissuing for the new name fixes it, keeping the old ones on request.
+        pki::reissue_server(
+            &pki_dir,
+            &["console.example.com".into(), "10.0.0.5".into()],
+            &["agents.example.com".into()],
+        )
+        .unwrap();
+        App::from_config(&cfg("https://console.example.com:8443")).unwrap();
+        App::from_config(&cfg("https://10.0.0.5:8443")).unwrap();
+        assert!(App::from_config(&cfg("https://agents.example.com:8443")).is_err());
     }
 }

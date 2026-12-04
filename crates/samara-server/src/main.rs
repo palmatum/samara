@@ -25,6 +25,20 @@ enum Command {
         #[arg(long = "hostname", required = true)]
         hostnames: Vec<String>,
     },
+    /// Replace the server's TLS certificate, keeping the root and
+    /// intermediate: enrolled agents and enrollment pins keep working.
+    /// List every name agents use, old and new. Restart the server after.
+    ReissueServerCert {
+        #[arg(long, default_value = "pki")]
+        dir: PathBuf,
+        /// DNS name or IP address agents connect to. Repeatable.
+        #[arg(long = "hostname", required = true)]
+        hostnames: Vec<String>,
+        /// A name the current certificate has that agents no longer use.
+        /// Agents enrolled with it are cut off. Repeatable.
+        #[arg(long = "drop-name")]
+        drop: Vec<String>,
+    },
     /// Generate an admin API token and print it with its config hash.
     AdminToken,
     /// Check the audit log's hash chain and print its head (compare it with
@@ -70,6 +84,20 @@ async fn main() -> Result<()> {
                 dir.display()
             );
             println!("For production, move it offline (HSM / air-gapped) and delete it here.");
+            Ok(())
+        }
+        Command::ReissueServerCert {
+            dir,
+            hostnames,
+            drop,
+        } => {
+            let until = pki::reissue_server(&dir, &hostnames, &drop)?;
+            println!(
+                "Server certificate for {} written to {}",
+                hostnames.join(", "),
+                dir.display()
+            );
+            println!("Valid until {until}. Restart samara-server to use it.");
             Ok(())
         }
         Command::AdminToken => {

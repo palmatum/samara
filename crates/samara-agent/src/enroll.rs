@@ -32,10 +32,16 @@ pub fn parse_url(raw: &str) -> Result<EnrollmentUrl> {
     if url.scheme() != "https" {
         bail!("enrollment URL must use https");
     }
+    // `addr` keeps an IPv6 address's brackets (for connecting); the name
+    // checked against the certificate is the bare address.
     let host = url
         .host_str()
         .context("enrollment URL has no host")?
         .to_string();
+    let server_name = match url.host() {
+        Some(url::Host::Ipv6(a)) => a.to_string(),
+        _ => host.clone(),
+    };
     let mut segments = url.path_segments().context("enrollment URL has no path")?;
     let (Some("enroll"), Some(token), None) = (segments.next(), segments.next(), segments.next())
     else {
@@ -51,7 +57,7 @@ pub fn parse_url(raw: &str) -> Result<EnrollmentUrl> {
         .1;
     Ok(EnrollmentUrl {
         addr: format!("{host}:{}", url.port().unwrap_or(443)),
-        server_name: host,
+        server_name,
         token: token.to_string(),
         pin: CaPin::parse(&pin)?,
     })
@@ -135,6 +141,10 @@ mod tests {
                 .addr,
             "h:443"
         );
+        let v6 = parse_url(&format!("https://[fd00::5]:8443/enroll/t?ca=sha256:{pin}")).unwrap();
+        assert_eq!(v6.addr, "[fd00::5]:8443");
+        assert_eq!(v6.server_name, "fd00::5");
+        rustls::pki_types::ServerName::try_from(v6.server_name).expect("a name rustls accepts");
         // No pin -> refuse: first contact must not be trust-on-first-use.
         assert!(parse_url("https://agents.example.com/enroll/tok").is_err());
         assert!(parse_url(&format!("http://h/enroll/t?ca=sha256:{pin}")).is_err());
