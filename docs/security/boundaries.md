@@ -306,7 +306,11 @@ scoped to one organization reaching another.
   informational: the server's compliance evaluation is authoritative. Server error text (for example why a policy was rejected) is
   shown as text, capped at 300 characters. Endpoint-controlled strings (hostnames, OS versions, check
   titles and details) are rendered only as text nodes, never parsed as
-  HTML. The page's one link is the sign-on link to `/auth/login`. The
+  HTML. The page's one link is the sign-on link to `/auth/login`. When
+  SSO is configured it is the default way in and the admin token form is
+  folded away beneath it; `/auth/session` says whether SSO is offered
+  whether or not you are signed in (the same flag anyone can read signed
+  out), so the link is back when a session ends. The
   token field is a CSS-masked text input, not `type="password"`, so
   browsers don't offer to save it in a (possibly cloud-synced) password
   manager. Each refresh carries a generation number: a response that
@@ -439,6 +443,9 @@ every endpoint-controlled field. The browser test checks:
 - every payload is shown as text in every column it was planted in;
 - no element the console doesn't create exists in the page, and the only
   link is the sign-on link (hidden without SSO);
+- a single sign-on session that ends (simulated: `/auth/session` answered
+  as signed in, the next API call then gets 401) returns to a login offering SSO first, with the
+  token form folded away;
 - there are no CSP violations;
 - Trusted Types blocks `innerHTML`;
 - there is no password field;

@@ -24,6 +24,10 @@ input, select, button { font: inherit; padding: .35rem .6rem; border: 1px solid 
   border-radius: 6px; background: var(--card); color: var(--fg); }
 button { cursor: pointer; }
 #login-form { display: flex; gap: .5rem; max-width: 520px; }
+#sso a { display: inline-block; padding: .5rem 1rem; border-radius: 6px;
+  background: var(--fg); color: var(--bg); text-decoration: none; font-weight: 600; }
+#token-login { margin-top: 1rem; }
+#token-login summary { cursor: pointer; color: var(--muted); margin-bottom: .5rem; }
 #login-form input { flex: 1; }
 table { width: 100%; border-collapse: collapse; background: var(--card);
   border: 1px solid var(--line); border-radius: 6px; }

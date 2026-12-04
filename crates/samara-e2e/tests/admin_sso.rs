@@ -98,6 +98,9 @@ async fn sign_in_session_and_sign_out() {
 
     let me = b.get(&server, "/auth/session").await.json();
     assert_eq!(me["signed_in"], true);
+    // Still says SSO is offered, so the console can offer it again once
+    // this session ends rather than only the admin token.
+    assert_eq!(me["sso"], true);
     assert_eq!(me["email"], "owner@example.com");
     assert_eq!(me["role"], "owner");
     let csrf = me["csrf"].as_str().unwrap().to_string();

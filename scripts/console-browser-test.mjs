@@ -49,7 +49,9 @@ const ALLOWED_TAGS = ["header", "strong", "span", "label", "select", "option", "
   "section", "h1", "h2", "p", "form", "input", "div", "table", "thead", "tbody", "tr", "th",
   "td", "footer", "small", "script", "a", "textarea", "code", "nav", "fieldset", "legend", "h3",
   // The static enrollment instructions.
-  "h4", "ol", "li"];
+  "h4", "ol", "li",
+  // The folded-away admin token form when SSO is offered.
+  "details", "summary"];
 const check = (ok, what) => { if (!ok) failures.push(what); console.log((ok ? "ok   " : "FAIL ") + what); };
 try {
   const wsUrl = await new Promise((resolve, reject) => {
@@ -109,6 +111,7 @@ try {
     return a.length === 1 && a[0].parentElement.id === "sso"
       && a[0].getAttribute("href") === "/auth/login"; })()`), "only link is the sign-on link");
   check(await evaluate(`document.getElementById("sso").hidden`), "no sign-on link without SSO");
+  check(await evaluate(`document.getElementById("token-login").open`), "token form unfolded without SSO");
   check(await evaluate(`document.querySelectorAll("script:not([src])").length === 0`), "no inline scripts");
   // Each payload is shown literally (as text) in every place it was planted.
   // Checked per column, so a column that isn't rendered can't hide behind
@@ -531,6 +534,33 @@ try {
     && document.getElementById("dashboard").hidden`), "late response after sign out is dropped");
   check(events.filter((e) => e.method === "Network.requestWillBeSent").length === held,
     "late response does not restart polling");
+
+  // With single sign-on, a session that ends leaves SSO as the way back in
+  // and the admin token folded away. The fixture has no identity provider,
+  // so /auth/session is answered as if signed in; the console's next call
+  // has no session cookie and gets 401, which is how an expired session looks.
+  await s("Fetch.enable", { patterns: [{ urlPattern: "*/auth/session", requestStage: "Request" }] });
+  await s("Page.reload");
+  let faked = false;
+  for (let i = 0; i < 50 && !faked; i++) {
+    const p = events.find((e) => e.method === "Fetch.requestPaused" && e.params.request.url.endsWith("/auth/session"));
+    if (p) {
+      faked = true;
+      const body = JSON.stringify({ signed_in: true, sso: true, email: "owner@example.com",
+        role: "owner", orgs: null, csrf: "x".repeat(43), idle_seconds_left: 1800 });
+      await s("Fetch.fulfillRequest", { requestId: p.params.requestId, responseCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+        body: Buffer.from(body).toString("base64") });
+    } else await sleep(100);
+  }
+  await s("Fetch.disable");
+  await sleep(1500);
+  check(faked, "answered /auth/session as a signed-in SSO session");
+  check(await evaluate(`document.getElementById("login").hidden === false
+    && document.getElementById("dashboard").hidden
+    && /Session ended/.test(document.getElementById("login-error").textContent)`), "ended SSO session returns to login");
+  check(await evaluate(`document.getElementById("sso").hidden === false
+    && !document.getElementById("token-login").open`), "ended SSO session offers SSO first, token folded away");
 
   if (shot) {
     await evaluate(`document.getElementById("token").value = ${JSON.stringify(fx.token)};

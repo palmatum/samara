@@ -39,6 +39,7 @@
   let token = null; // admin token, when signed in with one
   let role = null; // the signed-in role; an admin token acts as owner
   let csrf = null; // CSRF token, when signed in through single sign-on
+  let sso = false; // whether the server offers single sign-on
   let org = null;
   let selected = null;
   let timer = null;
@@ -1206,8 +1207,16 @@
     $("dashboard").hidden = true;
     $("org-picker").hidden = true;
     $("logout").hidden = true;
-    $("login").hidden = false;
+    showLogin();
     $("login-error").textContent = message || "";
+  }
+
+  // With single sign-on it is the way in, and the admin token form is
+  // folded away as a fallback; without it the token form is all there is.
+  function showLogin() {
+    $("sso").hidden = !sso;
+    $("token-login").open = !sso;
+    $("login").hidden = false;
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -1391,9 +1400,12 @@
       signOut("");
     });
     // Resume a single sign-on session, or offer one if it is configured.
+    // The answer says whether SSO is offered even when signed in, so the
+    // link is there when that session later ends.
     request("GET", "/auth/session").then((s) => {
-      $("sso").hidden = !s.sso;
+      sso = s.sso === true;
       if (s.signed_in && !token) signIn(null, s);
+      else if (!token) showLogin();
     }).catch(() => {});
   });
 })();

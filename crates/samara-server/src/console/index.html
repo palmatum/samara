@@ -29,18 +29,23 @@
 <main>
   <section id="login">
     <h2>Sign in</h2>
-    <p class="muted">Enter an admin token. It is kept in this tab's memory only and
-      is forgotten when you close or reload the page.</p>
-    <form id="login-form" autocomplete="off">
-      <!-- type="text" (masked by CSS), not "password": browsers offer to save
-           password fields in their password manager, which may sync to the
-           cloud. The token must stay in this tab's memory. -->
-      <input id="token" class="secret" type="text" placeholder="Admin token"
-        required autocomplete="off" autocapitalize="off" spellcheck="false">
-      <button type="submit">Sign in</button>
-    </form>
-    <p id="sso" hidden><a href="/auth/login">Sign in with single sign-on</a></p>
     <p id="login-error" class="error" role="alert"></p>
+    <!-- Shown when the server has single sign-on, which is then the default;
+         the admin token below is folded away as a fallback. -->
+    <p id="sso" hidden><a href="/auth/login">Sign in with single sign-on</a></p>
+    <details id="token-login" open>
+      <summary>Sign in with an admin token</summary>
+      <p class="muted">The token is kept in this tab's memory only and is
+        forgotten when you close or reload the page.</p>
+      <form id="login-form" autocomplete="off">
+        <!-- type="text" (masked by CSS), not "password": browsers offer to save
+             password fields in their password manager, which may sync to the
+             cloud. The token must stay in this tab's memory. -->
+        <input id="token" class="secret" type="text" placeholder="Admin token"
+          required autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button type="submit">Sign in</button>
+      </form>
+    </details>
   </section>
 
   <section id="dashboard" hidden>
