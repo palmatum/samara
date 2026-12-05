@@ -44,8 +44,9 @@ pub async fn run(store: Store) -> Result<()> {
     // On macOS sign-ins come from the process sensor's eslogger.
     #[cfg(windows)]
     tokio::spawn(collectors::seclog::run(tx.clone(), sensor_status.clone()));
-    // DLP watches removable drives, cloud-sync folders and the print
-    // spool once a policy rule covers their channel.
+    // DLP watches removable drives, cloud-sync folders, the print spool
+    // and mail clients' sent folders once a policy rule covers their
+    // channel.
     let (scanner, scanner_rx) = watch::channel(Arc::new(dlp::Scanner::default()));
     tokio::spawn(dlp::watch::run(
         tx.clone(),
@@ -55,7 +56,7 @@ pub async fn run(store: Store) -> Result<()> {
                 dlp::watch::Removable::default(),
                 dlp::watch::CloudSync::default(),
             ),
-            dlp::watch::Print,
+            (dlp::watch::Print, dlp::watch::SentMail::default()),
         ),
     ));
     // Uploads and pastes the browser extension reports, through

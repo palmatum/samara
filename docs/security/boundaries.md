@@ -1291,7 +1291,8 @@ surveillance store.
   rule covers `usb`, and cloud-sync folders in people's homes only while one
   covers `cloud_sync` (a home or folder that is a link is skipped), and
   the print spool (CUPS's `/var/spool/cups` on macOS, the spooler's
-  `PRINTERS` folder on Windows) only while one covers `print`. It
+  `PRINTERS` folder on Windows) only while one covers `print`, and mail
+  clients' sent folders in people's homes only while one covers `email`. It
   reads a file only if it is a regular file inside the watched folder,
   reached without following a link: the path is never resolved as a whole.
   It is walked one name at a time from an anchor no user can replace (the
@@ -1373,6 +1374,23 @@ surveillance store.
     gap aren't scanned later, and a determined local admin can stop the
     agent (B6). With `PreserveJobFiles No`, a job that prints within 40
     seconds is gone before it is scanned.
+  - Sent folders (`dlp/mail.rs`) are found in each home by name (Apple
+    Mail's `<Sent>.mbox` under `~/Library/Mail/V<n>`, Thunderbird's sent
+    folder in a profile's accounts), without following links, and read
+    with the same walk from the homes' directory. In an Apple Mail
+    mailbox only `.emlx` files and files under `Attachments` are read,
+    each once whatever is written to it later (a user can't make the agent
+    rescan one by touching it). In a Thunderbird folder only the sent
+    mailbox (a file, reached through `.sbd` folders only) and a maildir's
+    `cur`/`new` files are: from a mailbox, only the bytes appended since
+    its last scan (when first seen, its last message), at most 64 MiB, so
+    rewriting a large mailbox in place costs nothing and growing one costs
+    what was added. At most 100,000 mailboxes' offsets are remembered.
+    Findings name the home's owner as the user. The user owns these
+    files: a copy is evidence of a message sent, not proof, and a user can
+    put text in their own sent folder to raise a finding in their name.
+    Residual: Outlook and webmail aren't seen; on macOS, without Full Disk
+    Access, Mail's folders are unreadable.
 - **Agent reports are untrusted input.** Posture reports
   (`samara-server/src/posture.rs`) are rejected if they are empty, have
   more than 64 checks, or contain invalid (`[a-z0-9_]{1,64}`) or duplicate

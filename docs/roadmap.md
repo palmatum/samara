@@ -164,10 +164,11 @@ rest.
       quoted-printable part decoded and read as a file, and encoded words
       in headers (`.eml`, `.emlx`, mailboxes), see
       [dlp.md](dlp.md#documents) (r2#13).
-    - [ ] Sent mail as a channel (`email`): what mail clients keep of
+    - [x] Sent mail as a channel (`email`): what mail clients keep of
       messages sent as files (Apple Mail's `.emlx`, Thunderbird's
-      mailboxes). Outlook keeps mail in its own store, so it needs an
-      add-in.
+      mailboxes), see [dlp.md](dlp.md#sent-mail) (r2#14).
+    - [ ] Outlook's sent mail: it keeps mail in its own store, so it
+      needs an add-in.
 - [ ] **Warn:** tell the user at the moment of the action, with a reason.
 - [ ] **Block:** stop the action, per policy and per channel.
 - [ ] **App blocking:** a per-organization list of apps that must not run,
