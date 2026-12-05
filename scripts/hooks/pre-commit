@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Refuse a commit that adds identifiers from real machines. Install with
+#   git config core.hooksPath scripts/hooks
+# A private denylist (one extended regex per line: your own host names,
+# networks, user names, SIDs) can be kept outside the repository at
+# ${SAMARA_DENYLIST:-~/.config/samara/private-denylist}; it is never
+# committed, since the list itself is the private data.
+set -eu
+root=$(git rev-parse --show-toplevel)
+python3 -I "$root/scripts/check-private-data.py" --staged
+list=${SAMARA_DENYLIST:-$HOME/.config/samara/private-denylist}
+if [ -f "$list" ]; then
+    hits=$(git diff --cached -U0 --no-color | grep '^+' | grep -v '^+++' |
+        grep -n -E -f "$list" || true)
+    if [ -n "$hits" ]; then
+        echo "pre-commit: the staged changes match the private denylist ($list):" >&2
+        echo "$hits" | cut -c1-200 >&2
+        exit 1
+    fi
+fi

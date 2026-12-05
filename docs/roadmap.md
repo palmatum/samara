@@ -18,6 +18,8 @@ around them, in order, and they stay listed until they are done.
 - [x] Windows check of the server database's owner and DACL (B10) (#12)
 - [x] Reissue the server certificate without re-enrolling agents (#15)
 - [x] Tray status indicator, menu bar and notification area (#4)
+- [x] No data from real machines in the repository: a CI check and
+  commit hooks (B9) (#34)
 
 **Admin console and API**
 - [x] Read-only web console (#6)

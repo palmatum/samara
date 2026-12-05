@@ -28,6 +28,18 @@ Copilot, Codex, etc.). They are in addition to
 - **Never** add `unsafe` without a `// SAFETY:` justification, and flag it
   for review.
 - Don't add dependencies without saying why. Prefer minimal features.
+- **Never** commit, or put in a PR, issue or commit message, anything
+  read off a real machine: IP addresses, host names, user names, SIDs,
+  e-mail addresses, serial numbers, a posture snapshot (build, update and
+  configuration values), file names, process lists or DLP findings. This
+  repository is public. A fixture captured from a real host keeps only
+  its shape: replace every value with a placeholder (`alice`, `HOST`,
+  `S-1-5-21-1-2-3-1001`, `192.0.2.x`, `example.com`, a made-up build) and
+  say so. `scripts/check-private-data.py` runs in CI and refuses the
+  common cases; install the hooks (`git config core.hooksPath
+  scripts/hooks`) to have it, and a private denylist of your own
+  identifiers, run before every commit and push. Run
+  `check-private-data.py --stdin` on a PR body before posting it.
 
 ## Every change must
 

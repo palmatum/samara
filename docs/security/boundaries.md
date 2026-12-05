@@ -1337,8 +1337,24 @@ bounded, DLP samples dropped, built-ins neither missing nor over-matching),
 - Workflows run with least-privilege `permissions`. Untrusted PR fields are
   passed through environment variables, never interpolated into scripts.
 - Dependabot covers both Cargo and GitHub Actions.
+- **Nothing read off a real machine is published** in the repository.
+  Fixtures captured from test hosts keep their shape, with placeholder
+  values. `scripts/check-private-data.py` (CI, in the `fmt` job) refuses
+  IPv4 addresses outside loopback and the documentation ranges,
+  real-looking Windows SIDs, e-mail addresses outside example domains,
+  home directories with real-looking names, and Windows build and update
+  numbers. Known placeholders are listed in
+  `scripts/private-data-allow.txt`, each with a reason. The hooks in
+  `scripts/hooks` run it before each commit and push, along with a
+  maintainer's private denylist kept outside the repository (the list
+  itself would be the private data).
 
 **Gaps**
+- The check catches common identifiers, not everything: a host name, a
+  file name or a DLP finding has no shape to refuse. Review keeps those
+  out. GitHub keeps every pull request's commits, so data that reached a
+  merged PR stays on GitHub after the history is rewritten, until GitHub
+  Support purges it.
 - GitHub Actions are pinned by tag, not commit SHA. Pin them before the first
   release.
 - No signed releases or SBOM yet. Planned: Sigstore/cosign signatures and SLSA

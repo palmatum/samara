@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Refuse to push commits whose changes, messages or identities match the
+# private denylist (see pre-commit), or that leave the tree failing
+# check-private-data.py.
+set -eu
+root=$(git rev-parse --show-toplevel)
+list=${SAMARA_DENYLIST:-$HOME/.config/samara/private-denylist}
+zero=0000000000000000000000000000000000000000
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue
+    if [ "$remote_sha" = "$zero" ]; then
+        range="$local_sha --not --remotes"
+    else
+        range="$remote_sha..$local_sha"
+    fi
+    if [ -f "$list" ]; then
+        # shellcheck disable=SC2086
+        hits=$(git log -p --no-color --format='%an <%ae>%n%cn <%ce>%n%B' $range |
+            grep -v '^-' | grep -n -E -f "$list" || true)
+        if [ -n "$hits" ]; then
+            echo "pre-push: $local_ref matches the private denylist ($list):" >&2
+            echo "$hits" | cut -c1-200 >&2
+            status=1
+        fi
+    fi
+done
+python3 -I "$root/scripts/check-private-data.py" || status=1
+exit $status
