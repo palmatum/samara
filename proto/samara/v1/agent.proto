@@ -225,7 +225,8 @@ message UrlRule {
   enum When {
     WHEN_UNSPECIFIED = 0;
     WHEN_ALWAYS = 1;
-    // Only while the server says the device isn't compliant.
+    // Unless the agent knows the device is compliant: in sync, with a
+    // compliant verdict from the server. It fails closed.
     WHEN_NOT_COMPLIANT = 2;
   }
   string id = 1;

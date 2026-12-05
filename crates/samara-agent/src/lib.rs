@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Samara contributors
 //! Samara endpoint agent library (the binary is a thin CLI over this).
 
+pub mod browser;
 pub mod collectors;
 pub mod dlp;
 pub mod enroll;

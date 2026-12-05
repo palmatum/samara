@@ -214,12 +214,14 @@ fn compliance_label(state: &str) -> &'static str {
     }
 }
 
-fn sync_state(status: &Status, now: i64) -> &'static str {
+pub(crate) fn sync_state(status: &Status, now: i64) -> &'static str {
     let Some(last) = status.last_sync_ms else {
         return "Waiting for first sync";
     };
     let window_ms = i64::from(status.heartbeat_secs.max(60)) * 3 * 1000;
-    if status.last_error.is_none() && now - last <= window_ms {
+    // A sync "in the future" (the clock went back) isn't recent: allow a
+    // minute of adjustment, no more.
+    if status.last_error.is_none() && (-60_000..=window_ms).contains(&(now - last)) {
         "In sync"
     } else {
         "Out of sync"
@@ -377,6 +379,10 @@ mod tests {
         s.last_sync_ms = Some(1_000_000);
         assert_eq!(sync_state(&s, 1_060_000), "In sync");
         assert_eq!(sync_state(&s, 1_000_000 + 181_000), "Out of sync");
+        // A last sync in the future: a minute's clock adjustment is fine,
+        // more isn't "in sync" for ever.
+        assert_eq!(sync_state(&s, 1_000_000 - 60_000), "In sync");
+        assert_eq!(sync_state(&s, 1_000_000 - 61_000), "Out of sync");
         s.last_error = Some("boom".into());
         assert_eq!(sync_state(&s, 1_000_000), "Out of sync");
     }

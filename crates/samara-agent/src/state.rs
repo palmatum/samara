@@ -19,6 +19,7 @@ pub const CA_FILE: &str = "roots.pem";
 const ENROLLMENT_FILE: &str = "enrollment.toml";
 const STATUS_FILE: &str = "status.toml";
 const POSTURE_FILE: &str = "posture.toml";
+const BROWSER_FILE: &str = "browser.toml";
 
 /// Platform default data directory (must be writable only by the service).
 pub fn default_data_dir() -> PathBuf {
@@ -171,6 +172,16 @@ impl Store {
         write_toml(&self.path(POSTURE_FILE), s)
     }
 
+    /// The organization's URL rules for the browser extension (written by
+    /// the sync loop, read by `samara-browser-host`).
+    pub fn browser_rules(&self) -> Result<Option<crate::browser::BrowserRules>> {
+        read_toml_max(&self.path(BROWSER_FILE), MAX_BROWSER_FILE)
+    }
+
+    pub fn save_browser_rules(&self, r: &crate::browser::BrowserRules) -> Result<()> {
+        write_toml(&self.path(BROWSER_FILE), r)
+    }
+
     pub fn write_secret(&self, name: &str, contents: &str) -> Result<()> {
         // TODO(windows): restrict ACL to SYSTEM + Administrators.
         // TODO(macos/windows): prefer Keychain / TPM-backed (CNG) keys.
@@ -218,7 +229,7 @@ impl Store {
                 return Ok(false);
             }
             check(&self.dir, true)?;
-            for name in [ENROLLMENT_FILE, STATUS_FILE, POSTURE_FILE] {
+            for name in [ENROLLMENT_FILE, STATUS_FILE, POSTURE_FILE, BROWSER_FILE] {
                 check(&self.path(name), false)?;
             }
             Ok(true)
@@ -237,8 +248,15 @@ impl Store {
 /// KiB); the cap stops a planted file from exhausting memory in every
 /// reader, e.g. the tray in each user session.
 pub const MAX_STATE_FILE: u64 = 1024 * 1024;
+/// The browser rules can be larger: 500 rules of up to a few KiB each
+/// (crates/samara-server/src/browser.rs).
+pub const MAX_BROWSER_FILE: u64 = 4 * 1024 * 1024;
 
 fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    read_toml_max(path, MAX_STATE_FILE)
+}
+
+fn read_toml_max<T: serde::de::DeserializeOwned>(path: &Path, max: u64) -> Result<Option<T>> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -246,11 +264,11 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let mut text = String::new();
-    file.take(MAX_STATE_FILE + 1)
+    file.take(max + 1)
         .read_to_string(&mut text)
         .with_context(|| format!("reading {}", path.display()))?;
-    if text.len() as u64 > MAX_STATE_FILE {
-        anyhow::bail!("{} is larger than {MAX_STATE_FILE} bytes", path.display());
+    if text.len() as u64 > max {
+        anyhow::bail!("{} is larger than {max} bytes", path.display());
     }
     Ok(Some(
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,

@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `samara-browser-host`: the browser extension's native messaging host.
+//!
+//! The browser starts it as the signed-in user, with the calling
+//! extension's origin as its argument, and talks to it on stdin and stdout.
+//! It reads the files the agent service writes and answers; it writes
+//! nothing and has no network access. See `samara_agent::browser`.
+//!
+//! The user who runs it is the one a compliance rule is about, so nothing
+//! they control picks the files it reads: the data directory is the
+//! platform's fixed one (no `--data-dir`, no `SAMARA_DATA_DIR`), and the
+//! files must be the service's (see `check_display_source`). Nothing goes
+//! to stdout but replies; errors go to stderr, which the browser logs.
+
+use samara_agent::{browser, state};
+
+/// The account the agent service runs as: root (unused on Windows, where
+/// the owner check is still a B6 release blocker).
+const SERVICE_UID: u32 = 0;
+
+fn main() {
+    let store = state::Store::new(state::default_data_dir());
+    let r = browser::serve(
+        &store,
+        SERVICE_UID,
+        samara_common::now_ms,
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+    );
+    if let Err(e) = r {
+        eprintln!("samara-browser-host: {e:#}");
+        std::process::exit(1);
+    }
+}
