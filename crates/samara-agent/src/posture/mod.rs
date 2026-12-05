@@ -234,10 +234,18 @@ pub fn state_label(s: CheckState) -> &'static str {
 }
 
 /// Posture scheduler. `interval_secs` follows `Policy.posture_interval_secs`.
-pub async fn run(outbox: Outbox, store: Store, mut interval_secs: watch::Receiver<u32>) {
+/// `browser` adds the browser management check, and a change in it
+/// re-runs the checks at once.
+pub async fn run(
+    outbox: Outbox,
+    store: Store,
+    mut interval_secs: watch::Receiver<u32>,
+    browser: crate::browser::manage::Health,
+) {
     let mut last_failing: Option<usize> = None;
     loop {
-        let checks = collect().await;
+        let mut checks = collect().await;
+        checks.push(browser.check());
         let ran_at = Instant::now();
         if let Err(e) = store.save_posture(&Snapshot::from_checks(&checks)) {
             warn!("could not write posture snapshot: {e:#}");
@@ -267,6 +275,7 @@ pub async fn run(outbox: Outbox, store: Store, mut interval_secs: watch::Receive
             }
             tokio::select! {
                 _ = tokio::time::sleep(wait) => break,
+                _ = browser.changed() => break,
                 r = interval_secs.changed() => if r.is_err() { return },
             }
         }

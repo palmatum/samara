@@ -116,6 +116,7 @@ async fn console_browser_fixture() {
                         when: url_rule::When::NotCompliant as i32,
                         message: PAYLOADS[0].into(),
                     }],
+                    manage: None,
                 }),
                 ..Default::default()
             },

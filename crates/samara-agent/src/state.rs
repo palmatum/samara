@@ -20,6 +20,12 @@ const ENROLLMENT_FILE: &str = "enrollment.toml";
 const STATUS_FILE: &str = "status.toml";
 const POSTURE_FILE: &str = "posture.toml";
 const BROWSER_FILE: &str = "browser.toml";
+/// The browser management the service last received (only the service
+/// reads it).
+const MANAGED_FILE: &str = "browser-managed.toml";
+/// What the service wrote into the browsers' policy, so turning management
+/// off removes only that.
+const OURS_FILE: &str = "browser-ours.toml";
 
 /// Platform default data directory (must be writable only by the service).
 pub fn default_data_dir() -> PathBuf {
@@ -182,6 +188,22 @@ impl Store {
         write_toml(&self.path(BROWSER_FILE), r)
     }
 
+    pub fn browser_managed(&self) -> Result<Option<crate::browser::manage::Managed>> {
+        read_toml(&self.path(MANAGED_FILE))
+    }
+
+    pub fn save_browser_managed(&self, m: &crate::browser::manage::Managed) -> Result<()> {
+        write_toml(&self.path(MANAGED_FILE), m)
+    }
+
+    pub fn browser_ours(&self) -> Result<Option<crate::browser::manage::Ours>> {
+        read_toml(&self.path(OURS_FILE))
+    }
+
+    pub fn save_browser_ours(&self, o: &crate::browser::manage::Ours) -> Result<()> {
+        write_toml(&self.path(OURS_FILE), o)
+    }
+
     pub fn write_secret(&self, name: &str, contents: &str) -> Result<()> {
         // TODO(windows): restrict ACL to SYSTEM + Administrators.
         // TODO(macos/windows): prefer Keychain / TPM-backed (CNG) keys.
@@ -277,6 +299,12 @@ fn read_toml_max<T: serde::de::DeserializeOwned>(path: &Path, max: u64) -> Resul
 
 fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, toml::to_string_pretty(value)?.as_bytes(), false)
+}
+
+/// Write a file outside the data directory (0644, atomically): the
+/// browsers' policy files and host manifests.
+pub fn write_public(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(path, bytes, false)
 }
 
 /// Write via temp file + rename so readers never see a half-written file.

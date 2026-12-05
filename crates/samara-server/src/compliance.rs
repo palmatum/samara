@@ -21,6 +21,7 @@ pub const MAX_RULES: usize = 256;
 /// typo is visible.
 pub const KNOWN_CHECKS: &[&str] = &[
     "antivirus",
+    "browser_extension",
     "disk_encryption",
     "firewall",
     "firewall_stealth",

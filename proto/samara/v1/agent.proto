@@ -208,6 +208,26 @@ message Policy {
 // Rules for the browser extension.
 message BrowserPolicy {
   repeated UrlRule url_rules = 1;
+  // Browsers the agent manages (docs/browser.md). Left out, none: the
+  // agent removes what it set before.
+  BrowserManagement manage = 2;
+}
+
+// For each browser set, the agent installs the extension through the
+// browser's policy and keeps it there, registers the native host for
+// every user, makes the browser ignore per-user hosts, and turns off
+// private windows and guest mode, which the extension can't cover.
+message BrowserManagement {
+  ManagedBrowser chrome = 1;
+  ManagedBrowser edge = 2;
+}
+
+message ManagedBrowser {
+  // The extension's ID in this browser: 32 letters a-p.
+  string extension_id = 1;
+  // Where the browser gets it: the browser's store, or the organization's
+  // own update manifest (an https URL).
+  string update_url = 2;
 }
 
 // Pages the browser doesn't open, always or while the device isn't

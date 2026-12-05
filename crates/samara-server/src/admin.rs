@@ -1449,7 +1449,7 @@ async fn put_policy(
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let browser = doc
         .browser
-        .map(crate::browser::BrowserDoc::into_policy)
+        .map(crate::browser::BrowserDoc::check)
         .transpose()
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let mut policy = Policy {
@@ -1473,7 +1473,10 @@ async fn put_policy(
     let version = s
         .store
         .update_policy(&org, |current| {
-            policy.browser = browser.or(current.browser);
+            policy.browser = match browser {
+                Some(b) => Some(b.over(current.browser)),
+                None => current.browser,
+            };
             policy
         })?
         .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
@@ -1501,20 +1504,24 @@ async fn put_browser(
     Json(doc): Json<crate::browser::BrowserDoc>,
 ) -> Result<Response, ApiError> {
     let browser = doc
-        .into_policy()
+        .check()
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    let rules = browser.url_rules.len();
+    let mut audit = serde_json::json!({ "url_rules": browser.url_rules() });
+    if let Some(m) = browser.managed() {
+        audit["managed_browsers"] = serde_json::json!(m);
+    }
     let version = s
         .store
         .update_policy(&org, |mut current| {
-            current.browser = Some(browser);
+            current.browser = Some(browser.over(current.browser.take()));
             current
         })?
         .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
+    audit["version"] = serde_json::json!(version);
     Ok(with_audit(
         Json(serde_json::json!({ "version": version })).into_response(),
         None,
-        serde_json::json!({ "version": version, "url_rules": rules }),
+        audit,
     ))
 }
 

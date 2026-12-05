@@ -513,6 +513,32 @@
         </p>
         <p id="url-rule-msg" class="error" role="alert"></p>
       </fieldset>
+      <h2>Managed browsers</h2>
+      <p class="muted">For each browser you manage, agents install the Samara extension through
+        the browser's policy so users can't remove or turn it off, register the agent's host for
+        every user, and turn off private windows and guest mode, where the extension doesn't run.
+        Agents put the policy back if it's changed, and the device's
+        "Browser extension" check fails and raises an alert when they do. Turning a browser
+        off removes only what agents set. Browsers install extensions from their store anywhere;
+        from your own update URL, only on devices joined to a domain or enrolled in MDM.</p>
+      <div class="grid-form" id="manage-form">
+        <span>Chrome</span>
+        <label><input id="manage-chrome" type="checkbox"> Manage Chrome</label>
+        <label for="manage-chrome-id">Extension ID</label>
+        <input id="manage-chrome-id" type="text" maxlength="32" autocomplete="off"
+          spellcheck="false" placeholder="32 letters a-p">
+        <label for="manage-chrome-url">Update URL</label>
+        <input id="manage-chrome-url" class="url" type="text" maxlength="512" autocomplete="off"
+          spellcheck="false" placeholder="empty: the Chrome Web Store">
+        <span>Edge</span>
+        <label><input id="manage-edge" type="checkbox"> Manage Edge</label>
+        <label for="manage-edge-id">Extension ID</label>
+        <input id="manage-edge-id" type="text" maxlength="32" autocomplete="off"
+          spellcheck="false" placeholder="32 letters a-p">
+        <label for="manage-edge-url">Update URL</label>
+        <input id="manage-edge-url" class="url" type="text" maxlength="512" autocomplete="off"
+          spellcheck="false" placeholder="empty: Edge Add-ons">
+      </div>
       <p class="controls">
         <button id="url-load" type="button">Reload</button>
         <button id="url-save" type="button">Save</button>

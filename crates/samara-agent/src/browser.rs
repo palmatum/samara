@@ -14,6 +14,8 @@
 //! the rules that apply while the device isn't compliant. See
 //! docs/browser.md and boundary B6 in docs/security/boundaries.md.
 
+pub mod manage;
+
 use std::io::{Read, Write};
 
 use anyhow::{Context, Result};

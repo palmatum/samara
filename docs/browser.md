@@ -193,11 +193,11 @@ extension handles that in three ways:
   learn that the extension is there.
 - A change in compliance reaches the browser within about 30 seconds.
   Pages already open stay open.
-- **Not covered yet:** incognito windows (a force-installed extension
-  isn't allowed in them, and policy can't change that), guest mode, and
-  other browsers (Firefox, Safari, Brave). Installation through policy
-  will turn incognito and guest mode off; until then, and in browsers
-  without the extension, nothing is blocked.
+- **Not covered:** incognito windows (a force-installed extension isn't
+  allowed in them, and policy can't change that) and guest mode, unless
+  the organization manages the browser, which turns both off (below).
+  Other browsers (Firefox, Safari, Brave) aren't covered: nothing is
+  blocked in them.
 
 The extension's ID comes from the public key in its manifest
 (`obefcpabjbpggpgcdomaniopjclhlppj`). That key is a development key; the
@@ -209,16 +209,64 @@ loads the extension into headless Chrome with a stand-in host and checks
 the blocking, the compliance changes, failing closed, frames, and that the
 agent's strings stay text. Both run in CI.
 
-## Still to come
+## Managed browsers
 
-- Registering the host (machine-wide, for Chrome and Edge) and the policy
-  that ignores per-user hosts, so a user can't put a host of their own in
-  its place.
-- Installation that can't be removed: the agent force-installs the
-  extension through browser policy for every profile, and puts the policy
-  back if it is changed. The same policy turns off incognito
-  (`IncognitoModeAvailability`, Edge `InPrivateModeAvailability`) and
-  guest mode (`BrowserGuestModeEnabled`).
+In the **Browser** tab, an admin can have agents manage Chrome, Edge or
+both (`manage` in `PUT /orgs/{org}/browser`; off by default). For each
+managed browser, the extension's ID and, optionally, an update URL (empty
+means the browser's store):
+
+```json
+{"url_rules": [...],
+ "manage": {"chrome": {"extension_id": "obefcpabjbpggpgcdomaniopjclhlppj"},
+            "edge": {"extension_id": "...", "update_url": "https://updates.example.com/samara.xml"}}}
+```
+
+Left out, the managed browsers stay as they are; `{}` manages none. Every
+minute, and when the setting changes, the agent:
+
+| | Policy | Value |
+|---|---|---|
+| Installs the extension for every profile; users can't remove or turn it off | `ExtensionInstallForcelist` | `ID;update URL` |
+| Turns off private windows | `IncognitoModeAvailability` (Edge `InPrivateModeAvailability`) | 1 |
+| Turns off guest mode | `BrowserGuestModeEnabled` | off |
+| Ignores hosts a user registers, so only the agent's host answers | `NativeMessagingUserLevelHosts` | off |
+
+It also registers `samara-browser-host` for every user, answering only the
+managed extension's ID:
+
+| | Windows | macOS |
+|---|---|---|
+| Policy | `HKLM\SOFTWARE\Policies\Google\Chrome`, `...\Microsoft\Edge` | `/Library/Managed Preferences/com.google.Chrome.plist`, `com.microsoft.Edge.plist` |
+| Host | `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\samara.browser_host` (and Edge's), pointing at a manifest in the data directory | `/Library/Google/Chrome/NativeMessagingHosts/samara.browser_host.json` (and Edge's) |
+
+On macOS the agent writes the plist files itself (`defaults` can't write
+managed preferences) with `plutil`, which keeps any other keys in them.
+
+- **Put back and reported.** Anything that was removed or changed is put
+  back within a minute, and the device's `browser_extension` posture check
+  fails at once, which raises an alert. The next report passes again
+  unless something else had to be put back. Something the agent can't
+  set (or a missing `samara-browser-host`) fails the check until it can.
+  See [posture.md](posture.md).
+- **Turning a browser off removes only what the agent set**, and only
+  what is still as it left it. What was there before stays.
+- **Only on a policy received.** The agent keeps the last setting on disk,
+  so a restart without the server changes nothing, and it touches nothing
+  before its first policy.
+- **Where browsers take it from:** from the browser's store, on any
+  device. From your own update URL, only on devices joined to a domain or
+  enrolled in MDM. Checked on an unmanaged Mac: Chrome 158 installed a
+  store extension from the plist the agent wrote, by policy.
+- On a Mac enrolled in MDM, the profile service may rewrite
+  `/Library/Managed Preferences`, so the agent's put-backs show as
+  repairs. Give such devices the policy through a configuration profile
+  (planned). A domain policy that sets the same values differently does
+  the same on Windows.
+- The extension isn't published yet, so there's no store ID to use; the
+  release key and publishing are still to come.
+
+## Still to come
 - Closing open pages when a rule comes into force, reporting rules the
   browser refuses, and the release key.
 - DLP for uploads and pastes, starting with audit (channels

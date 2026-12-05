@@ -1490,6 +1490,7 @@
         id: String(r.id), name: String(r.name), match: String(r.match),
         pattern: String(r.pattern), when: String(r.when), message: String(r.message || ""),
       }));
+      fillManage(b.manage || {});
       clearUrlEditor();
       renderUrlRules();
       $("url-msg").textContent = "";
@@ -1516,6 +1517,42 @@
           urlChanged();
         })))), 5, "No rules: the browser opens every page.");
     $("url-rule-add").disabled = busy;
+  }
+
+  const MANAGED = ["chrome", "edge"];
+  // The browser's store is the default: shown empty.
+  const STORE_URL = {
+    chrome: "https://clients2.google.com/service/update2/crx",
+    edge: "https://edge.microsoft.com/extensionwebstorebase/v1/crx",
+  };
+
+  function fillManage(m) {
+    for (const b of MANAGED) {
+      const x = m[b];
+      $("manage-" + b).checked = !!x;
+      $("manage-" + b + "-id").value = x ? String(x.extension_id) : "";
+      const url = x ? String(x.update_url || "") : "";
+      $("manage-" + b + "-url").value = url === STORE_URL[b] ? "" : url;
+      manageInputs(b);
+    }
+  }
+
+  function manageInputs(b) {
+    const on = $("manage-" + b).checked;
+    $("manage-" + b + "-id").disabled = !on;
+    $("manage-" + b + "-url").disabled = !on;
+  }
+
+  function manageFromForm() {
+    const m = {};
+    for (const b of MANAGED) {
+      if (!$("manage-" + b).checked) continue;
+      m[b] = {
+        extension_id: $("manage-" + b + "-id").value.trim(),
+        update_url: $("manage-" + b + "-url").value.trim(),
+      };
+    }
+    return m;
   }
 
   function urlChanged() {
@@ -2084,6 +2121,15 @@
       });
     });
     $("url-load").addEventListener("click", () => loadUrlRules());
+    for (const b of MANAGED) {
+      $("manage-" + b).addEventListener("change", () => {
+        manageInputs(b);
+        urlChanged();
+      });
+      for (const f of ["-id", "-url"]) {
+        $("manage-" + b + f).addEventListener("input", () => urlChanged());
+      }
+    }
     $("url-rule-add").addEventListener("click", () => {
       if (urlRules) openUrlRule(-1);
     });
@@ -2119,7 +2165,7 @@
       if (!urlRules) return;
       if (urlAt !== null) return setMsg("url-msg", "Finish or cancel the rule you're editing first.", "error");
       const ep = epoch;
-      const body = { url_rules: urlRules };
+      const body = { url_rules: urlRules, manage: manageFromForm() };
       $("url-msg").textContent = "";
       run(ev.currentTarget, async () => {
         const saved = await mutate("PUT", "/orgs/" + enc(o) + "/browser", body);

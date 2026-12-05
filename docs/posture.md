@@ -30,6 +30,7 @@ the result as **Compliance** and **Device health** in `samara-agent status`.
 | `os_version` | `Major.Minor.Build.UBR` from the registry, e.g. `10.0.26100.2314` | `sw_vers -productVersion` | medium |
 | `os_updates` | Days since the newest installed hotfix (`Get-HotFix`): ≤ 35 PASS, ≤ 60 WARN, else FAIL. A pending reboot downgrades PASS to WARN | Pending macOS updates from the softwareupdate preferences: WARN while one is pending, FAIL once it has been offered for more than 30 days, `unknown` if the offer date can't be read. With nothing pending, WARN if the last successful check is older than 14 days | medium |
 | `screen_lock` | Machine inactivity limit (`InactivityTimeoutSecs`) if set; otherwise the password-protected screen saver of every loaded user profile, worst case wins | `sysadminctl -screenLock status` delay plus `pmset` display sleep | medium |
+| `browser_extension` | Browser management ([browser.md](browser.md#managed-browsers)): FAIL when the agent had to put the extension's install policy, its host or the private-window settings back since the last report, or couldn't set them; PASS while they're in place; `not_applicable` while the organization manages no browser | Same | high |
 
 The agent's own pass mark for `screen_lock` is "locks within 900 s". For
 `os_version` the agent only reports the version; the minimum is set by the
@@ -71,6 +72,12 @@ reports these as `unknown`.
 - Checks run at service start, then every `posture_interval_secs` from the
   org policy. 0 means the default of 15 minutes. The agent clamps the value
   to the range [60 s, 24 h]. A policy change reschedules the next run.
+  A change in `browser_extension` (something put back, a problem starting
+  or ending) runs the checks at once, so it's reported and alerted
+  straight away. A repair is reported once: the next run passes again
+  unless something else had to be put back. Since the check is high, a
+  repair makes the device non-compliant until then (at most one posture
+  interval) unless the compliance policy makes it advisory.
 - Every run produces a `PostureReport`. It goes into a latest-wins outbox,
   and the sync loop uploads it straight away (it doesn't wait for the next
   heartbeat). The report stays in the outbox until the server has accepted
