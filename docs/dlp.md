@@ -310,8 +310,9 @@ How it gets there, and what the extension sends: [browser.md](browser.md#dlp-upl
     and the browser's own sync aren't seen, nor is what a page sends by
     script without a file input, a drop or a paste (typed text, a form
     filled in by script).
-  - A file input inside a shadow root (some web components) isn't seen:
-    its choice doesn't leave the shadow root. Nor are files opened through
+  - A file input inside a shadow root (some web components) is seen, but
+    the page's own listeners in that root run first and can swap or stop
+    the choice. Nor are files opened through
     the File System Access API (`showOpenFilePicker`), or more than 20
     files from one choice, paste or drop (the rest are logged as not
     scanned, in the browser's console).

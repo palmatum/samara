@@ -210,7 +210,8 @@ loads the extension into headless Chrome with a stand-in host and checks
 the blocking, the compliance changes, failing closed, frames, and that the
 agent's strings stay text. For DLP it pastes, chooses and drops files as a
 user would, and checks what the host receives: the origin only, a large
-file's first 16 MiB, nothing for the page's own events, for channels no
+file's first 16 MiB, files chosen in inputs inside open, closed, nested
+and slotted shadow roots (each once), nothing for the page's own events, for channels no
 rule covers, or while the agent can't be reached. Both run in CI.
 
 ## DLP: uploads and pastes
@@ -227,6 +228,9 @@ They are set in the organization's DLP rules like any other channel (see
   service worker whether a rule covers the channel before reading
   anything, then sends the content (at most 16 MiB of each file, and the
   whole file's size) one item at a time, with at most 8 waiting per page.
+  File inputs inside shadow roots count too, open or closed: on seeing an
+  input event from a root's host, the script listens in that root as well
+  (`chrome.dom.openOrClosedShadowRoot`), and the event reaches it next.
 - The service worker (`dlp.js`) checks everything again, since a page's
   process could send anything: only its own content scripts on http(s)
   pages, only the channels the agent's last state lists, base64 within the
@@ -339,5 +343,4 @@ managed preferences) with `plutil`, which keeps any other keys in them.
 ## Still to come
 - Closing open pages when a rule comes into force, reporting rules the
   browser refuses, and the release key.
-- DLP in the browser: file inputs inside shadow roots, then warning and
-  blocking.
+- DLP in the browser: warning and blocking.
