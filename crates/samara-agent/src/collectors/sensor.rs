@@ -353,10 +353,21 @@ impl Emitter {
 
     /// Pass on sign-in activity, with the same repeat check.
     pub fn emit_session(&mut self, s: samara_proto::v1::SessionEvent) -> bool {
+        self.emit_session_at(s, None)
+    }
+
+    /// The same, for activity the system logged at `at` (ms): an event
+    /// read late (after the device wakes from sleep, say) keeps the time it
+    /// happened, not the time it was read. Never later than now.
+    pub fn emit_session_at(&mut self, s: samara_proto::v1::SessionEvent, at: Option<i64>) -> bool {
         if self.repeat(("session", s.kind, &s.user, &s.method, &s.source, &s.detail)) {
             return !self.is_closed();
         }
-        self.send_event(session_event(s))
+        let mut ev = session_event(s);
+        if let Some(at) = at {
+            ev.timestamp_ms = at.clamp(0, ev.timestamp_ms);
+        }
+        self.send_event(ev)
     }
 
     /// Queue a process start without the repeat check.
