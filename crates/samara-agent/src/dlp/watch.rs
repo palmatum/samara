@@ -246,6 +246,9 @@ pub(super) async fn run_with(
             p = written.recv() => {
                 let Some(p) = p else { break };
                 let root = owner(&watchers, &p).map(|w| w.root.clone());
+                if root.as_ref().is_some_and(|r| r.spool == Spool::Windows) {
+                    eprintln!("DIAG {} written {p:?} pending={} held={} holding={}", diag_ms(), pending.contains_key(&p), held.len(), holding.len());
+                }
                 let missed = owner(&watchers, &p).map(|w| w.missed.clone());
                 // A Windows print job is opened at once: it may be gone by
                 // the time it is quiet.
@@ -285,6 +288,7 @@ pub(super) async fn run_with(
                 }
             }
             Some((job, p, f)) = shadows.recv() => {
+                eprintln!("DIAG {} shadow back {p:?} for {job:?}: {} held={}", diag_ms(), f.is_some(), held.contains_key(&job));
                 holding.remove(&p);
                 if let Some(h) = held.get_mut(&job)
                     && h.shadow.is_none()
@@ -293,6 +297,7 @@ pub(super) async fn run_with(
                 }
             }
             Some((p, h)) = holds.recv() => {
+                eprintln!("DIAG {} hold back {p:?}: {:?} pending={}", diag_ms(), h.as_ref().map(|h| h.shadow.is_some()), pending.contains_key(&p));
                 holding.remove(&p);
                 // Kept only while the file still waits to be scanned.
                 if let Some(h) = h
@@ -470,6 +475,13 @@ fn open_shadow(
             root: &root.path,
         };
         let f = super::open_inside(place, &shadow).ok().map(|(f, _)| f);
+        eprintln!(
+            "DIAG {} open_shadow {shadow:?} for {job:?}: {} (plain open: {:?}, len {:?})",
+            diag_ms(),
+            f.is_some(),
+            std::fs::File::open(&shadow).map(|_| ()),
+            f.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len())
+        );
         let _ = shadowed.blocking_send((job, shadow, f));
     });
 }
@@ -494,7 +506,30 @@ fn hold(root: &Root, path: &Path) -> Option<Held> {
         .job_file(&root.path, path)
         .and_then(|d| super::open_inside(place, &d).ok())
         .map(|(f, _)| f);
+    let want = root.spool.job_file(&root.path, path);
+    eprintln!(
+        "DIAG {} hold {path:?}: shadow {} (want {want:?}, plain open: {:?}, len {:?}); dir: {:?}",
+        diag_ms(),
+        shadow.is_some(),
+        want.as_ref().map(|w| std::fs::File::open(w).map(|_| ())),
+        shadow
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len()),
+        std::fs::read_dir(&root.path).map(|d| d
+            .flatten()
+            .map(|e| (e.file_name(), e.metadata().map(|m| m.len()).ok()))
+            .collect::<Vec<_>>())
+    );
     Some(Held { file, shadow })
+}
+
+fn diag_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        % 100_000
 }
 
 /// Reports of the files written to watched folders and not scanned since
@@ -597,6 +632,18 @@ async fn scan(
                     anchor: &root.anchor,
                     root: &root.path,
                 };
+                eprintln!(
+                    "DIAG {} scan {path:?}: held shadow {:?}",
+                    diag_ms(),
+                    held_shadow
+                        .as_ref()
+                        .map(|f| (f.metadata().map(|m| m.len()).ok(), root.spool.job_from(f)))
+                );
+                eprintln!(
+                    "DIAG {} scan fallback: {:?}",
+                    diag_ms(),
+                    root.spool.job(place, &details)
+                );
                 let job = held_shadow
                     .and_then(|f| root.spool.job_from(&f))
                     .or_else(|| root.spool.job(place, &details))
