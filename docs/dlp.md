@@ -410,7 +410,9 @@ is. The job's details are in the shadow file beside it (`<n>.SHD`).
   - Windows: a job printed with "Print directly to the printer" set, a
     printer with its own spool folder, and more than 256 jobs written at
     once aren't all seen. A job whose shadow file can't be read is
-    reported as "a job printed to a printer". A user's file in the spool
+    reported as "a job printed to a printer". That is often so on a fast
+    printer: the spooler keeps the shadow file open, shared with no
+    reader, from writing it until it deletes it. A user's file in the spool
     folder can hold up the agent's open of it (an oplock): while 8 do,
     jobs are opened only when quiet, and may be gone by then; and, as on
     any channel, the scanning waits on such a file once it is due.

@@ -1058,13 +1058,19 @@ async fn a_job_printed_through_the_windows_spooler_is_reported() {
         .expect("a finding for the printed job");
     task.abort();
     assert_eq!(v.channel, "print");
-    assert!(
-        v.resource.ends_with(&format!("printed to {PRINTER}")),
-        "{}",
-        v.resource
-    );
-    assert!(v.resource.starts_with('"'), "{}", v.resource);
-    assert!(!v.process.unwrap().user.is_empty());
+    assert_eq!(rules_of(std::slice::from_ref(&v)), ["ssn"]);
+    // Named from its shadow file when that could be read: the spooler
+    // often keeps it locked until it deletes it (docs/dlp.md, blind
+    // spots), and then the job goes unnamed.
+    if v.resource != "a job printed to a printer" {
+        assert!(
+            v.resource.ends_with(&format!("printed to {PRINTER}")),
+            "{}",
+            v.resource
+        );
+        assert!(v.resource.starts_with('"'), "{}", v.resource);
+        assert!(!v.process.unwrap().user.is_empty());
+    }
     // It printed, and the spooler deleted it: what was scanned was held.
     assert!(out.exists());
     let left: Vec<_> = std::fs::read_dir(super::print::windows_spool())

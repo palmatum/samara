@@ -144,6 +144,11 @@ rest.
     [dlp.md](dlp.md#printing) (r2#7).
   - [ ] Text drawn as glyph indices in EMF (some drivers, browsers):
     map them through the font, or the standard fonts' layout.
+  - [ ] Windows print jobs named by the spooler: the spooler often keeps
+    a job's shadow file locked from writing it to deleting it, so a job
+    that prints fast goes unnamed. Ask the spooler for the job's title,
+    user and printer while it is held (spool file pooling means a file's
+    number isn't its job's).
   - [ ] Scanning not held up by one file (on Windows, an oplock a user
     keeps on a file they wrote holds up the open, on any channel): open
     with a time limit, off the scanning worker, and report the file.
