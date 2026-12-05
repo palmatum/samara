@@ -99,13 +99,18 @@ fn page(records: &[Vec<u8>]) -> Vec<u8> {
     b
 }
 
+/// The text drawn, the kind, and whether it was cut short. What follows
+/// the drawn text (the rest's strings, starting with the first header's
+/// signature) is left out.
 fn read(b: &[u8]) -> (String, Kind, bool) {
     let x = text(b, Limits::default());
-    (
-        String::from_utf8_lossy(&x.text).into_owned(),
-        x.kind,
-        x.truncated,
-    )
+    let t = String::from_utf8_lossy(&x.text).into_owned();
+    let drawn = t.split_once("\n EMF").map_or(t.as_str(), |(d, _)| d);
+    (drawn.to_string(), x.kind, x.truncated)
+}
+
+fn all(b: &[u8]) -> String {
+    String::from_utf8_lossy(&text(b, Limits::default()).text).into_owned()
 }
 
 #[test]
@@ -282,4 +287,50 @@ fn hostile_layouts_stay_linear() {
         assert!(t.elapsed() < budget, "{:?}", t.elapsed());
         assert!(x.text.len() <= b.len());
     }
+}
+
+#[test]
+fn nothing_hides_by_looking_like_a_metafile() {
+    let ssn = "SSN 123-45-6789";
+    // Text after a header, which reads as a record too long to be one.
+    let mut after = header();
+    after.extend_from_slice(ssn.as_bytes());
+    assert!(all(&after).contains(ssn));
+    // After a page's end, or before it in what looks like a spool file.
+    let mut spool = SPOOL_VERSION.to_vec();
+    spool.extend_from_slice(b"\x00SSN 234-56-7890\x00");
+    spool.extend(page(&[]));
+    spool.extend_from_slice(ssn.as_bytes());
+    let t = all(&spool);
+    assert!(t.contains("SSN 234-56-7890") && t.contains(ssn), "{t:?}");
+    // In a record that isn't text (a comment), as UTF-16 at either
+    // alignment, or as glyph indices.
+    let utf16: Vec<u8> = ssn.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut odd = vec![0];
+    odd.extend_from_slice(&utf16);
+    let b = page(&[
+        rec(70, &utf16),
+        rec(70, &odd),
+        text_w(0, 0, ssn, 10, ETO_GLYPH_INDEX),
+    ]);
+    assert_eq!(all(&b).matches(ssn).count(), 3, "{:?}", all(&b));
+    // Drawn text isn't counted twice, even as single bytes.
+    let b = page(&[text_a(0, 0, ssn.as_bytes())]);
+    assert_eq!(all(&b).matches(ssn).count(), 1);
+    // A zip behind a metafile's header: its entries are read.
+    let mut zip = vec![];
+    {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut zip));
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        w.start_file("a.txt", o).unwrap();
+        w.write_all(ssn.repeat(20).as_bytes()).unwrap();
+        w.finish().unwrap();
+    }
+    let mut b = page(&[]);
+    b.extend_from_slice(&zip);
+    let x = text(&b, Limits::default());
+    assert_eq!(x.kind, Kind::Emf);
+    assert!(String::from_utf8_lossy(&x.text).contains(&ssn.repeat(20)));
 }

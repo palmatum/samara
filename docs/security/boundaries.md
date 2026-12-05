@@ -1245,9 +1245,13 @@ surveillance store.
   record shorter than 8 bytes, misaligned or past the end ends the page,
   and the search resumes after it, so each byte is looked at a bounded
   number of times. Text is copied only from inside its record (characters
-  and advances alike), so the output is never larger than the input, and
-  stops at the text limit. Nothing in a metafile is drawn or run. XPS
-  pages (`.fpage`) are read as XML, as above.
+  and advances alike). So that nothing hides by looking like a metafile,
+  everything outside the text records read (other records, bytes between
+  or after pages) is scanned as its runs of printable ASCII, single-byte
+  and UTF-16, and a file that is also a zip has its entries read: the
+  output is at most about twice the input, and stops at the text limit.
+  Nothing in a metafile is drawn or run. XPS pages (`.fpage`) are read as
+  XML, as above.
 - The DLP engine has no I/O and is platform-independent, which makes it easy
   to test and fuzz.
 - **The agent reads users' files with its privileges only where it must**

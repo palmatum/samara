@@ -193,7 +193,9 @@ Before scanning, `extract::text` turns a file into text:
 - **Windows metafiles and print spool files** (EMF, and the EMF spool
   files the Windows spooler keeps of a job): the text each page draws as
   characters, a page at a time, with words and lines told apart by where
-  each run is drawn. XPS jobs are zips, read as above, pages included.
+  each run is drawn. Then the runs of text in everything else (other
+  records, and what lies between pages), so text can't hide in a file
+  made to look like one. XPS jobs are zips, read as above, pages included.
 - **UTF-16 text** with a byte-order mark, converted.
 - Anything else is scanned as it is.
 

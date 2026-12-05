@@ -142,6 +142,11 @@ impl Extractor {
             return Kind::Pdf;
         }
         if emf::is_emf(bytes) && self.emf(bytes) {
+            // A file that is also a zip: its entries too.
+            if zip_entries(bytes).is_some() && depth < MAX_DEPTH {
+                self.push(b"\n");
+                let _ = self.zip(bytes, depth);
+            }
             return Kind::Emf;
         }
         if let Some(entries) = zip_entries(bytes) {

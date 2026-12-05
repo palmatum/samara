@@ -8,9 +8,12 @@
 //! the input, so a spool file's own records needn't be understood. Its
 //! records are then walked in order, each length checked against what is
 //! left: a damaged one ends the page, and the search goes on after it.
-//! Every byte is looked at a bounded number of times, and all the text
-//! comes from inside the records, so the output is never larger than the
-//! input.
+//! Every byte is looked at a bounded number of times.
+//!
+//! What isn't drawn text is scanned too, so a file can't hide text by
+//! looking like a metafile: everything outside the text records read
+//! (other records, bytes between or after pages), as its runs of printable
+//! ASCII, single-byte and UTF-16. The output is at most twice the input.
 //!
 //! Text is what the text-drawing records hold as characters
 //! (`EMR_EXTTEXTOUTW`, `EMR_EXTTEXTOUTA`, `EMR_SMALLTEXTOUT`). Text drawn
@@ -38,6 +41,8 @@ const SIGNATURE: &[u8] = b" EMF";
 const SIGNATURE_AT: usize = 40;
 /// An EMF spool file's first record: its version, 0x00010000.
 const SPOOL_VERSION: &[u8] = &[0, 0, 1, 0];
+/// The shortest run of characters outside drawn text that is scanned.
+const MIN_RUN: usize = 4;
 
 fn u32_at(b: &[u8], i: usize) -> Option<u32> {
     let s = b.get(i..i.checked_add(4)?)?;
@@ -83,11 +88,14 @@ struct Pen {
 }
 
 impl Extractor {
-    /// The text of every EMF in `bytes`, a page to a line or more. `false`
-    /// if there is none (then it is scanned as it is).
+    /// The text of every EMF in `bytes`, a page to a line or more, then the
+    /// text in everything else. `false` if there is none (then it is
+    /// scanned as it is).
     pub(super) fn emf(&mut self, bytes: &[u8]) -> bool {
         let mut found = false;
         let mut from = 0;
+        // The text records read, in order: everything else is scanned too.
+        let mut read = vec![];
         while let Some(p) = find(bytes, SIGNATURE, from) {
             from = p + 1;
             let Some(at) = p.checked_sub(SIGNATURE_AT) else {
@@ -100,17 +108,61 @@ impl Extractor {
                 self.push(b"\n");
             }
             found = true;
-            from = from.max(self.page(bytes, at));
+            from = from.max(self.page(bytes, at, &mut read));
             if self.room() == 0 {
                 self.truncated = true;
                 break;
             }
         }
+        if found {
+            // What isn't drawn text (other records, bytes after a page's
+            // end or between pages, anything that only looks like a
+            // metafile) isn't left out: its runs of text are scanned.
+            let mut at = 0;
+            for (start, end) in read.into_iter().chain([(bytes.len(), bytes.len())]) {
+                self.strings(&bytes[at..start]);
+                at = end;
+            }
+        }
         found
     }
 
+    /// Runs of at least [`MIN_RUN`] printable ASCII characters in `b`, as
+    /// single bytes and as UTF-16, a line each.
+    fn strings(&mut self, b: &[u8]) {
+        let printable = |c: u8| matches!(c, 0x20..=0x7e | b'\t' | b'\n' | b'\r');
+        let mut out = vec![];
+        let mut run = vec![];
+        let flush = |run: &mut Vec<u8>, out: &mut Vec<u8>| {
+            if run.len() >= MIN_RUN {
+                out.push(b'\n');
+                out.append(run);
+            }
+            run.clear();
+        };
+        for &c in b {
+            if printable(c) {
+                run.push(c);
+            } else {
+                flush(&mut run, &mut out);
+            }
+        }
+        flush(&mut run, &mut out);
+        for align in 0..2 {
+            for u in b.get(align..).unwrap_or_default().as_chunks::<2>().0 {
+                if u[1] == 0 && printable(u[0]) {
+                    run.push(u[0]);
+                } else {
+                    flush(&mut run, &mut out);
+                }
+            }
+            flush(&mut run, &mut out);
+        }
+        self.push(&out);
+    }
+
     /// One EMF's text, from its header at `at`; where its records end.
-    fn page(&mut self, b: &[u8], at: usize) -> usize {
+    fn page(&mut self, b: &[u8], at: usize, read: &mut Vec<(usize, usize)>) -> usize {
         let mut i = at;
         let mut pen = Pen::default();
         while let (Some(kind), Some(size)) = (u32_at(b, i), u32_at(b, i + 4)) {
@@ -121,12 +173,14 @@ impl Extractor {
             let Some(rec) = b.get(i..i.saturating_add(size)) else {
                 break;
             };
+            let start = i;
             i += size;
             if kind == EMR_EOF {
                 break;
             }
             if let Some(run) = run(kind, rec) {
                 self.draw(&mut pen, &run);
+                read.push((start, i));
             }
         }
         i
