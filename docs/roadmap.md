@@ -79,6 +79,13 @@ rest.
 - [ ] **Browser extension** (Chrome and Edge first). It moved ahead of email
   and print because uploads are a major way data leaves.
   - DLP: monitoring uploads and pastes, starting with audit.
+    - [x] The agent's side: the host hands content to the service, which
+      scans it (channels `browser_upload`, `browser_paste`) and reports
+      the user and the page's origin; the device state tells the
+      extension which channels to send, see
+      [browser.md](browser.md#dlp-uploads-and-pastes) (#33).
+    - [ ] The extension's content script: pastes, file inputs and drops,
+      tested in headless Chrome.
   - URL blocking, by exact URL or domain, and by regular expression.
   - Conditional blocking: a rule either always blocks, or blocks only while
     the device is out of compliance. For example, the EMR opens only on a
