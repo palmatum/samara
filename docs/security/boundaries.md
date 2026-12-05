@@ -1258,13 +1258,22 @@ surveillance store.
   decoding only adds text, whatever else the file was read as. The
   message is read in one pass, following its structure as clients do:
   only a `multipart/*` part's `boundary` delimits, with a stack of open
-  multiparts (an outer boundary closes inner ones; at most 32 deep); a
-  `message/*` part's body is read as a message; any encoding header naming
-  base64 or quoted-printable (its first word) has the body decoded.
-  Clients differ on a line that only starts with the boundary
-  (Thunderbird splits there, others don't), so both readings are decoded:
-  a part ended by one is also decoded on to the next exact delimiter, and
-  those stretches never overlap. An encoding header the parse didn't read
+  multiparts (an outer boundary closes inner ones; an exact delimiter of
+  any open multipart comes before a prefix match of an inner one; at most
+  32 deep); a container's own encoding is ignored, as clients ignore it;
+  a `message/*` part's body is read as a message (and decoded too, if it
+  says it is encoded); any encoding header naming base64 or
+  quoted-printable has the body decoded, read as Thunderbird reads it
+  (its first word, ending at `;`, `,`, `(` or a space; space before the
+  colon; folded any number of times). Parameters are read in their RFC
+  2231 form too (`boundary*=`, continued `boundary*0=`), preferred as
+  Thunderbird prefers them; attachments' names in that form are decoded
+  into the text, and encoded words are decoded in place in their header
+  line. Where clients may read a part differently (a line that only
+  starts with the boundary, or the plain `boundary=` where an RFC 2231
+  one is preferred), both readings are decoded: a part ended by such a
+  line is also decoded on to the next exact delimiter, and those
+  stretches never overlap. An encoding header the parse didn't read
   as a header has the body after it decoded too (to the next line
   starting `--` or the next such header), so a misread structure hides
   nothing. Every byte is looked at a bounded number of times. Decoders are

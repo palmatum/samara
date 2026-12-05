@@ -198,8 +198,11 @@ Before scanning, `extract::text` turns a file into text:
 - **Email messages** (`.eml`, Apple Mail's `.emlx`, mailboxes): the
   message as it is, then each base64 or quoted-printable part decoded and
   read like a file of its own, so an attachment's text is read (a PDF or
-  Word attachment for its text, a zip for its entries), and encoded words
-  in headers (`=?utf-8?B?...?=`), joined where they sit side by side.
+  Word attachment for its text, a zip for its entries), encoded words in
+  headers (`=?utf-8?B?...?=`) decoded in place, and attachments' names
+  however they are written (`filename*=utf-8''...`). The message's
+  structure is read as mail clients read it, so a part can't be hidden
+  in one of them by misleading the scan.
   Decoding only adds text: any file with an encoded part has it decoded
   whatever else it is, so nothing hides by looking like a message, or by
   not looking like one.
