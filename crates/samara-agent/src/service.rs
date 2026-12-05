@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tonic::transport::Channel;
 use tracing::{info, warn};
 
+use crate::browser::manage;
 use crate::collectors;
 use crate::dlp;
 use crate::identity;
@@ -55,11 +56,30 @@ pub async fn run(store: Store) -> Result<()> {
     ));
     let (posture_interval, posture_interval_rx) = watch::channel(0u32);
     let outbox = posture::Outbox::default();
+    let browser_health = manage::Health::default();
     tokio::spawn(posture::run(
         outbox.clone(),
         store.clone(),
         posture_interval_rx,
+        browser_health.clone(),
     ));
+    // Browser management follows the last policy actually received; until
+    // then the setting from before a restart stands.
+    let (managed, managed_rx) = watch::channel(None::<manage::Managed>);
+    #[cfg(windows)]
+    tokio::spawn(manage::run(
+        manage::Registry::system(store.clone()),
+        managed_rx,
+        browser_health,
+    ));
+    #[cfg(target_os = "macos")]
+    tokio::spawn(manage::run(
+        manage::ManagedPrefs::system(store.clone()),
+        managed_rx,
+        browser_health,
+    ));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    drop((managed_rx, browser_health));
 
     let mut status = store.status()?;
     let mut policy = Policy::default();
@@ -96,6 +116,14 @@ pub async fn run(store: Store) -> Result<()> {
             scanner_version = policy.version;
         }
         save_browser_rules(&store, &policy, &mut browser_saved);
+        if policy.version != 0 {
+            let m = manage::Managed::from_policy(&policy);
+            managed.send_if_modified(|v| {
+                let changed = v.as_ref() != Some(&m);
+                *v = Some(m);
+                changed
+            });
+        }
         posture_interval.send_if_modified(|v| {
             let changed = *v != policy.posture_interval_secs;
             *v = policy.posture_interval_secs;

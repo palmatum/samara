@@ -427,11 +427,27 @@ scoped to one organization reaching another.
     inside classes, class set operations, the `x`, `R` and `u` flags and
     extended word boundaries are refused (`[a-z&&[^x]]` would be literal
     text to RE2, a different and weaker rule).
+- **Managed browsers are validated the same way** (`manage` in the
+  browser section, `deny_unknown_fields`). The agent writes each into the
+  browser's policy as `ID;URL`, so the extension ID is exactly 32 letters
+  a-p, and the update URL is `https` with a domain or IPv4 host, no
+  credentials or fragment, at most 512 bytes, and no `;`, quote,
+  backslash, whitespace or control character, before and after
+  normalizing. Empty means the browser's store. The agent checks both
+  again and reports a refused one as a problem; the browser keeps its last
+  good setting, so a refused one never uninstalls the extension.
+- **Whoever can save the browser section chooses what agents
+  force-install.** That is any admin with policy rights for the
+  organization, through either `PUT /browser` or `PUT /policy`: the
+  extension ID and update URL are a privileged setting, as powerful as
+  the DLP rules. Every save that sets them records both, before and
+  after, in the audit log.
 - **Saving one part of the policy never drops another.** The browser rules
   and the DLP rules are saved from different tabs; each save is a
   read-modify-write in one store transaction (`update_policy`), and a
   policy saved without a `browser` section keeps the current one. The
-  console's DLP form leaves the section out.
+  console's DLP form leaves the section out. A browser section without
+  `manage` keeps the managed browsers; `{}` manages none.
 
 **Code:** `crates/samara-server/src/admin.rs`, `auth.rs`, `oidc.rs`,
 `browser.rs`.
@@ -764,6 +780,52 @@ alters its state, or silences it.
   agent reporting policy version 0 never replaces them. The
   block page sets every string from the agent as text, under a CSP that
   allows only the extension's own scripts and styles.
+- **The agent keeps the extension installed through browser policy**
+  (`browser/manage.rs`), for each browser the organization manages (off
+  by default). Every minute it force-installs the extension
+  (`ExtensionInstallForcelist`), registers `samara-browser-host` for every
+  user (pointing only at the binary next to the agent, and answering
+  only the managed extension's ID), sets `NativeMessagingUserLevelHosts`
+  off so a user's own host can't answer for the agent, and turns off
+  private windows and guest mode, where the extension doesn't run. On
+  Windows it writes `HKLM\SOFTWARE\Policies` and the browsers'
+  `NativeMessagingHosts` keys through `System32\reg.exe` with the
+  hardened runner above. The host is registered in both the 64- and
+  32-bit views (Chrome reads the 32-bit one first), and counts as in
+  place only when both point at the agent's manifest, kept in its data
+  directory. A forcelist entry goes under the first number no value of
+  any type has, and is added without `/f`, so another's value is never
+  overwritten. On macOS it writes root-owned `0644` plists in
+  `/Library/Managed Preferences` with `/usr/bin/plutil`, which keeps
+  every other key, and manifests under `/Library/Google/Chrome` and
+  `/Library/Microsoft/Edge`. Before writing as root it checks that the
+  file and every directory on the way are not symlinks, are owned by
+  root (or the base's owner), and aren't world-writable (nor
+  group-writable, except by wheel or admin), so a user who
+  could create `/Library/Google` can't point the write elsewhere. Arguments are fixed or validated (the entry
+  can't carry a separator, see B4). What it had to put back, or couldn't
+  set, fails the high `browser_extension` posture check at once, which
+  raises an alert. It records what it wrote, so turning management off
+  removes only that, and only what is still as it left it (an identical
+  forcelist entry someone else added goes too). It acts only
+  on a policy it actually received: the last setting is kept, so a
+  restart without the server never removes anything, and nothing is
+  touched before the first policy. **Both records are kept where only
+  administrators can write:** on Windows in
+  `HKLM\SOFTWARE\Samara\Browser` (hex-encoded TOML), not the data
+  directory, where any user can create files (its DACL is a release
+  blocker, below); on macOS in the root-owned data directory. A forged
+  record could otherwise make the service delete GPO policy or
+  force-install an extension of the user's choosing. A record that can't
+  be read counts as missing: nothing is removed on the strength of it.
+  Residual: on Windows the host manifest is still in the data directory.
+  Default ACLs don't let users change a file SYSTEM created, but a user
+  who created the directory first (the DACL release blocker) could
+  replace it and point the host at their own program. That program would run as the same user, so it
+  gains no privilege, but it could answer for the agent in that user's
+  browser. A registry query that fails counts as empty, so what the agent
+  wrote is then forgotten rather than removed: policy is left in place,
+  never deleted on a guess.
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
   `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
   driver, no entitlement, no `unsafe` in the sensors (ETW goes through
@@ -884,11 +946,18 @@ alters its state, or silences it.
   the next posture report is judged, about one posture interval. On Windows
   the files aren't owner-checked yet (below), so any user can fake them.
   Access to a sensitive app should also be gated where the app is: the
-  identity provider asking the server (planned). Until the agent
-  force-installs it, a user can also turn the extension off. Incognito
-  and guest windows aren't covered (a force-installed extension can't be
-  allowed in incognito), so the force-install policy must also turn them
-  off. Other browsers aren't covered at all. A regex rule matches the
+  identity provider asking the server (planned). Unless the
+  organization manages the browser (above), a user can turn the extension
+  off and use incognito or guest windows, where it doesn't run. Managed,
+  a local administrator can still change the policy: the agent puts it
+  back within a minute and reports it, but the browser may have been
+  usable meanwhile. Browsers install an extension from their own store
+  on any device, but from the organization's own update URL only on
+  devices joined to a domain or enrolled in MDM. On a Mac enrolled in
+  MDM, the profile service may rewrite `/Library/Managed Preferences`,
+  and the agent's put-backs then show as repairs; such devices should
+  get the policy from a configuration profile instead (planned). Other
+  browsers aren't covered at all. A regex rule matches the
   URL only as written; the docs and console steer admins to domain and
   prefix rules, which allow for the other forms. A
   compliance change takes up to about 30 seconds to reach the browser,

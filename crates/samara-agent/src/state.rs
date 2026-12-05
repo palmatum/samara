@@ -279,6 +279,12 @@ fn write_toml<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, toml::to_string_pretty(value)?.as_bytes(), false)
 }
 
+/// Write a file outside the data directory (0644, atomically): the
+/// browsers' policy files and host manifests.
+pub fn write_public(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(path, bytes, false)
+}
+
 /// Write via temp file + rename so readers never see a half-written file.
 /// Secrets are created with owner-only permissions *before* any bytes are
 /// written, so there is no window where the key is world-readable.

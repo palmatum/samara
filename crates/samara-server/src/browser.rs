@@ -9,7 +9,7 @@
 //! mean something else there is refused, not passed on.
 
 use samara_proto::v1::url_rule::{Match, When};
-use samara_proto::v1::{BrowserPolicy, UrlRule};
+use samara_proto::v1::{BrowserManagement, BrowserPolicy, ManagedBrowser, UrlRule};
 use serde::{Deserialize, Serialize};
 
 use crate::dlp::{check_name, valid_id};
@@ -22,6 +22,11 @@ pub const MAX_REGEX_RULES: usize = 50;
 pub const MAX_PATTERN: usize = 1000;
 /// Longest block-page message, in characters.
 pub const MAX_MESSAGE: usize = 500;
+/// Longest update URL, in bytes.
+pub const MAX_UPDATE_URL: usize = 512;
+/// Where each browser gets extensions from its own store.
+pub const CHROME_STORE: &str = "https://clients2.google.com/service/update2/crx";
+pub const EDGE_STORE: &str = "https://edge.microsoft.com/extensionwebstorebase/v1/crx";
 
 /// A URL rule as admins write it, with the match kind and condition by
 /// name.
@@ -51,13 +56,122 @@ fn always() -> String {
 pub struct BrowserDoc {
     #[serde(default)]
     pub url_rules: Vec<UrlRuleDoc>,
+    /// The browsers agents manage. Left out when saving, they stay as
+    /// they are; `{}` manages none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manage: Option<ManageDoc>,
+}
+
+/// The browsers agents manage: for each one set, they install the
+/// extension through the browser's policy and keep it installed, and turn
+/// off private windows and guest mode (docs/browser.md).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ManageDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome: Option<ManagedDoc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<ManagedDoc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedDoc {
+    /// 32 letters a-p.
+    pub extension_id: String,
+    /// An https URL; left empty, the browser's store.
+    #[serde(default)]
+    pub update_url: String,
+}
+
+impl ManageDoc {
+    fn from_policy(m: Option<BrowserManagement>) -> Self {
+        let m = m.unwrap_or_default();
+        let doc = |b: Option<ManagedBrowser>| {
+            b.map(|b| ManagedDoc {
+                extension_id: b.extension_id,
+                update_url: b.update_url,
+            })
+        };
+        Self {
+            chrome: doc(m.chrome),
+            edge: doc(m.edge),
+        }
+    }
+
+    /// Checked, with each update URL in full; or why not.
+    pub fn into_policy(self) -> Result<BrowserManagement, String> {
+        let one = |b: Option<ManagedDoc>, name: &str, store: &str| {
+            b.map(|b| {
+                let ctx = |e: String| format!("{name}: {e}");
+                if b.extension_id.len() != 32
+                    || !b.extension_id.bytes().all(|c| (b'a'..=b'p').contains(&c))
+                {
+                    return Err(ctx("an extension ID is 32 letters a-p".into()));
+                }
+                let update_url = if b.update_url.is_empty() {
+                    store.to_string()
+                } else {
+                    update_url(&b.update_url).map_err(ctx)?
+                };
+                Ok(ManagedBrowser {
+                    extension_id: b.extension_id,
+                    update_url,
+                })
+            })
+            .transpose()
+        };
+        Ok(BrowserManagement {
+            chrome: one(self.chrome, "Chrome", CHROME_STORE)?,
+            edge: one(self.edge, "Edge", EDGE_STORE)?,
+        })
+    }
+}
+
+/// Where a browser gets the extension: an https URL. The browser's policy
+/// puts it after the ID with a `;`, so it can't hold one.
+fn update_url(p: &str) -> Result<String, String> {
+    if p.len() > MAX_UPDATE_URL {
+        return Err(format!(
+            "the update URL is longer than {MAX_UPDATE_URL} bytes"
+        ));
+    }
+    if p.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '"' | '\\'))
+    {
+        return Err(
+            "the update URL can't hold ;, quotes, backslashes, spaces or control characters".into(),
+        );
+    }
+    let u = url::Url::parse(p).map_err(|e| format!("the update URL is not a URL: {e}"))?;
+    if u.scheme() != "https" {
+        return Err("the update URL starts with https://".into());
+    }
+    if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
+        return Err("the update URL can't hold a user name, password or #fragment".into());
+    }
+    match u.host() {
+        Some(url::Host::Domain(d)) => {
+            domain(d)?;
+        }
+        Some(url::Host::Ipv4(_)) => {}
+        _ => return Err("the update URL needs a host name".into()),
+    }
+    let s = u.to_string();
+    if s.len() > MAX_UPDATE_URL || s.contains([';', '"', '\\']) {
+        return Err(
+            "the update URL is too long, or holds ;, quotes or backslashes once normalized".into(),
+        );
+    }
+    Ok(s)
 }
 
 impl BrowserDoc {
     pub fn from_policy(p: Option<BrowserPolicy>) -> Self {
+        let p = p.unwrap_or_default();
         Self {
+            manage: Some(ManageDoc::from_policy(p.manage)),
             url_rules: p
-                .unwrap_or_default()
                 .url_rules
                 .into_iter()
                 .map(|r| UrlRuleDoc {
@@ -82,8 +196,22 @@ impl BrowserDoc {
         }
     }
 
-    /// The policy section, checked and with each pattern in the form the
-    /// browser matches; or why not.
+    /// Checked, ready to go over the current policy; or why not.
+    pub fn check(self) -> Result<Checked, String> {
+        let manage = self
+            .manage
+            .clone()
+            .map(ManageDoc::into_policy)
+            .transpose()?;
+        Ok(Checked {
+            policy: self.into_policy()?,
+            manage,
+        })
+    }
+
+    /// The URL rules, checked and with each pattern in the form the
+    /// browser matches; or why not. Managed browsers aren't in it (see
+    /// [`Self::check`]).
     pub fn into_policy(self) -> Result<BrowserPolicy, String> {
         if self.url_rules.len() > MAX_URL_RULES {
             return Err(format!("at most {MAX_URL_RULES} URL rules"));
@@ -133,8 +261,58 @@ impl BrowserDoc {
                 message: r.message,
             });
         }
-        Ok(BrowserPolicy { url_rules: out })
+        Ok(BrowserPolicy {
+            url_rules: out,
+            manage: None,
+        })
     }
+}
+
+/// A checked browser section.
+#[derive(Debug, Clone)]
+pub struct Checked {
+    policy: BrowserPolicy,
+    manage: Option<BrowserManagement>,
+}
+
+impl Checked {
+    /// The new browser section: the rules, and the managed browsers if
+    /// they were given, otherwise those of `current`.
+    pub fn over(self, current: Option<BrowserPolicy>) -> BrowserPolicy {
+        BrowserPolicy {
+            manage: self.manage.or_else(|| current.and_then(|c| c.manage)),
+            ..self.policy
+        }
+    }
+
+    pub fn url_rules(&self) -> usize {
+        self.policy.url_rules.len()
+    }
+
+    /// Whether managed browsers were given.
+    pub fn sets_managed(&self) -> bool {
+        self.manage.is_some()
+    }
+}
+
+/// The managed browsers for the audit log: each browser's extension ID and
+/// update URL. Whoever can save the setting chooses what the agent
+/// force-installs, so the log records exactly what it was.
+pub fn managed_audit(m: Option<&BrowserManagement>) -> serde_json::Value {
+    let one = |b: &Option<samara_proto::v1::ManagedBrowser>| {
+        b.as_ref().map(
+            |b| serde_json::json!({"extension_id": b.extension_id, "update_url": b.update_url}),
+        )
+    };
+    let mut v = serde_json::Map::new();
+    if let Some(m) = m {
+        for (name, b) in [("chrome", &m.chrome), ("edge", &m.edge)] {
+            if let Some(b) = one(b) {
+                v.insert(name.into(), b);
+            }
+        }
+    }
+    serde_json::Value::Object(v)
 }
 
 fn check_message(m: &str) -> Result<(), String> {
@@ -324,9 +502,12 @@ mod tests {
     }
 
     fn one(r: UrlRuleDoc) -> Result<UrlRule, String> {
-        BrowserDoc { url_rules: vec![r] }
-            .into_policy()
-            .map(|p| p.url_rules.into_iter().next().unwrap())
+        BrowserDoc {
+            manage: None,
+            url_rules: vec![r],
+        }
+        .into_policy()
+        .map(|p| p.url_rules.into_iter().next().unwrap())
     }
 
     #[test]
@@ -423,6 +604,7 @@ mod tests {
         }
         assert!(one(rule("regex", &"a".repeat(MAX_PATTERN + 1))).is_err());
         let many = BrowserDoc {
+            manage: None,
             url_rules: (0..=MAX_REGEX_RULES)
                 .map(|i| UrlRuleDoc {
                     id: format!("r{i}"),
@@ -455,10 +637,12 @@ mod tests {
         let r = with(&|r| r.when = "not_compliant".into()).unwrap();
         assert_eq!(r.when(), When::NotCompliant);
         let dup = BrowserDoc {
+            manage: None,
             url_rules: vec![rule("domain", "a.example"), rule("domain", "b.example")],
         };
         assert!(dup.into_policy().unwrap_err().contains("duplicate"));
         let many = BrowserDoc {
+            manage: None,
             url_rules: (0..=MAX_URL_RULES)
                 .map(|i| UrlRuleDoc {
                     id: format!("r{i}"),
@@ -472,6 +656,7 @@ mod tests {
     #[test]
     fn rules_read_back_as_written() {
         let doc = BrowserDoc {
+            manage: None,
             url_rules: vec![UrlRuleDoc {
                 when: "not_compliant".into(),
                 message: "Fix your device first.".into(),
@@ -481,7 +666,144 @@ mod tests {
         let back = BrowserDoc::from_policy(Some(doc.clone().into_policy().unwrap()));
         assert_eq!(
             serde_json::to_value(&back).unwrap(),
-            serde_json::to_value(&doc).unwrap()
+            serde_json::to_value(BrowserDoc {
+                manage: Some(ManageDoc::default()),
+                ..doc
+            })
+            .unwrap()
+        );
+    }
+
+    fn managed(id: &str, url: &str) -> ManagedDoc {
+        ManagedDoc {
+            extension_id: id.into(),
+            update_url: url.into(),
+        }
+    }
+
+    const ID: &str = "obefcpabjbpggpgcdomaniopjclhlppj";
+
+    #[test]
+    fn managed_browsers_are_an_extension_id_and_an_https_update_url() {
+        let chrome = |id: &str, url: &str| {
+            ManageDoc {
+                chrome: Some(managed(id, url)),
+                edge: None,
+            }
+            .into_policy()
+            .map(|m| m.chrome.unwrap())
+        };
+        // Left empty, the browser's own store.
+        assert_eq!(chrome(ID, "").unwrap().update_url, CHROME_STORE);
+        let edge = ManageDoc {
+            chrome: None,
+            edge: Some(managed(ID, "")),
+        }
+        .into_policy()
+        .unwrap();
+        assert_eq!(edge.edge.unwrap().update_url, EDGE_STORE);
+        assert!(edge.chrome.is_none());
+        assert_eq!(
+            chrome(ID, "https://Updates.Example.com/samara.xml")
+                .unwrap()
+                .update_url,
+            "https://updates.example.com/samara.xml"
+        );
+        for bad in [
+            "obefcpabjbpggpgcdomaniopjclhlpp",
+            "obefcpabjbpggpgcdomaniopjclhlppjj",
+            "obefcpabjbpggpgcdomaniopjclhlppq",
+            "OBEFCPABJBPGGPGCDOMANIOPJCLHLPPJ",
+            "obefcpabjbpggpgcdomaniopjclhlp;j",
+            "",
+        ] {
+            assert!(chrome(bad, "").unwrap_err().contains("32 letters"), "{bad}");
+        }
+        for bad in [
+            "http://updates.example.com/x.xml",
+            "file:///etc/passwd",
+            "https://updates.example.com/x.xml;evil",
+            "https://updates.example.com/x%3B;y",
+            "https://u:p@updates.example.com/x.xml",
+            "https://updates.example.com/x.xml#f",
+            "https://updates.example.com/a b",
+            "https://updates.example.com/a\"b",
+            "https://updates.example.com/a\\b",
+            "https://updates.example.com/\n",
+            "https://[::1]/x",
+            "https://*.example.com/",
+            "not a url",
+        ] {
+            assert!(chrome(ID, bad).is_err(), "{bad}");
+        }
+        let long = format!("https://updates.example.com/{}", "a".repeat(MAX_UPDATE_URL));
+        assert!(chrome(ID, &long).is_err());
+        // Normalizing can't bring a ; back.
+        assert!(
+            chrome(ID, "https://updates.example.com/%3B")
+                .unwrap()
+                .update_url
+                .contains("%3B")
+        );
+    }
+
+    #[test]
+    fn managed_browsers_left_out_are_kept() {
+        let current = BrowserPolicy {
+            url_rules: vec![],
+            manage: Some(BrowserManagement {
+                chrome: Some(ManagedBrowser {
+                    extension_id: ID.into(),
+                    update_url: CHROME_STORE.into(),
+                }),
+                edge: None,
+            }),
+        };
+        let rules_only = BrowserDoc {
+            manage: None,
+            url_rules: vec![rule("domain", "a.example")],
+        }
+        .check()
+        .unwrap();
+        assert!(!rules_only.sets_managed());
+        let merged = rules_only.over(Some(current.clone()));
+        assert_eq!(merged.manage, current.manage, "kept");
+        assert_eq!(merged.url_rules.len(), 1);
+        // `{}` manages none.
+        let none = BrowserDoc {
+            manage: Some(ManageDoc::default()),
+            url_rules: vec![],
+        }
+        .check()
+        .unwrap();
+        assert!(none.sets_managed());
+        let merged = none.over(Some(current.clone()));
+        assert_eq!(merged.manage, Some(BrowserManagement::default()));
+        // A bad one refuses the whole section.
+        assert!(
+            BrowserDoc {
+                manage: Some(ManageDoc {
+                    chrome: None,
+                    edge: Some(managed("nope", "")),
+                }),
+                url_rules: vec![],
+            }
+            .check()
+            .unwrap_err()
+            .contains("Edge")
+        );
+        // And they read back.
+        let doc = BrowserDoc::from_policy(Some(current));
+        assert_eq!(
+            doc.manage,
+            Some(ManageDoc {
+                chrome: Some(managed(ID, CHROME_STORE)),
+                edge: None,
+            })
+        );
+        assert_eq!(
+            BrowserDoc::from_policy(None).manage,
+            Some(ManageDoc::default())
         );
     }
 }

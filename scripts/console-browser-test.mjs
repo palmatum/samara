@@ -680,12 +680,51 @@ try {
   check(urlMsg.startsWith("Saved as policy version"), "URL rules saved" + (urlMsg.startsWith("Saved") ? "" : ": " + urlMsg + " / " + await text("action-status")));
   check(await urlRows() === 2 && (await textOf("#url-rules tbody tr:nth-child(2)")).includes("paste.example"),
     "saved rule reloads in the form the browser matches");
+
+  // Managed browsers: off by default; saved with the rules; the server's
+  // refusal is shown; the store's URL reads back as empty.
+  const disabled = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).disabled`);
+  const ticked = (id) => evaluate(`document.getElementById(${JSON.stringify(id)}).checked`);
+  check(!(await ticked("manage-chrome")) && !(await ticked("manage-edge")) && await disabled("manage-chrome-id"),
+    "no browser managed by default");
+  await click("#manage-chrome");
+  check(!(await disabled("manage-chrome-id")), "managing Chrome opens its fields");
+  await setValue("manage-chrome-id", "not-an-id", "input");
+  await click("#url-save");
+  await sleep(1500);
+  const manageRefusal = await text("action-status");
+  check(manageRefusal.startsWith("Failed: HTTP 422") && manageRefusal.includes("Chrome: an extension ID is 32 letters a-p"),
+    "server refusal of a bad extension ID shown");
+  await setValue("manage-chrome-id", "obefcpabjbpggpgcdomaniopjclhlppj", "input");
+  await click("#manage-edge");
+  await setValue("manage-edge-id", "aaaabbbbccccddddeeeeffffgggghhhh", "input");
+  await setValue("manage-edge-url", "https://updates.example/samara.xml", "input");
+  await click("#url-save");
+  await sleep(1500);
+  check((await text("url-msg")).startsWith("Saved as policy version"), "managed browsers saved");
+  const browserDoc = () => evaluate(`(async () => (await (await fetch("/api/v1/orgs/" + ${JSON.stringify(fx.org)} + "/browser",
+    { headers: { Authorization: "Bearer " + ${JSON.stringify(fx.token)} } })).json()))()`);
+  const doc = await browserDoc();
+  check(doc.manage.chrome.extension_id === "obefcpabjbpggpgcdomaniopjclhlppj"
+    && doc.manage.chrome.update_url === "https://clients2.google.com/service/update2/crx"
+    && doc.manage.edge.update_url === "https://updates.example/samara.xml" && doc.url_rules.length === 2,
+    "managed browsers stored, with the store's URL for an empty one");
+  await click("#url-load");
+  await sleep(500);
+  check(await ticked("manage-chrome") && await value("manage-chrome-url") === ""
+    && await value("manage-edge-url") === "https://updates.example/samara.xml",
+    "managed browsers reload");
+  await click("#manage-edge");
+  check(await disabled("manage-edge-id"), "turning Edge off closes its fields");
+  await click("#url-save");
+  await sleep(1500);
+  check(!(await browserDoc()).manage.edge, "turning Edge off saved");
+
   await tabTo("policies");
   await click("#dlp-save");
   await sleep(1500);
-  check(await evaluate(`(async () => (await (await fetch("/api/v1/orgs/" + ${JSON.stringify(fx.org)} + "/browser",
-    { headers: { Authorization: "Bearer " + ${JSON.stringify(fx.token)} } })).json()).url_rules.length)()`) === 2,
-    "saving the DLP rules keeps the browser rules");
+  const kept = await browserDoc();
+  check(kept.url_rules.length === 2 && kept.manage.chrome, "saving the DLP rules keeps the browser rules");
   check(await evaluate(`window.__xss === undefined`), "no payload executed by the browser tab");
 
   await click("#det-add");

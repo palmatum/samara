@@ -88,9 +88,8 @@ rest.
   - [x] The agent's side of native messaging: `samara-browser-host`
     reports the URL rules and whether the device is compliant (failing
     closed), from the service's files, see [browser.md](browser.md) (#30).
-    Follow-ups: register it machine-wide for Chrome and Edge with the
-    policy that ignores per-user hosts; on Windows, owner-check the files
-    and find the data directory without `%ProgramData%` (B6).
+    Follow-ups: on Windows, owner-check the files and find the data
+    directory without `%ProgramData%` (B6).
   - [x] The extension (Manifest V3): the rules become the browser's own
     blocking rules, matching every URL form a prefix could miss; failing
     closed when the agent can't be reached; tested in headless Chrome, see
@@ -101,13 +100,18 @@ rest.
     compliance block, which checks are failing and how to fix them.
   - A **Browser** tab in the console to configure all of this per
     organization: DLP channels, URL rules and the compliance condition
-    (URL rules done, #29).
-  - Installation that can't be removed: the agent force-installs the
-    extension through browser policy (`ExtensionInstallForcelist` on
-    Windows, managed preferences on macOS). It puts the policy back if it is
-    changed or removed, and reports it as a posture check and an alert when
-    it does. The same policy turns off incognito and guest mode, which the
-    extension can't cover (#31 review).
+    (URL rules done, #29; managed browsers, #32).
+  - [x] Installation that can't be removed (#32): per organization, the
+    agent force-installs the extension through browser policy (the
+    registry on Windows, managed preferences on macOS), registers the host
+    machine-wide with the policy that ignores per-user hosts, and turns off
+    incognito and guest mode. It puts the policy back if it is changed or
+    removed, and reports it as the `browser_extension` posture check and
+    an alert, see [browser.md](browser.md#managed-browsers). Follow-ups: a
+    configuration profile for MDM-managed Macs; a store ID once the
+    extension is published (**needs you**); checking the extension is
+    actually present in each profile; moving the Windows host manifest
+    out of the data directory (or fixing its DACL, the release blocker).
   - Later: browsing activity beyond DLP (sites visited, when, from which
     device), for investigations.
 - [ ] **Email attachments and printing** as DLP channels.

@@ -77,7 +77,7 @@ async fn url_rules_are_validated_normalized_and_reach_agents() {
     let (_, got) = call(&server, "GET", &uri, None).await;
     assert_eq!(
         got,
-        json!({"url_rules": []}),
+        json!({"url_rules": [], "manage": {}}),
         "a rejected rule set must not be stored"
     );
 
@@ -117,7 +117,7 @@ async fn url_rules_are_validated_normalized_and_reach_agents() {
         None,
     )
     .await;
-    assert_eq!(theirs, json!({"url_rules": []}));
+    assert_eq!(theirs, json!({"url_rules": [], "manage": {}}));
 }
 
 #[tokio::test]
@@ -155,5 +155,145 @@ async fn saving_dlp_rules_keeps_browser_rules_and_back() {
     let (s, _) = call(&server, "PUT", &policy, Some(both)).await;
     assert_eq!(s, StatusCode::OK);
     let (_, b) = call(&server, "GET", &browser, None).await;
-    assert_eq!(b, json!({"url_rules": []}));
+    assert_eq!(b, json!({"url_rules": [], "manage": {}}));
+}
+
+const ID: &str = "obefcpabjbpggpgcdomaniopjclhlppj";
+const CHROME_STORE: &str = "https://clients2.google.com/service/update2/crx";
+
+#[tokio::test]
+async fn managed_browsers_are_validated_kept_and_reach_agents() {
+    let server = Server::start().await;
+    let (org, url) = server.org_with_token("Acme", None);
+    let org = org.id;
+    let browser = format!("/api/v1/orgs/{org}/browser");
+    let policy = format!("/api/v1/orgs/{org}/policy");
+    let with = |manage: Value| {
+        let mut b = rules();
+        b["manage"] = manage;
+        b
+    };
+    let bad = [
+        json!({"chrome": {"extension_id": "short"}}),
+        json!({"chrome": {"extension_id": "obefcpabjbpggpgcdomaniopjclhlppz"}}),
+        json!({"chrome": {"extension_id": "OBEFCPABJBPGGPGCDOMANIOPJCLHLPPJ"}}),
+        json!({"edge": {"extension_id": ID, "update_url": "http://u.example/x"}}),
+        // The entry is "ID;URL": a separator in the URL would add another.
+        json!({"edge": {"extension_id": ID, "update_url": "https://u.example/x;y"}}),
+        json!({"edge": {"extension_id": ID, "update_url": "https://u.example/a b"}}),
+        json!({"edge": {"extension_id": ID, "update_url": "https://u.example/x\"y"}}),
+        json!({"edge": {"extension_id": ID, "update_url": "https://me:pw@u.example/x"}}),
+        json!({"edge": {"extension_id": ID, "update_url": "https://u.example/x#y"}}),
+        json!({"edge": {"extension_id": ID, "update_url": "file:///etc/passwd"}}),
+        json!({"edge": {"extension_id": ID, "update_url": format!("https://u.example/{}", "a".repeat(512))}}),
+        // Misspelt or unknown fields are refused, not dropped.
+        json!({"firefox": {"extension_id": ID}}),
+        json!({"chrome": {"extension_id": ID, "updateurl": "https://u.example/x"}}),
+    ];
+    for m in bad {
+        let b = with(m.clone());
+        let (s, body) = call(&server, "PUT", &browser, Some(b.clone())).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{m} -> {body}");
+        let (s, body) = call(&server, "PUT", &policy, Some(json!({"browser": b}))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{m} -> {body}");
+    }
+    let (_, got) = call(&server, "GET", &browser, None).await;
+    assert_eq!(got["manage"], json!({}), "nothing refused is stored");
+
+    let m = json!({"chrome": {"extension_id": ID},
+                   "edge": {"extension_id": ID, "update_url": "https://Updates.Example/samara.xml"}});
+    let (s, body) = call(&server, "PUT", &browser, Some(with(m))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (_, got) = call(&server, "GET", &browser, None).await;
+    assert_eq!(got["manage"]["chrome"]["update_url"], CHROME_STORE);
+    assert_eq!(
+        got["manage"]["edge"]["update_url"],
+        "https://updates.example/samara.xml"
+    );
+
+    // The audit log records exactly what agents will force-install.
+    let last = || {
+        let e = server.app.store.audit(None, None, 1).unwrap();
+        e[0].detail["managed_browsers"].clone()
+    };
+    assert_eq!(
+        last(),
+        json!({"before": {}, "after": {
+            "chrome": {"extension_id": ID, "update_url": CHROME_STORE},
+            "edge": {"extension_id": ID, "update_url": "https://updates.example/samara.xml"}}})
+    );
+    let (s, _) = call(
+        &server,
+        "PUT",
+        &policy,
+        Some(json!({"browser": with(json!({"chrome": {"extension_id": ID}}))})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        last()["before"]["edge"]["update_url"],
+        "https://updates.example/samara.xml"
+    );
+    assert_eq!(
+        last()["after"],
+        json!({"chrome": {"extension_id": ID, "update_url": CHROME_STORE}})
+    );
+    let m = json!({"chrome": {"extension_id": ID},
+                   "edge": {"extension_id": ID, "update_url": "https://Updates.Example/samara.xml"}});
+    let (s, _) = call(&server, "PUT", &browser, Some(with(m))).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Saving the rules alone, the DLP rules alone, or a whole policy whose
+    // browser section leaves it out keeps it.
+    let (s, _) = call(&server, "PUT", &browser, Some(rules())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(last(), Value::Null, "nothing to record when it's kept");
+    let (s, _) = call(&server, "PUT", &policy, Some(json!({"dlp_rules": []}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&server, "PUT", &policy, Some(json!({"browser": rules()}))).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, got) = call(&server, "GET", &browser, None).await;
+    assert_eq!(got["manage"]["chrome"]["extension_id"], ID);
+
+    // The agent gets it with the policy.
+    let agent = Agent::new();
+    agent.enroll(&url).await.unwrap();
+    let mut c = agent.connect(&server.target()).await.unwrap();
+    let get = async |c: &mut samara_proto::v1::agent_service_client::AgentServiceClient<_>| {
+        c.get_policy(GetPolicyRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .browser
+            .unwrap()
+            .manage
+            .unwrap()
+    };
+    let m = get(&mut c).await;
+    let chrome = m.chrome.unwrap();
+    assert_eq!(chrome.extension_id, ID);
+    assert_eq!(chrome.update_url, CHROME_STORE);
+    assert_eq!(
+        m.edge.unwrap().update_url,
+        "https://updates.example/samara.xml"
+    );
+
+    // `{}` turns it off, and the agent is told.
+    let (s, _) = call(&server, "PUT", &browser, Some(with(json!({})))).await;
+    assert_eq!(s, StatusCode::OK);
+    let m = get(&mut c).await;
+    assert!(m.chrome.is_none() && m.edge.is_none());
+
+    // Another organization's is its own.
+    let other = server.app.store.create_org("Other".into()).unwrap().id;
+    let (s, _) = call(
+        &server,
+        "PUT",
+        &format!("/api/v1/orgs/{other}/browser"),
+        Some(with(json!({"chrome": {"extension_id": ID}}))),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let m = get(&mut c).await;
+    assert!(m.chrome.is_none(), "another organization's setting leaked");
 }

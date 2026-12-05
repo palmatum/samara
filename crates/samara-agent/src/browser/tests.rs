@@ -103,7 +103,10 @@ fn rule(id: &str, m: Match, w: When, pattern: &str) -> ProtoRule {
 fn policy(rules: Vec<ProtoRule>) -> Policy {
     Policy {
         version: 7,
-        browser: Some(BrowserPolicy { url_rules: rules }),
+        browser: Some(BrowserPolicy {
+            url_rules: rules,
+            manage: None,
+        }),
         ..Policy::default()
     }
 }
