@@ -59,7 +59,10 @@ Each sign-in also appears in the event log as one line.
   "Logon" auditing (success and failure) is on by default and is
   required. Network logons to file shares aren't reported (there are too
   many), nor are failures of services and scheduled tasks started by the
-  system. Sign-ins from before the agent started aren't read. A domain
+  system. Sign-ins from before the agent started aren't read. Each is
+  recorded at the time Windows logged it, not when the agent read it: a
+  device that sleeps right after an unlock reports it on waking, with the
+  time it happened. A domain
   account shows as `DOMAIN\user`, a Microsoft account as
   `MicrosoftAccount\name`.
 

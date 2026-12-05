@@ -39,7 +39,7 @@ around them, in order, and they stay listed until they are done.
 - [x] Detection rules and alert notifications: signed JSON webhooks, Slack and Splunk HEC (#10)
 - [x] Native process sensors: ETW on Windows, Endpoint Security on macOS (#11)
 - [x] Sign-in and sign-out monitoring with alerts on repeated failures, macOS (#19)
-- [x] Windows sign-ins from the Security event log (#20, #21)
+- [x] Windows sign-ins from the Security event log (#20, #21), dated by the log (#35)
 
 ## Now: DLP core
 

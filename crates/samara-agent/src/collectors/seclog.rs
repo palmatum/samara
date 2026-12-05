@@ -75,6 +75,9 @@ pub struct Record {
     /// Windows logged it (ms). OpenSSH logs on twice per connection, from
     /// that connection's own process, tens of milliseconds apart.
     pub connection: Option<(String, i64)>,
+    /// When Windows logged it (ms), which is when it happened: the agent
+    /// may read it much later, after the device wakes from sleep.
+    pub at: Option<i64>,
 }
 
 /// How long after the first (by the log's own clock, not when the agent
@@ -227,6 +230,7 @@ fn record(xml: &str) -> Option<Record> {
         sign_in,
         connection,
         sid: data.get("TargetUserSid").to_string(),
+        at,
     })
 }
 
@@ -523,7 +527,7 @@ pub async fn follow<F: Future<Output = Option<String>>>(
                     if s.user.contains('\u{fffd}') && r.sid.starts_with("S-1-5-21-") {
                         s.user = names.name(&r.sid);
                     }
-                    if !emitter.emit_session(s) {
+                    if !emitter.emit_session_at(s, r.at) {
                         return;
                     }
                 }
@@ -1246,6 +1250,56 @@ mod tests {
         assert!(seen.first("b", t + SAME_CONNECTION_MS / 2));
         // A process ID reused later is a new connection.
         assert!(seen.first("a", t + SAME_CONNECTION_MS));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_in_read_late_keeps_the_time_it_happened() {
+        // A device that sleeps right after an unlock: the agent reads the
+        // event on waking, hours later. The unlock must not appear to have
+        // happened at the wake (when someone else may be at the desk).
+        use std::sync::{Arc, Mutex};
+        let log = Arc::new(Mutex::new(logon(1, &[("LogonType", "2")])));
+        let l = log.clone();
+        let read = move |args: Vec<String>| {
+            let all = l.lock().unwrap().clone();
+            std::future::ready(Some(if args == latest_args() {
+                all.split_inclusive("</Event>").last().unwrap().to_string()
+            } else {
+                let after: u64 = args[2]
+                    .split("EventRecordID>")
+                    .nth(1)
+                    .map(|n| n.trim_end_matches("]]").parse().unwrap())
+                    .unwrap();
+                parse(&all)
+                    .iter()
+                    .zip(all.split_inclusive("</Event>"))
+                    .filter(|(r, _)| r.record_id > after)
+                    .map(|(_, x)| x.to_string())
+                    .collect()
+            }))
+        };
+        let (tx, mut rx) = crate::collectors::queue(100);
+        let _task = tokio::spawn(follow(read, tx, sensor::SensorStatus::default()));
+        tokio::time::sleep(POLL / 2).await;
+        let logged = logged_at("2026-12-04T12:36:31.7876179Z").unwrap();
+        // An RDP unlock logged then; and one stamped in the future (a
+        // clock set wrong), which is reported as now at the latest.
+        let future = logon(3, &[("IpAddress", "192.0.2.104")])
+            .replace("2026-12-04T12:36:31", "2999-01-01T00:00:00");
+        log.lock()
+            .unwrap()
+            .push_str(&[logon(2, &[("IpAddress", "192.0.2.104")]), future].concat());
+        tokio::time::sleep(POLL * 2).await;
+        let mut got = vec![];
+        while let Some(ev) = rx.try_recv() {
+            if let Some(samara_proto::v1::event::Kind::Session(s)) = &ev.kind {
+                got.push((kind(s), ev.timestamp_ms));
+            }
+        }
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], (Kind::Unlock, logged));
+        let now = samara_common::now_ms();
+        assert!(got[1].1 <= now && got[1].1 > now - 60_000, "{got:?}");
     }
 
     #[tokio::test(start_paused = true)]

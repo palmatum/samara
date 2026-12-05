@@ -898,7 +898,10 @@ alters its state, or silences it.
   milliseconds apart, from the connection's own `sshd` process: a second
   OpenSSH logon by the same process ID and account, logged (by the log's
   own `TimeCreated`, not when the agent reads it) within 2 s of the first,
-  is the same sign-in. Only logons are merged, never failures, and only
+  is the same sign-in. Every sign-in's time is its `TimeCreated` too,
+  never later than when it was read (the server also clamps it to when it
+  arrived), so one read after sleep isn't dated to the wake
+  (`a_sign_in_read_late_keeps_the_time_it_happened`). Only logons are merged, never failures, and only
   when the process ID, account SID and time are all present. The Security
   log is written only by the system, so a second connection would need
   Windows to reuse the first's process ID within those 2 s
