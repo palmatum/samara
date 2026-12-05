@@ -23,6 +23,7 @@ scripts/private-data-allow.txt. Usage:
     check-private-data.py            # every tracked file
     check-private-data.py --staged   # what is staged for commit
     check-private-data.py --stdin    # text on stdin (a PR body, say)
+    check-private-data.py --self-test
 """
 
 import ipaddress
@@ -33,7 +34,8 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ALLOW_FILE = ROOT / "scripts" / "private-data-allow.txt"
-SKIP = {"Cargo.lock", "scripts/private-data-allow.txt"}
+# The allowlist, and this file, whose self-test samples are made up.
+SKIP = {"Cargo.lock", "scripts/private-data-allow.txt", "scripts/check-private-data.py"}
 
 IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?!\.?\d)")
 SID = re.compile(r"S-1-5-21(?:-\d+)+")
@@ -127,7 +129,32 @@ def staged():
         yield name, data.decode("utf-8", "replace")
 
 
+def self_test():
+    """Each rule refuses a real-looking value and passes its placeholder."""
+    refused = [
+        "10.20.30.40", "172.16.4.2", "192.168.1.10", "8.8.8.8",
+        "S-1-5-21-3623811015-3361044348-30300820-1013",
+        "someone@gmail.com", "/Users/jsmith/x", r"C:\Users\jsmith",
+        "/home/jsmith", "10.0.22631.9999", "KB5099999",
+    ]
+    passed = [
+        "127.0.0.1", "0.0.0.0", "192.0.2.7", "198.51.100.1", "203.0.113.9",
+        "S-1-5-21-1-2-3-1001", "S-1-5-18", "alice@example.com", "a@b.test",
+        "1+x@users.noreply.github.com", "/Users/alice", r"C:\Users\Public",
+        "version 1.2.3", "10.0.26100.2314", "Windows 10.0.26100",
+    ]
+    allow = allowed()
+    for v in refused:
+        assert list(problems(v, set())), f"not refused: {v}"
+    for v in passed:
+        assert not list(problems(v, allow)), f"refused: {v}"
+    print("check-private-data: self-test passed")
+
+
 def main(argv):
+    if "--self-test" in argv:
+        self_test()
+        return 0
     allow = allowed()
     if "--stdin" in argv:
         sources = [("<stdin>", sys.stdin.read())]
