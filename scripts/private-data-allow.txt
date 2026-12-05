@@ -1,0 +1,27 @@
+# Placeholders that check-private-data.py would otherwise refuse, each
+# made up for a test. Never add a value captured from a real machine:
+# replace it with a placeholder instead.
+
+# Made-up private addresses: tests of private-address handling, sign-in
+# sources and certificate SANs.
+10.0.0.1
+10.0.0.5
+10.0.0.6
+10.0.0.8
+10.0.0.9
+10.1.2.3
+10.1.2.4
+# One digit off 10.0.0.1, to check a rule doesn't match it.
+110.0.0.1
+# The shape of an Apple ID, in the macOS sign-in sensor's tests.
+x@icloud.com
+
+# Made-up Windows builds and updates for posture and compliance tests
+# (public release numbers, not any machine's).
+10.0.26100.1
+10.0.26100.2314
+10.0.26100.4061
+10.0.22631.4459
+10.0.22631.4460
+KB5046617
+KB5058411
