@@ -9,7 +9,7 @@
 // stay in force: they're kept in the extension's storage, and the
 // browser keeps its blocking rules across restarts.
 
-import { install, origins, toBrowserRules } from "./rules.js";
+import { appliedAfter, blockPath, install, matches, prune, remember, toBrowserRules, toClear } from "./rules.js";
 
 export const HOST = "samara.browser_host";
 /** How often the agent is asked again, in minutes (the browser's minimum is 0.5). */
@@ -113,20 +113,72 @@ async function update() {
   problems.push(...await install(chrome.declarativeNetRequest, wanted, groups));
   for (const p of problems) console.warn("Samara URL rule " + p.id + ": " + p.problem);
   // A blocked site's service worker could still serve its pages from its
-  // cache: remove the ones of sites whose rules have just come into force.
-  const now = groups.map((g) => g.id);
-  const before = new Set(Array.isArray(applied) ? applied : []);
-  const newly = ours.filter((r) => now.includes(r.id) && !before.has(r.id)).flatMap(origins);
-  if (newly.length) {
-    try {
-      await chrome.browsingData.remove({ origins: newly }, { serviceWorkers: true, cacheStorage: true });
-    } catch (e) {
-      console.warn("Samara: couldn't remove service workers of blocked sites: " + e.message);
+  // cache: remove the ones of sites whose rules have just come into force
+  // (or changed). Until that works, those rules don't count as applied, so
+  // it's tried again next time.
+  const now = groups.map((g) => g.key);
+  const before = Array.isArray(applied) ? applied : [];
+  const newly = groups.filter((g) => !before.includes(g.key)).map((g) => g.id);
+  let cleared = true;
+  await withSeen(async (seen) => {
+    if (newly.length) {
+      const clear = toClear(ours, seen, newly);
+      if (clear.length) {
+        try {
+          await chrome.browsingData.remove({ origins: clear }, { serviceWorkers: true, cacheStorage: true });
+        } catch (e) {
+          cleared = false;
+          console.warn("Samara: couldn't remove service workers of blocked sites: " + e.message);
+        }
+      }
     }
-  }
-  // For the block page.
-  await chrome.storage.local.set({ state, problems, applied: now, checked_ms: Date.now() });
+    // Forget pages noted for rules that are gone.
+    return prune(seen, ours.map((r) => r.id));
+  });
+  // For the block page, and for pages opened from here on.
+  await chrome.storage.local.set({
+    state, problems, applied: appliedAfter(before, now, cleared), enforced: groups.map((g) => g.id), checked_ms: Date.now(),
+  });
 }
+
+// `seen` is read and written one change at a time.
+let seenQueue = Promise.resolve();
+function withSeen(change) {
+  const run = seenQueue.then(async () => {
+    const { seen } = await chrome.storage.local.get("seen");
+    const old = Array.isArray(seen) ? seen : [];
+    const next = await change(old);
+    if (next !== old) await chrome.storage.local.set({ seen: next });
+  });
+  seenQueue = run.catch((e) => console.warn("Samara: " + e.message));
+  return run;
+}
+
+// Every page that opens, checked against the rules:
+// - One a rule in force matches got past the browser's blocking rules, so
+//   a service worker served it (one installed before the rule existed, or
+//   on an origin the rule doesn't name). Its workers and caches are
+//   removed, and the tab goes to the block page.
+// - One a rule not in force matches (a compliance rule on a compliant
+//   device): its origin is noted, so its workers can be removed when the
+//   rule comes into force. Only these pages are noted (at most MAX_SEEN
+//   origins, never whole URLs), never the rest of the browsing.
+chrome.webNavigation.onCommitted.addListener(({ url, tabId, frameId }) => {
+  if (!/^https?:/i.test(url)) return;
+  withSeen(async (seen) => {
+    const { rules, enforced } = await chrome.storage.local.get(["rules", "enforced"]);
+    if (!rules || !Array.isArray(rules.url_rules)) return seen;
+    const inForce = new Set(Array.isArray(enforced) ? enforced : []);
+    const hit = rules.url_rules.find((r) => inForce.has(r.id) && matches(r, url));
+    if (hit) {
+      await chrome.browsingData.remove({ origins: [new URL(url).origin] }, { serviceWorkers: true, cacheStorage: true })
+        .catch((e) => console.warn("Samara: couldn't remove a blocked site's service worker: " + e.message));
+      if (frameId === 0) await chrome.tabs.update(tabId, { url: chrome.runtime.getURL(blockPath(hit)) });
+      return seen;
+    }
+    return remember(seen, rules.url_rules.filter((r) => !inForce.has(r.id)), url);
+  });
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create("refresh", { periodInMinutes: EVERY_MINUTES });

@@ -122,28 +122,59 @@ Frames from a blocked site are blocked inside the page. Every other
 request to it is refused outright: API calls, sockets and beacons from
 any page, objects and embeds, images and scripts. So another site's page
 can't send data to a blocked one, and a blocked site's service worker
-can't fetch its data. When a rule comes into force, the service workers
-and caches of the origins it names are removed too, so the site's pages
-can't be served from a worker either.
+can't fetch its data.
+
+A site's service worker can serve its pages from its cache without the
+browser asking the network, so the blocking rules never see them. The
+extension handles that in three ways:
+
+- When a rule comes into force, or is edited, service workers and caches
+  are removed for the origins it names, and for the origins of pages it
+  matched while it wasn't in force (a compliance rule on a compliant
+  device). If the removal fails, it's tried again at the next check.
+- Every page that opens is checked against the rules (`webNavigation`).
+  One that a rule in force matches got past the blocking rules, so a
+  worker served it (one installed before the rule existed, or on an
+  origin it doesn't name, such as a name under a domain or another port).
+  Its origin's workers and caches are removed and the tab goes to the
+  block page. A frame served this way isn't replaced, but its worker is
+  removed, so the next load is blocked.
+- What's kept for this: the origins (never whole URLs) of pages that a
+  rule not in force matches, at most 200, in the extension's storage.
+  Entries go when their rules leave the policy. A broad compliance regex
+  (`^https://`) would make that the last 200 sites visited. Nothing else
+  of the browsing is kept.
 
 - A **domain** or **prefix** rule becomes a regular expression over the
   whole URL that also matches a user name in the address, the host with a
   trailing dot, and an explicit default port (`extension/rules.js`).
-  Matching ignores case. A prefix's path also matches the forms servers
-  read the same way: any letter, digit or `-._~` percent-encoded
-  (`/%61dmin` is `/admin`) and runs of slashes (`//admin`). The browser
-  already folds dot segments and backslashes before matching.
+  Matching ignores case. A prefix's path also matches runs of slashes
+  (`//admin`), which servers read as one; the browser already folds dot
+  segments and backslashes before matching. A prefix covers the site's
+  sockets too (`ws://` for an `http://` prefix, `wss://` for `https://`).
+  Some characters let a path be spelled another way: a percent-encoded
+  letter (`/%61dmin` is `/admin`), a `;` parameter, which Java servers
+  drop from each segment (`/admin;x`, `/..;/admin`), and in a query, `+`
+  for a space. So a prefix with a path also blocks every page on its host
+  whose path has a `%` or `;`, and if the prefix has a query, whose query
+  has a `%`, `;` or `+`. That blocks more than the rule says
+  (`/files/a%20b`), and is meant to.
 - A **regex** rule is passed on as written, and matched against the URL
   as the browser has it. It must allow for a user name, a trailing dot or
   encoded characters itself, so a domain or prefix rule is the better
   choice for a site. Only ASCII is allowed: the browser refuses anything
   else, and it could never match, since URLs reach it in punycode and
   percent-encoded. The browser checks each
-  expression (`isRegexSupported`); it has a memory limit per expression.
-  If it refuses a prefix's expression, the rule falls back to blocking the
-  whole host wherever the path appears in the URL, which blocks more,
-  never less. A domain's falls back to the browser's domain match, without
-  the trailing-dot form. A refused regex rule can't be enforced. Each
+  expression (`isRegexSupported`); it has a memory limit per expression,
+  and takes at most 1,000 expression rules in all (each of our rules is
+  two, a prefix with a path four). Regex rules have the first call on
+  that limit, since they have no fallback (the server allows at most 50,
+  so 100 expression rules), then compliance rules, then the rest. A prefix
+  whose expression is refused or over the limit falls back to blocking its
+  host, and every name under it, wherever the path or one of the
+  characters above appears in the URL, which blocks more. A domain's falls
+  back to the browser's domain match. A refused regex rule, or one over
+  the limit, can't be enforced. Each
   problem is logged in the service worker's console and kept in the
   extension's storage (`problems`). Reporting them to the server is still
   to come.

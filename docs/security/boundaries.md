@@ -737,16 +737,28 @@ alters its state, or silences it.
   page for whole pages and frames, so the browser refuses a blocked page
   before any request goes out. Every other request type to the site
   (fetch, XHR, sockets, beacons, objects, embeds, subresources) is
-  blocked. A blocked site's service workers and caches are removed when
-  its rule comes into force, so a worker can't serve its pages. Domain and
-  prefix rules are translated to expressions that also match a user name,
-  a trailing dot and an explicit default port. Prefix paths also match
-  percent-encoded unreserved characters and repeated slashes. The server
+  blocked. When a rule comes into force or is edited (rules are compared
+  by content, not id), service workers and caches are removed for the
+  origins it names and the origins of pages it matched while not in force
+  (noted through `webNavigation`: origins only, at most 200, only pages a
+  rule matches, pruned when rules go); a failed removal is retried. A
+  page that opens although a rule in force matches it was served by a
+  worker: its origin's workers are removed and the tab goes to the block
+  page (a frame served this way stays until reloaded). Domain and prefix
+  rules are translated to expressions that also match a user name, a
+  trailing dot and an explicit default port; a prefix also covers its
+  site's sockets (`ws`/`wss`). Prefix paths also match repeated slashes,
+  and a prefix with a path also blocks every URL on its host with a `%`
+  or `;` in the path (and `%`, `;` or `+` in the query, if it has one), so
+  an encoded or `;`-parameter spelling of the path can't get past it.
+  Expressions are counted against the browser's limit of 1,000: regex
+  rules first (they have no fallback), then compliance rules. The server
   refuses non-ASCII regular expressions; the extension drops any that
   still arrive. If the browser refuses the whole rule set, the rules are
-  added one at a time. A rule the browser can't take as written falls back to
-  blocking more (the whole host), or is reported if it can't be enforced
-  (a regex over the browser's limit). An unknown condition applies always.
+  added one at a time. A rule the browser can't take as an expression falls
+  back to blocking more (a domain match; a prefix's host where the path or
+  one of those characters appears), or is reported if it can't be enforced (a regex over the
+  browser's limits). An unknown condition applies always.
   The extension fails closed: an unreachable host or a malformed answer
   means "not compliant", and the last rules received stay in force. An
   agent reporting policy version 0 never replaces them. The
