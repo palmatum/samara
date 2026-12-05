@@ -4,7 +4,8 @@
 // that the browser itself blocks what the rules say, in the URL forms a
 // plain prefix would miss, that compliance rules follow the agent's
 // answer and fail closed, and that the block page shows the agent's
-// strings as text. Usage:
+// strings as text, and that uploads and pastes reach the host only as the
+// device state's DLP channels say, from what the user did. Usage:
 //   node scripts/extension-browser-test.mjs
 // Needs Node 22+ and Chrome (CHROME=/path to override). Linux and macOS.
 import { spawn } from "node:child_process";
@@ -46,6 +47,10 @@ self.addEventListener("activate", (e) => e.waitUntil(clients.claim()));
 self.addEventListener("fetch", (e) => {
   if (e.request.mode === "navigate") e.respondWith(new Response("<title>from the worker</title>", { headers: { "content-type": "text/html" } }));
 });`);
+  } else if (req.url === "/dlp") {
+    res.end(`<title>dlp</title><textarea id="t"></textarea><textarea id="c"></textarea><input type="file" id="f" multiple>` +
+      `<div id="d" style="position:absolute;left:0;top:200px;width:300px;height:200px">drop here</div>` +
+      `<script>addEventListener("dragover", (e) => e.preventDefault()); addEventListener("drop", (e) => e.preventDefault());</script>`);
   } else if (req.url === "/sw-page") {
     res.end(`<title>app</title><script>navigator.serviceWorker.register("/sw.js")</script>`);
   } else {
@@ -60,6 +65,8 @@ const work = mkdtempSync(join(tmpdir(), "samara-ext-"));
 const profile = join(work, "profile");
 const answers = join(work, "answers.json");
 const hostScript = join(work, "host.mjs");
+// Every scan request the stand-in host gets, one JSON line each.
+const scans = join(work, "scans.jsonl");
 const payload = `<img src=x onerror="window.__xss=1">`;
 const rules = {
   policy_version: 3,
@@ -91,7 +98,7 @@ const noncompliant = {
 const answer = (state, mode = "ok", r = rules) => writeFileSync(answers, JSON.stringify({ mode, state, rules: r }));
 answer(compliant);
 writeFileSync(hostScript, `#!${process.execPath}
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 const a = JSON.parse(readFileSync(${JSON.stringify(answers)}, "utf8"));
 let buf = Buffer.alloc(0);
 const reply = (m) => {
@@ -112,6 +119,9 @@ process.stdin.on("data", (d) => {
       const from = req.from || 0;
       reply({ type: "rules", policy_version: a.rules.policy_version, from,
         url_rules: a.rules.url_rules.slice(from, from + 2), next: from + 2 < a.rules.url_rules.length ? from + 2 : null });
+    } else if (req.type === "scan") {
+      appendFileSync(${JSON.stringify(scans)}, JSON.stringify(req) + "\\n");
+      reply({ type: "scan", scan: "taken" });
     } else reply({ type: "error", error: "unknown request" });
   }
 });
@@ -361,6 +371,130 @@ try {
     "a page a worker serves past a rule in force goes to the block page (" + late + ")");
   const lateAgain = `http://late.localhost:${port}/again`;
   check(blockedBy(await open(lateAgain), "late") && !committed.includes(lateAgain), "...and the worker is gone");
+
+  // DLP: uploads and pastes go to the host for the channels the device
+  // state lists, with the page's origin, and only from what the user did.
+  const both = ["browser_upload", "browser_paste"];
+  const dlpState = (channels) => ({ ...compliant, policy_version: 4, dlp_channels: channels });
+  const got = () => {
+    try {
+      return readFileSync(scans, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    } catch {
+      return [];
+    }
+  };
+  // A 16 MiB file goes through base64 and two messages: allow it time.
+  const waitFor = async (n) => {
+    for (let i = 0; i < 300 && got().length < n; i++) await sleep(100);
+    return got();
+  };
+  const settle = () => sleep(1000);
+  const dlpPage = `http://ok.test:${port}/dlp`;
+  const origin = `http://ok.test:${port}`;
+  const small = join(work, "notes.txt");
+  writeFileSync(small, "SSN 123-45-6789");
+  // Over the agent's limit: only the first 16 MiB are sent.
+  const big = join(work, "big.bin");
+  writeFileSync(big, Buffer.alloc(16 * 1024 * 1024 + 1000, 0x61));
+  // Copy from one field and paste into another, as the user would with the
+  // keyboard (the browser's own edit commands: trusted events, no
+  // clipboard permission needed).
+  const key = async (commands) => {
+    for (const type of ["keyDown", "keyUp"]) {
+      await send("Input.dispatchKeyEvent", { type, key: "a", code: "KeyA", modifiers: 2, commands: type === "keyDown" ? commands : [] }, page);
+    }
+  };
+  const paste = async (text) => {
+    await evaluate(page, `(() => { const c = document.getElementById("c"); c.value = ${JSON.stringify(text)}; c.focus(); })()`);
+    await key(["selectAll"]);
+    await key(["copy"]);
+    await evaluate(page, "document.getElementById('t').focus()");
+    await key(["paste"]);
+  };
+  const choose = async (paths) => {
+    const { root } = await send("DOM.getDocument", {}, page);
+    const { nodeId } = await send("DOM.querySelector", { nodeId: root.nodeId, selector: "#f" }, page);
+    await send("DOM.setFileInputFiles", { nodeId, files: paths }, page);
+  };
+  const drop = async (paths) => {
+    const data = { items: [], files: paths, dragOperationsMask: 1 };
+    for (const type of ["dragEnter", "dragOver", "drop"]) {
+      await send("Input.dispatchDragEvent", { type, x: 50, y: 250, data }, page);
+    }
+  };
+
+  answer(dlpState(both));
+  await refresh();
+  await open(dlpPage);
+  await paste("call me at 123-45-6789");
+  let s = await waitFor(1);
+  check(s.length === 1 && s[0].channel === "browser_paste" && s[0].name === "" && s[0].url === origin + "/" &&
+    Buffer.from(s[0].data, "base64").toString() === "call me at 123-45-6789" && s[0].size === 22,
+    "a paste goes to the host, with the page's origin only (" + JSON.stringify(s.map((x) => x.channel)) + ")");
+
+  const t0 = Date.now();
+  await choose([small, big]);
+  s = await waitFor(3);
+  console.log(`note: two files, one of 16 MiB, reached the host in ${Date.now() - t0} ms`);
+  const up = s.slice(1);
+  check(up.length === 2 && up.every((x) => x.channel === "browser_upload" && x.url === origin + "/"), "files chosen go to the host");
+  const note = up.find((x) => x.name === "notes.txt");
+  check(note && Buffer.from(note.data, "base64").toString() === "SSN 123-45-6789" && note.size === 15, "...whole, with their names");
+  const large = up.find((x) => x.name === "big.bin");
+  check(large && large.size === 16 * 1024 * 1024 + 1000 && Buffer.from(large.data, "base64").length === 16 * 1024 * 1024,
+    "...and a large one's first 16 MiB, with its whole size");
+
+  await drop([small]);
+  s = await waitFor(4);
+  check(s.length === 4 && s[3].channel === "browser_upload" && s[3].name === "notes.txt", "a dropped file goes to the host");
+
+  // The page's own events, and messages: nothing is sent.
+  await evaluate(page, `(() => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "forged 123-45-6789");
+    dt.items.add(new File(["forged"], "forged.txt"));
+    document.getElementById("t").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true }));
+    const f = document.getElementById("f");
+    f.files = dt.files;
+    f.dispatchEvent(new Event("change", { bubbles: true }));
+    document.getElementById("d").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true }));
+  })()`);
+  const reach = await evaluate(page, `(async () => {
+    if (!globalThis.chrome || !chrome.runtime || !chrome.runtime.sendMessage) return "no API";
+    try {
+      await chrome.runtime.sendMessage(${JSON.stringify(extId)}, { type: "dlp-scan", channel: "browser_paste", name: "", size: 1, data: "YQ==" });
+      return "sent";
+    } catch (e) { return "refused"; }
+  })()`);
+  await settle();
+  check(got().length === 4, "events the page makes itself are ignored");
+  check(reach !== "sent", "the page can't message the extension (" + reach + ")");
+
+  // Only the channels a rule covers.
+  answer(dlpState(["browser_upload"]));
+  await refresh();
+  await open(dlpPage);
+  await paste("not covered 123-45-6789");
+  await choose([small]);
+  s = await waitFor(5);
+  await settle();
+  s = got();
+  check(s.length === 5 && s[4].channel === "browser_upload", "a paste isn't sent when no rule covers pastes");
+  answer(dlpState([]));
+  await refresh();
+  await open(dlpPage);
+  await paste("nothing 123-45-6789");
+  await choose([small]);
+  await drop([small]);
+  await settle();
+  check(got().length === 5, "nothing is sent when no rule covers the browser");
+  // An agent that can't be reached: nothing either.
+  answer(dlpState(both), "exit");
+  await refresh();
+  await open(dlpPage);
+  await paste("agent gone 123-45-6789");
+  await settle();
+  check(got().length === 5, "nothing is sent while the agent can't be reached");
 } catch (e) {
   failures.push(String(e && e.stack || e));
   console.log("FAIL " + e);

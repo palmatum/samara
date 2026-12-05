@@ -88,8 +88,9 @@ rest.
       the user and the page's origin; the device state tells the
       extension which channels to send, see
       [browser.md](browser.md#dlp-uploads-and-pastes) (r2#1).
-    - [ ] The extension's content script: pastes, file inputs and drops,
-      tested in headless Chrome.
+    - [x] The extension's content script: pastes, file inputs and drops,
+      tested in headless Chrome (r2#2).
+    - [ ] File inputs inside shadow roots (`chrome.dom.openOrClosedShadowRoot`).
   - URL blocking, by exact URL or domain, and by regular expression.
   - Conditional blocking: a rule either always blocks, or blocks only while
     the device is out of compliance. For example, the EMR opens only on a

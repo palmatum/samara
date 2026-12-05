@@ -204,18 +204,35 @@ The extension's ID comes from the public key in its manifest
 release key, and publishing the extension, are still to come.
 
 Tests: `node --test extension/test/*.test.mjs` checks the translation
-against URLs in every form. `node scripts/extension-browser-test.mjs`
+against URLs in every form, and what the worker takes for DLP.
+`node scripts/extension-browser-test.mjs`
 loads the extension into headless Chrome with a stand-in host and checks
 the blocking, the compliance changes, failing closed, frames, and that the
-agent's strings stay text. Both run in CI.
+agent's strings stay text. For DLP it pastes, chooses and drops files as a
+user would, and checks what the host receives: the origin only, a large
+file's first 16 MiB, nothing for the page's own events, for channels no
+rule covers, or while the agent can't be reached. Both run in CI.
 
 ## DLP: uploads and pastes
 
 The browser's DLP channels are `browser_upload` (a file chosen in a file
 input or dropped on a page) and `browser_paste` (text pasted into a page).
 They are set in the organization's DLP rules like any other channel (see
-[dlp.md](dlp.md)). The agent's side is done; the extension's content
-script, which captures the content, is next.
+[dlp.md](dlp.md)).
+
+- The extension's content script (`content.js`) runs in every http(s)
+  page and frame. It sees a paste, a file input's choice and a drop, only
+  when the browser marks them as the user's own (events a page makes
+  itself are ignored), and never changes or stops them. It asks the
+  service worker whether a rule covers the channel before reading
+  anything, then sends the content (at most 16 MiB of each file, and the
+  whole file's size) one item at a time, with at most 8 waiting per page.
+- The service worker (`dlp.js`) checks everything again, since a page's
+  process could send anything: only its own content scripts on http(s)
+  pages, only the channels the agent's last state lists, base64 within the
+  limit, a sane size and name. The page's origin is the one the browser
+  gives, never one in the message. It passes the request to the host and
+  tells the page nothing but that it was sent.
 
 - The device state the host reports lists the channels a rule covers
   (`dlp_channels`). The extension sends content only for those, so with
@@ -322,5 +339,5 @@ managed preferences) with `plutil`, which keeps any other keys in them.
 ## Still to come
 - Closing open pages when a rule comes into force, reporting rules the
   browser refuses, and the release key.
-- DLP for uploads and pastes: the extension's content script that
-  captures them (the agent's side is done, [above](#dlp-uploads-and-pastes)).
+- DLP in the browser: file inputs inside shadow roots, then warning and
+  blocking.
