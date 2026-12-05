@@ -27,8 +27,7 @@
 //! evidence, not proof), and a file with a second name is refused.
 
 use std::fs::File;
-
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -71,14 +70,25 @@ impl Spool {
         }
     }
 
-    /// The job's details, from `details` (see [`Spool::job_file`]).
+    /// The job's details, from `details` (see [`Spool::job_file`]); `None`
+    /// if they say nothing (yet).
     pub fn job(self, place: super::Place, details: &Path) -> Option<Job> {
-        let b = read_small(place, details)?;
-        match self {
-            Spool::None => None,
-            Spool::Cups => Some(parse_control(&b)),
-            Spool::Windows => Some(parse_shadow(&b)),
-        }
+        let (file, _) = super::open_inside(place, details).ok()?;
+        self.job_from(&file)
+    }
+
+    /// The job's details, from a file holding them opened earlier, read
+    /// from its start as it is now.
+    pub fn job_from(self, mut file: &File) -> Option<Job> {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut b = vec![];
+        file.take(MAX_CONTROL).read_to_end(&mut b).ok()?;
+        let job = match self {
+            Spool::None => return None,
+            Spool::Cups => parse_control(&b),
+            Spool::Windows => parse_shadow(&b),
+        };
+        (job != Job::default()).then_some(job)
     }
 }
 
@@ -151,14 +161,6 @@ pub fn parse_shadow(b: &[u8]) -> Job {
         printer: string(0x38),
         ..Job::default()
     }
-}
-
-/// Up to [`MAX_CONTROL`] bytes of a job's details, opened as documents are.
-fn read_small(place: super::Place, path: &Path) -> Option<Vec<u8>> {
-    let (file, _) = super::open_inside(place, path).ok()?;
-    let mut b = vec![];
-    file.take(MAX_CONTROL).read_to_end(&mut b).ok()?;
-    Some(b)
 }
 
 /// Whether `file` has one name only: a second could be a link to someone

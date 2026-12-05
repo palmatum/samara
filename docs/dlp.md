@@ -347,7 +347,8 @@ is. The job's details are in the shadow file beside it (`<n>.SHD`).
 - The spooler deletes a job once it has printed, often within a second.
   So the agent opens a spool file as soon as it is written and scans it
   through that handle once it has been quiet for 2 seconds, which keeps
-  it readable after the delete. The shadow file is read then too.
+  it readable after the delete. The shadow file is held open too (from
+  then, or from when it is written), and read when the job is scanned.
 - Users can create files in the spool folder. A spool file with a second
   name (a link to another file) isn't read.
 

@@ -234,6 +234,10 @@ pub(super) async fn run_with(
     // oplock on a file the user planted), and nothing else may wait on it.
     let mut holding: HashSet<PathBuf> = HashSet::new();
     let (opened, mut holds) = mpsc::channel::<(PathBuf, Option<Held>)>(MAX_HOLDING);
+    // Shadow files written after their job was held: (the job, the shadow
+    // file's path, the file).
+    let (shadowed, mut shadows) =
+        mpsc::channel::<(PathBuf, PathBuf, Option<std::fs::File>)>(MAX_HOLDING);
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut next_discover = Instant::now();
@@ -264,6 +268,34 @@ pub(super) async fn run_with(
                         let h = hold(&root, &p);
                         let _ = opened.blocking_send((p, h));
                     });
+                } else if let Some(root) = root
+                    && root.spool == Spool::Windows
+                    && !holding.contains(&p)
+                    && holding.len() < MAX_HOLDING
+                    && let Some(job) = held
+                        .iter()
+                        .find(|(job, h)| h.shadow.is_none() && same_name(root.spool.job_file(&root.path, job), &p))
+                        .map(|(job, _)| job.clone())
+                {
+                    // The shadow file of a job held before it was there.
+                    holding.insert(p.clone());
+                    let shadowed = shadowed.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let place = super::Place {
+                            anchor: &root.anchor,
+                            root: &root.path,
+                        };
+                        let f = super::open_inside(place, &p).ok().map(|(f, _)| f);
+                        let _ = shadowed.blocking_send((job, p, f));
+                    });
+                }
+            }
+            Some((job, p, f)) = shadows.recv() => {
+                holding.remove(&p);
+                if let Some(h) = held.get_mut(&job)
+                    && h.shadow.is_none()
+                {
+                    h.shadow = f;
                 }
             }
             Some((p, h)) = holds.recv() => {
@@ -394,11 +426,23 @@ struct Job {
     held: Option<Held>,
 }
 
-/// A spool file opened when first written, and its job's details if they
-/// could be read then.
+/// A spool file opened when first written, and its shadow file (the job's
+/// details) once there: read when the job is scanned, as they are then,
+/// even if the spooler has deleted them.
 struct Held {
     file: std::fs::File,
-    job: Option<super::print::Job>,
+    shadow: Option<std::fs::File>,
+}
+
+/// Whether `a` names `b`, but for the case of its file name (Windows
+/// names are case-insensitive).
+fn same_name(a: Option<PathBuf>, b: &Path) -> bool {
+    a.is_some_and(|a| {
+        a.parent() == b.parent()
+            && a.file_name()
+                .zip(b.file_name())
+                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+    })
 }
 
 /// Spool files held open at once, at most.
@@ -416,11 +460,12 @@ fn hold(root: &Root, path: &Path) -> Option<Held> {
     if !super::print::single_name(&file) {
         return None;
     }
-    let job = root
+    let shadow = root
         .spool
         .job_file(&root.path, path)
-        .and_then(|d| root.spool.job(place, &d));
-    Some(Held { file, job })
+        .and_then(|d| super::open_inside(place, &d).ok())
+        .map(|(f, _)| f);
+    Some(Held { file, shadow })
 }
 
 /// Reports of the files written to watched folders and not scanned since
@@ -473,8 +518,8 @@ async fn scan(
         // since it was written (opened the same way); what's opened is
         // what's checked and scanned.
         let job_root = root.clone();
-        let (held_file, mut held_job) = match held {
-            Some(Held { file, job }) => (Some(file), job),
+        let (held_file, held_shadow) = match held {
+            Some(Held { file, shadow }) => (Some(file), shadow),
             None => (None, None),
         };
         let opened = tokio::task::spawn_blocking(move || {
@@ -515,7 +560,7 @@ async fn scan(
         let found = tokio::task::spawn_blocking(move || {
             let mut found = super::scan_open(&current, file, size, &path, channel)?;
             // A print job is named from its details, not its spool file:
-            // read when it was held, or now.
+            // from the file held, or opened now.
             if !found.is_empty()
                 && let Some(details) = root.spool.job_file(&root.path, &path)
             {
@@ -523,10 +568,10 @@ async fn scan(
                     anchor: &root.anchor,
                     root: &root.path,
                 };
-                if held_job.is_none() {
-                    held_job = root.spool.job(place, &details);
-                }
-                let job = held_job.unwrap_or_default();
+                let job = held_shadow
+                    .and_then(|f| root.spool.job_from(&f))
+                    .or_else(|| root.spool.job(place, &details))
+                    .unwrap_or_default();
                 for v in &mut found {
                     v.resource = job.describe();
                     v.process = Some(samara_proto::v1::ProcessInfo {

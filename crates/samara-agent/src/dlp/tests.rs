@@ -683,7 +683,8 @@ fn only_the_first_64_kib_of_a_job_s_attributes_are_read() {
         ],
     );
     assert!(big > MAX_CONTROL);
-    assert_eq!(job(place, &spool.join("c2")).unwrap().name, "");
+    // Nothing past the limit is read, so the job says nothing.
+    assert_eq!(job(place, &spool.join("c2")), None);
     assert!(job(place, &spool.join("c3")).is_none());
     std::fs::remove_dir_all(&spool).unwrap();
 }
@@ -728,6 +729,36 @@ async fn windows_print_jobs_are_held_from_the_first_write_and_named_from_their_s
         next_finding(&mut rx, Duration::from_secs(6))
             .await
             .is_none()
+    );
+    // The shadow file filled in only after the job was held, or written
+    // only after it: named from it as it was last, though deleted.
+    std::fs::write(spool.join("FP00009.SHD"), b"").unwrap();
+    std::fs::write(spool.join("FP00009.SPL"), &two).unwrap();
+    std::fs::write(spool.join("00010.SPL"), &two).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::write(spool.join("FP00009.SHD"), shadow("bob", "Later", "Office")).unwrap();
+    std::fs::write(spool.join("00010.shd"), shadow("carol", "After", "Office")).unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    for f in ["FP00009.SPL", "FP00009.SHD", "00010.SPL", "00010.shd"] {
+        std::fs::remove_file(spool.join(f)).unwrap();
+    }
+    let mut named = vec![];
+    for _ in 0..2 {
+        let v = next_finding(&mut rx, Duration::from_secs(20))
+            .await
+            .expect("a finding for a job whose shadow came later");
+        named.push((v.resource, v.process.unwrap().user));
+    }
+    named.sort();
+    assert_eq!(
+        named,
+        [
+            (
+                "\"After\" printed to Office".to_string(),
+                "carol".to_string()
+            ),
+            ("\"Later\" printed to Office".to_string(), "bob".to_string()),
+        ]
     );
     // A second name for a file elsewhere (a user's link to a file they
     // can't read) isn't read, nor is anything but a spool file.
