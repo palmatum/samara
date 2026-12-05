@@ -843,7 +843,9 @@ alters its state, or silences it.
   root, in the directory `check_display_source` already vouched for; on
   Windows a pipe whose owner is SYSTEM (a user can't make SYSTEM the
   owner of a pipe they create), opened at identification level so a
-  squatter can't act as the user. Everything is bounded before it is
+  squatter can't act as the user; when every instance is busy it waits
+  for one, up to 30 seconds, then answers "unavailable". Everything is
+  bounded before it is
   read: a 4 KiB header (channel, URL up to 2,048 bytes, file name up to
   255), at most 16 MiB of content, a declared
   length checked before anything is allocated, 30 seconds per message,
