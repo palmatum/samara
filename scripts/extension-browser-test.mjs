@@ -470,6 +470,7 @@ try {
     document.getElementById("t").dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true }));
     const f = document.getElementById("f");
     f.files = dt.files;
+    f.dispatchEvent(new Event("input", { bubbles: true }));
     f.dispatchEvent(new Event("change", { bubbles: true }));
     document.getElementById("d").dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true }));
   })()`);
