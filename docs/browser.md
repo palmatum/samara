@@ -238,7 +238,7 @@ managed extension's ID:
 | | Windows | macOS |
 |---|---|---|
 | Policy | `HKLM\SOFTWARE\Policies\Google\Chrome`, `...\Microsoft\Edge` | `/Library/Managed Preferences/com.google.Chrome.plist`, `com.microsoft.Edge.plist` |
-| Host | `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\samara.browser_host` (and Edge's), pointing at a manifest in the data directory | `/Library/Google/Chrome/NativeMessagingHosts/samara.browser_host.json` (and Edge's) |
+| Host | `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\samara.browser_host` (and Edge's), in both the 64- and 32-bit registry views (Chrome looks in the 32-bit one first), pointing at a manifest in the data directory | `/Library/Google/Chrome/NativeMessagingHosts/samara.browser_host.json` (and Edge's) |
 
 On macOS the agent writes the plist files itself (`defaults` can't write
 managed preferences) with `plutil`, which keeps any other keys in them.
@@ -249,11 +249,27 @@ managed preferences) with `plutil`, which keeps any other keys in them.
   unless something else had to be put back. Something the agent can't
   set (or a missing `samara-browser-host`) fails the check until it can.
   See [posture.md](posture.md).
+  A pass means the policy is in place, not that every profile has
+  installed the extension yet: the agent relies on the browser honouring
+  its policy.
+- **A setting the agent refuses** (it checks the ID and URL again) is a
+  problem, and the browser keeps its last good setting: a bad setting
+  never uninstalls the extension.
+- **Which browsers:** Google Chrome and Microsoft Edge, through the policy
+  locations above. Other builds that read other locations (Chrome Canary
+  on macOS, Chromium, Brave) are other browsers, as are copies a user
+  installs and re-signs.
 - **Turning a browser off removes only what the agent set**, and only
-  what is still as it left it. What was there before stays.
-- **Only on a policy received.** The agent keeps the last setting on disk,
-  so a restart without the server changes nothing, and it touches nothing
-  before its first policy.
+  what is still as it left it. A value that was already as the agent
+  wants it isn't the agent's and stays. One that was set differently is
+  replaced, and turning off removes it rather than restoring the old
+  value. Forcelist entries of others stay, unless one is identical to
+  the agent's (the same ID and URL), which goes with it.
+- **Only on a policy received.** The agent keeps the last setting, and
+  its record of what it set, where only administrators can write them
+  (`HKLM\SOFTWARE\Samara\Browser` on Windows, the root-owned data
+  directory on macOS). A restart without the server changes nothing, and
+  it touches nothing before its first policy.
 - **Where browsers take it from:** from the browser's store, on any
   device. From your own update URL, only on devices joined to a domain or
   enrolled in MDM. Checked on an unmanaged Mac: Chrome 158 installed a

@@ -1470,20 +1470,33 @@ async fn put_policy(
             .collect(),
     };
     crate::dlp::validate(&policy).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let mut managed = None;
     let version = s
         .store
         .update_policy(&org, |current| {
             policy.browser = match browser {
-                Some(b) => Some(b.over(current.browser)),
+                Some(b) => {
+                    let sets = b.sets_managed();
+                    let before = current.browser.as_ref().and_then(|c| c.manage.clone());
+                    let new = b.over(current.browser);
+                    if sets {
+                        managed = Some(managed_change(before.as_ref(), new.manage.as_ref()));
+                    }
+                    Some(new)
+                }
                 None => current.browser,
             };
             policy
         })?
         .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
+    let mut audit = serde_json::json!({ "version": version });
+    if let Some(m) = managed {
+        audit["managed_browsers"] = m;
+    }
     Ok(with_audit(
         Json(serde_json::json!({ "version": version })).into_response(),
         None,
-        serde_json::json!({ "version": version }),
+        audit,
     ))
 }
 
@@ -1507,22 +1520,40 @@ async fn put_browser(
         .check()
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let mut audit = serde_json::json!({ "url_rules": browser.url_rules() });
-    if let Some(m) = browser.managed() {
-        audit["managed_browsers"] = serde_json::json!(m);
-    }
+    let sets = browser.sets_managed();
+    let mut managed = None;
     let version = s
         .store
         .update_policy(&org, |mut current| {
-            current.browser = Some(browser.over(current.browser.take()));
+            let before = current.browser.as_ref().and_then(|c| c.manage.clone());
+            let new = browser.over(current.browser.take());
+            if sets {
+                managed = Some(managed_change(before.as_ref(), new.manage.as_ref()));
+            }
+            current.browser = Some(new);
             current
         })?
         .ok_or((StatusCode::NOT_FOUND, "no such organization".to_string()))?;
+    if let Some(m) = managed {
+        audit["managed_browsers"] = m;
+    }
     audit["version"] = serde_json::json!(version);
     Ok(with_audit(
         Json(serde_json::json!({ "version": version })).into_response(),
         None,
         audit,
     ))
+}
+
+/// The managed-browser setting before and after a save, for the audit log.
+fn managed_change(
+    before: Option<&samara_proto::v1::BrowserManagement>,
+    after: Option<&samara_proto::v1::BrowserManagement>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "before": crate::browser::managed_audit(before),
+        "after": crate::browser::managed_audit(after),
+    })
 }
 
 #[derive(Deserialize)]

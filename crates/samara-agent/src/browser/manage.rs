@@ -20,7 +20,8 @@
 //! only that. Anything it had to put back, or couldn't set, fails the
 //! `browser_extension` posture check, which raises an alert ([`Health`]).
 //!
-//! The setting the service last received is kept on disk ([`Managed`]), so
+//! The setting the service last received is kept ([`Managed`], with
+//! [`Ours`] in a [`Record`] only administrators can write), so
 //! a restart without the server never removes anything. Until a policy has
 //! been received at least once, nothing is touched.
 //!
@@ -40,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
+#[cfg(any(windows, target_os = "macos"))]
 use crate::state::Store;
 
 /// The native messaging host's name, as the extension asks for it.
@@ -208,16 +210,29 @@ pub struct Managed {
     pub chrome: Option<Target>,
     pub edge: Option<Target>,
     /// Settings from the server the agent refused, reported as problems.
+    /// A refused browser keeps its last good setting rather than being
+    /// released ([`Manager::tick`]).
     #[serde(default)]
-    pub invalid: Vec<String>,
+    pub refused: Vec<Refused>,
+}
+
+/// A browser's setting the agent refused, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub browser: Browser,
+    pub why: String,
 }
 
 impl Managed {
     pub fn from_policy(p: &Policy) -> Self {
         let manage = p.browser.as_ref().and_then(|b| b.manage.as_ref());
-        let mut invalid = Vec::new();
+        let mut refused = Vec::new();
         let mut pick = |b: Browser, m: Option<&ManagedBrowser>| {
-            m.and_then(|m| Target::checked(b, m).map_err(|e| invalid.push(e)).ok())
+            m.and_then(|m| {
+                Target::checked(b, m)
+                    .map_err(|why| refused.push(Refused { browser: b, why }))
+                    .ok()
+            })
         };
         let chrome = pick(Browser::Chrome, manage.and_then(|m| m.chrome.as_ref()));
         let edge = pick(Browser::Edge, manage.and_then(|m| m.edge.as_ref()));
@@ -225,8 +240,25 @@ impl Managed {
             policy_version: p.version,
             chrome,
             edge,
-            invalid,
+            refused,
         }
+    }
+
+    fn target_mut(&mut self, b: Browser) -> &mut Option<Target> {
+        match b {
+            Browser::Chrome => &mut self.chrome,
+            Browser::Edge => &mut self.edge,
+        }
+    }
+
+    /// This setting, with each refused browser keeping its setting from
+    /// `before`: a setting the agent can't take mustn't uninstall the
+    /// extension.
+    fn keeping(mut self, before: Option<&Managed>) -> Self {
+        for r in self.refused.clone() {
+            *self.target_mut(r.browser) = before.and_then(|m| m.target(r.browser)).cloned();
+        }
+        self
     }
 
     pub fn target(&self, b: Browser) -> Option<&Target> {
@@ -299,10 +331,34 @@ pub enum Op {
     RemoveHost,
 }
 
+/// The agent's own records: the setting last received, and what it wrote.
+/// Kept where only administrators can write (the registry on Windows,
+/// where users can create files in the data directory; the root-owned
+/// data directory on macOS): a planted record could make the agent install
+/// or delete policy that isn't its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Record {
+    Managed,
+    Ours,
+}
+
+impl Record {
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    fn name(self) -> &'static str {
+        match self {
+            Record::Managed => "browser-managed",
+            Record::Ours => "browser-ours",
+        }
+    }
+}
+
 /// Where the browsers' policy lives.
 pub trait Backend {
     fn read(&self, b: Browser) -> impl Future<Output = Result<Found>> + Send;
     fn apply(&self, b: Browser, op: &Op) -> impl Future<Output = Result<()>> + Send;
+    /// A record's text, if there is one.
+    fn load(&self, r: Record) -> impl Future<Output = Result<Option<String>>> + Send;
+    fn save(&self, r: Record, text: &str) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// What one round found and did.
@@ -343,7 +399,7 @@ pub async fn reconcile<B: Backend>(
     let mut out = Outcome {
         on: managed.is_on(),
         repairs: vec![],
-        problems: managed.invalid.clone(),
+        problems: managed.refused.iter().map(|r| r.why.clone()).collect(),
     };
     for b in Browser::ALL {
         let wrote = ours.get_mut(b);
@@ -586,28 +642,41 @@ impl Health {
 /// The service's side: the setting it has and what it wrote.
 pub struct Manager<B> {
     backend: B,
-    store: Store,
     /// None until a policy has been received, here or before a restart.
     managed: Option<Managed>,
+    /// The setting as last received, before refused browsers kept theirs.
+    received: Option<Managed>,
     ours: Ours,
     saved_ours: Ours,
 }
 
+async fn load_record<B: Backend, T: serde::de::DeserializeOwned>(
+    backend: &B,
+    r: Record,
+) -> Option<T> {
+    let text = backend
+        .load(r)
+        .await
+        .map_err(|e| warn!("the {} record can't be read: {e:#}", r.name()))
+        .ok()??;
+    toml::from_str(&text)
+        .map_err(|e| warn!("the {} record can't be parsed: {e}", r.name()))
+        .ok()
+}
+
 impl<B: Backend> Manager<B> {
-    pub fn new(backend: B, store: Store) -> Self {
-        let managed = store.browser_managed().unwrap_or_else(|e| {
-            warn!("the browser management setting can't be read: {e:#}");
-            None
-        });
-        let ours = store.browser_ours().unwrap_or_else(|e| {
-            warn!("the record of the agent's browser policy can't be read: {e:#}");
-            None
-        });
-        let ours = ours.unwrap_or_default();
+    /// Start from the records. One that can't be read counts as missing:
+    /// no setting means nothing is touched until a policy arrives; no
+    /// record of what was written means nothing is removed.
+    pub async fn load(backend: B) -> Self {
+        let managed = load_record(&backend, Record::Managed).await;
+        let ours: Ours = load_record(&backend, Record::Ours)
+            .await
+            .unwrap_or_default();
         Self {
             backend,
-            store,
             managed,
+            received: None,
             saved_ours: ours.clone(),
             ours,
         }
@@ -622,17 +691,30 @@ impl<B: Backend> Manager<B> {
         host: Option<&Path>,
     ) -> Option<Outcome> {
         if let Some(m) = received
-            && self.managed.as_ref() != Some(&m)
+            && self.received.as_ref() != Some(&m)
         {
-            if let Err(e) = self.store.save_browser_managed(&m) {
-                warn!("could not write the browser management setting: {e:#}");
+            self.received = Some(m.clone());
+            let m = m.keeping(self.managed.as_ref());
+            if self.managed.as_ref() != Some(&m) {
+                match toml::to_string(&m) {
+                    Ok(text) => {
+                        if let Err(e) = self.backend.save(Record::Managed, &text).await {
+                            warn!("could not write the browser management setting: {e:#}");
+                        }
+                    }
+                    Err(e) => warn!("could not write the browser management setting: {e}"),
+                }
+                self.managed = Some(m);
             }
-            self.managed = Some(m);
         }
         let managed = self.managed.as_ref()?;
         let mut out = reconcile(&self.backend, managed, host, &mut self.ours).await;
         if self.ours != self.saved_ours {
-            match self.store.save_browser_ours(&self.ours) {
+            let saved = match toml::to_string(&self.ours) {
+                Ok(text) => self.backend.save(Record::Ours, &text).await,
+                Err(e) => Err(e.into()),
+            };
+            match saved {
                 Ok(()) => self.saved_ours = self.ours.clone(),
                 Err(e) => out.problems.push(format!(
                     "the record of what the agent set can't be written: {e:#}"
@@ -658,11 +740,10 @@ pub fn host_binary() -> Option<PathBuf> {
 /// arrives.
 pub async fn run<B: Backend>(
     backend: B,
-    store: Store,
     mut received: watch::Receiver<Option<Managed>>,
     health: Health,
 ) {
-    let mut manager = Manager::new(backend, store);
+    let mut manager = Manager::load(backend).await;
     let mut last: Option<Outcome> = None;
     loop {
         let incoming = received.borrow_and_update().clone();
@@ -796,6 +877,15 @@ pub struct Registry {
     pub store: Store,
 }
 
+/// A registry view. Chrome looks for native hosts in the 32-bit view
+/// first, so the host is registered in both.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum View {
+    Bit64,
+    Bit32,
+}
+
 #[cfg(windows)]
 impl Registry {
     pub fn system(store: Store) -> Self {
@@ -828,19 +918,32 @@ impl Registry {
         )
     }
 
+    /// The agent's records: under HKLM only administrators can write
+    /// them, unlike files in the data directory.
+    fn record_key(&self) -> String {
+        format!(r"{}\Samara\Browser", self.root)
+    }
+
     fn manifest_name(b: Browser) -> String {
         format!("{}-host.json", b.slug())
     }
 
-    async fn reg(&self, args: &[&str]) -> Result<crate::posture::exec::Output> {
+    async fn reg_in(&self, view: View, args: &[&str]) -> Result<crate::posture::exec::Output> {
         let exe = crate::posture::exec::windows_root().join(r"System32\reg.exe");
         let mut all = args.to_vec();
-        all.push("/reg:64");
+        all.push(match view {
+            View::Bit64 => "/reg:64",
+            View::Bit32 => "/reg:32",
+        });
         crate::posture::exec::run(&exe, &all, TOOL_TIMEOUT).await
     }
 
-    async fn reg_ok(&self, args: &[&str]) -> Result<()> {
-        let o = self.reg(args).await?;
+    async fn reg(&self, args: &[&str]) -> Result<crate::posture::exec::Output> {
+        self.reg_in(View::Bit64, args).await
+    }
+
+    async fn reg_ok_in(&self, view: View, args: &[&str]) -> Result<()> {
+        let o = self.reg_in(view, args).await?;
         anyhow::ensure!(
             o.success,
             "reg.exe {} failed: {}",
@@ -850,8 +953,13 @@ impl Registry {
         Ok(())
     }
 
+    async fn reg_ok(&self, args: &[&str]) -> Result<()> {
+        self.reg_ok_in(View::Bit64, args).await
+    }
+
     /// A key's values. A key that can't be queried counts as empty: a
-    /// write to it then fails and is reported.
+    /// write to it then fails and is reported, and nothing is removed on
+    /// the strength of it (only forgotten, which leaves policy in place).
     async fn values(&self, key: &str) -> Result<Vec<(String, String, String)>> {
         let o = self.reg(&["query", key]).await?;
         Ok(if o.success {
@@ -872,6 +980,18 @@ impl Registry {
         v.sort_by_key(|(n, _)| n.parse::<u64>().unwrap_or(u64::MAX));
         Ok(v)
     }
+
+    /// Where a view's host key points, if anywhere.
+    async fn host_path(&self, view: View, b: Browser) -> Result<Option<String>> {
+        let o = self
+            .reg_in(view, &["query", &self.host_key(b), "/ve"])
+            .await?;
+        Ok(if o.success {
+            parse_reg(&o.stdout).into_iter().next().map(|(_, _, p)| p)
+        } else {
+            None
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -891,17 +1011,23 @@ impl Backend for Registry {
             .into_iter()
             .map(|(_, d)| d)
             .collect();
-        let o = self.reg(&["query", &self.host_key(b), "/ve"]).await?;
-        if o.success
-            && let Some((_, _, path)) = parse_reg(&o.stdout).into_iter().next()
-        {
-            let ours = self.store.path(&Self::manifest_name(b));
-            found.host = if Path::new(&path) == ours {
+        // The agent's manifest only if both views point at it; otherwise
+        // what's there instead, which differs from the manifest and is
+        // put back.
+        let ours = self.store.path(&Self::manifest_name(b));
+        let p64 = self.host_path(View::Bit64, b).await?;
+        let p32 = self.host_path(View::Bit32, b).await?;
+        found.host = match (p64, p32) {
+            (None, None) => None,
+            (Some(a), Some(c)) if Path::new(&a) == ours && Path::new(&c) == ours => {
                 read_capped(&ours)?
-            } else {
-                Some(format!("registered at {path}"))
-            };
-        }
+            }
+            (a, c) => Some(format!(
+                "registered at {} (64-bit) and {} (32-bit)",
+                a.as_deref().unwrap_or("nothing"),
+                c.as_deref().unwrap_or("nothing")
+            )),
+        };
         Ok(found)
     }
 
@@ -939,16 +1065,19 @@ impl Backend for Registry {
                 Ok(())
             }
             Op::AddForce(entry) => {
+                // Every name is taken, whatever its type.
                 let taken: BTreeSet<String> = self
-                    .force_entries(b)
+                    .values(&self.force_key(b))
                     .await?
                     .into_iter()
-                    .map(|(n, _)| n)
+                    .map(|(n, _, _)| n)
                     .collect();
                 let free = (1u32..)
                     .map(|i| i.to_string())
                     .find(|n| !taken.contains(n))
                     .expect("a free number");
+                // No /f: if the value exists after all (the query failed),
+                // reg.exe refuses rather than overwrite it.
                 self.reg_ok(&[
                     "add",
                     &self.force_key(b),
@@ -958,7 +1087,6 @@ impl Backend for Registry {
                     "REG_SZ",
                     "/d",
                     entry,
-                    "/f",
                 ])
                 .await
             }
@@ -976,23 +1104,31 @@ impl Backend for Registry {
                 self.store.write_file(&name, manifest)?;
                 let path = self.store.path(&name);
                 let path = path.to_str().context("data directory path")?;
-                self.reg_ok(&[
-                    "add",
-                    &self.host_key(b),
-                    "/ve",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    path,
-                    "/f",
-                ])
-                .await
+                for view in [View::Bit64, View::Bit32] {
+                    self.reg_ok_in(
+                        view,
+                        &[
+                            "add",
+                            &self.host_key(b),
+                            "/ve",
+                            "/t",
+                            "REG_SZ",
+                            "/d",
+                            path,
+                            "/f",
+                        ],
+                    )
+                    .await?;
+                }
+                Ok(())
             }
             Op::RemoveHost => {
                 let key = self.host_key(b);
-                if self.reg_ok(&["delete", &key, "/f"]).await.is_err() {
-                    let o = self.reg(&["query", &key]).await?;
-                    anyhow::ensure!(!o.success, "the host's key can't be deleted");
+                for view in [View::Bit64, View::Bit32] {
+                    if self.reg_ok_in(view, &["delete", &key, "/f"]).await.is_err() {
+                        let o = self.reg_in(view, &["query", &key]).await?;
+                        anyhow::ensure!(!o.success, "the host's key can't be deleted");
+                    }
                 }
                 let file = self.store.path(&Self::manifest_name(b));
                 match std::fs::remove_file(&file) {
@@ -1002,6 +1138,39 @@ impl Backend for Registry {
                 }
             }
         }
+    }
+
+    async fn load(&self, r: Record) -> Result<Option<String>> {
+        let o = self
+            .reg(&["query", &self.record_key(), "/v", r.name()])
+            .await?;
+        if !o.success {
+            return Ok(None);
+        }
+        let Some((_, _, data)) = parse_reg(&o.stdout).into_iter().next() else {
+            return Ok(None);
+        };
+        let bytes = hex::decode(data.trim()).context("the record isn't hex")?;
+        Ok(Some(
+            String::from_utf8(bytes).context("the record isn't text")?,
+        ))
+    }
+
+    async fn save(&self, r: Record, text: &str) -> Result<()> {
+        // Hex: one line, no characters the command line could mangle.
+        let data = hex::encode(text);
+        self.reg_ok(&[
+            "add",
+            &self.record_key(),
+            "/v",
+            r.name(),
+            "/t",
+            "REG_SZ",
+            "/d",
+            &data,
+            "/f",
+        ])
+        .await
     }
 }
 
@@ -1020,15 +1189,26 @@ impl Backend for Registry {
 pub struct ManagedPrefs {
     pub prefs: PathBuf,
     pub library: PathBuf,
+    /// The agent's records, in its root-owned data directory.
+    pub store: Store,
 }
 
 #[cfg(target_os = "macos")]
 impl ManagedPrefs {
-    pub fn system() -> Self {
+    pub fn system(store: Store) -> Self {
         Self {
             prefs: "/Library/Managed Preferences".into(),
             library: "/Library".into(),
+            store,
         }
+    }
+
+    /// The plist's path, once it and the directories down to it are safe
+    /// to write as root.
+    fn plist_checked(&self, b: Browser) -> Result<PathBuf> {
+        let p = self.plist(b);
+        safe_path(&self.prefs, &p)?;
+        Ok(p)
     }
 
     fn plist(&self, b: Browser) -> PathBuf {
@@ -1061,9 +1241,10 @@ impl ManagedPrefs {
     /// The plist, created empty if it isn't there. Kept root-owned and
     /// 0644: the browser reads it as every user.
     fn ensure_plist(&self, b: Browser) -> Result<PathBuf> {
-        let p = self.plist(b);
-        if !p.exists() {
+        let p = self.plist_checked(b)?;
+        if std::fs::symlink_metadata(&p).is_err() {
             make_dir(&self.prefs)?;
+            safe_path(&self.prefs, &p)?;
             crate::state::write_public(
                 &p,
                 br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1078,8 +1259,8 @@ impl ManagedPrefs {
     }
 
     async fn read_plist(&self, b: Browser) -> Result<(BTreeMap<String, Val>, Vec<String>)> {
-        let p = self.plist(b);
-        if !p.exists() {
+        let p = self.plist_checked(b)?;
+        if std::fs::symlink_metadata(&p).is_err() {
             return Ok(Default::default());
         }
         let path = p.to_str().context("policy path")?;
@@ -1111,6 +1292,60 @@ impl ManagedPrefs {
             .await?;
         }
         fix_mode(&p)
+    }
+}
+
+/// Refuse to write `path` as root unless `base`, every directory below it
+/// on the way, and the file itself (if there) are real (not symlinks), are
+/// owned by root or `base`'s owner, and aren't world-writable (or
+/// group-writable, except by wheel or admin). Otherwise a
+/// user who could create `/Library/Google` (say) could point the agent's
+/// writes at a file of their choosing.
+#[cfg(target_os = "macos")]
+fn safe_path(base: &Path, path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let rel = path
+        .strip_prefix(base)
+        .with_context(|| format!("{} isn't under {}", path.display(), base.display()))?;
+    let owner = match std::fs::symlink_metadata(base) {
+        Ok(m) => m.uid(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("checking {}", base.display())),
+    };
+    let mut cur = base.to_path_buf();
+    let mut parts = rel.components();
+    loop {
+        let m = match std::fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            // Nothing below is there either; it's created by the agent.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("checking {}", cur.display())),
+        };
+        anyhow::ensure!(
+            !m.file_type().is_symlink(),
+            "{} is a symlink",
+            cur.display()
+        );
+        anyhow::ensure!(
+            m.uid() == 0 || m.uid() == owner,
+            "{} isn't owned by root",
+            cur.display()
+        );
+        anyhow::ensure!(
+            m.permissions().mode() & 0o002 == 0,
+            "{} is writable by everyone",
+            cur.display()
+        );
+        // Group-writable only for wheel or admin, who are root already.
+        anyhow::ensure!(
+            m.permissions().mode() & 0o020 == 0 || matches!(m.gid(), 0 | 80),
+            "{} is writable by its group",
+            cur.display()
+        );
+        match parts.next() {
+            Some(c) => cur.push(c),
+            None => return Ok(()),
+        }
     }
 }
 
@@ -1160,7 +1395,7 @@ impl Backend for ManagedPrefs {
                 fix_mode(&p)
             }
             Op::Remove(name) => {
-                let p = self.plist(b);
+                let p = self.plist_checked(b)?;
                 let path = p.to_str().context("policy path")?;
                 if self.plutil(&["-remove", name, path]).await.is_err() {
                     let (values, _) = self.read_plist(b).await?;
@@ -1182,13 +1417,16 @@ impl Backend for ManagedPrefs {
             }
             Op::WriteHost(manifest) => {
                 let p = self.manifest(b);
+                safe_path(&self.library, &p)?;
                 if let Some(dir) = p.parent() {
                     make_dir(dir)?;
                 }
+                safe_path(&self.library, &p)?;
                 crate::state::write_public(&p, manifest.as_bytes())
             }
             Op::RemoveHost => {
                 let p = self.manifest(b);
+                safe_path(&self.library, &p)?;
                 match std::fs::remove_file(&p) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1196,6 +1434,14 @@ impl Backend for ManagedPrefs {
                 }
             }
         }
+    }
+
+    async fn load(&self, r: Record) -> Result<Option<String>> {
+        read_capped(&self.store.path(&format!("{}.toml", r.name())))
+    }
+
+    async fn save(&self, r: Record, text: &str) -> Result<()> {
+        self.store.write_file(&format!("{}.toml", r.name()), text)
     }
 }
 

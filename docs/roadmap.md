@@ -110,7 +110,8 @@ rest.
     an alert, see [browser.md](browser.md#managed-browsers). Follow-ups: a
     configuration profile for MDM-managed Macs; a store ID once the
     extension is published (**needs you**); checking the extension is
-    actually present in each profile.
+    actually present in each profile; moving the Windows host manifest
+    out of the data directory (or fixing its DACL, the release blocker).
   - Later: browsing activity beyond DLP (sites visited, when, from which
     device), for investigations.
 - [ ] **Email attachments and printing** as DLP channels.

@@ -9,14 +9,16 @@ use samara_proto::v1::{BrowserManagement, BrowserPolicy};
 const ID: &str = "obefcpabjbpggpgcdomaniopjclhlppj";
 const ID2: &str = "aaaabbbbccccddddeeeeffffgggghhhh";
 
-/// A browser policy in memory. `fail` lists op kinds that fail, `blind`
-/// browsers whose policy can't be read.
+/// A browser policy in memory. `fail` lists op kinds that fail (and
+/// "save" for records), `blind` browsers whose policy can't be read.
 #[derive(Default)]
 struct Fake {
     state: Mutex<BTreeMap<Browser, Found>>,
     fail: Mutex<BTreeSet<&'static str>>,
     blind: Mutex<BTreeSet<Browser>>,
     log: Mutex<Vec<(Browser, Op)>>,
+    reads: Mutex<Vec<Browser>>,
+    records: Mutex<BTreeMap<&'static str, String>>,
 }
 
 fn kind(op: &Op) -> &'static str {
@@ -48,10 +50,21 @@ impl Fake {
     fn fail(&self, k: &'static str) {
         self.fail.lock().unwrap().insert(k);
     }
+    fn unfail(&self, k: &'static str) {
+        self.fail.lock().unwrap().remove(k);
+    }
+    fn reads(&self) -> Vec<Browser> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+    fn record<T: serde::de::DeserializeOwned>(&self, r: Record) -> Option<T> {
+        let text = self.records.lock().unwrap().get(r.name()).cloned()?;
+        Some(toml::from_str(&text).unwrap())
+    }
 }
 
 impl Backend for Fake {
     async fn read(&self, b: Browser) -> Result<Found> {
+        self.reads.lock().unwrap().push(b);
         anyhow::ensure!(!self.blind.lock().unwrap().contains(&b), "access denied");
         Ok(self.found(b))
     }
@@ -70,6 +83,14 @@ impl Backend for Fake {
             Op::WriteHost(m) => f.host = Some(m.clone()),
             Op::RemoveHost => f.host = None,
         });
+        Ok(())
+    }
+    async fn load(&self, r: Record) -> Result<Option<String>> {
+        Ok(self.records.lock().unwrap().get(r.name()).cloned())
+    }
+    async fn save(&self, r: Record, text: &str) -> Result<()> {
+        anyhow::ensure!(!self.fail.lock().unwrap().contains("save"), "denied");
+        self.records.lock().unwrap().insert(r.name(), text.into());
         Ok(())
     }
 }
@@ -407,11 +428,21 @@ async fn without_the_host_binary_the_policy_is_still_set() {
 #[tokio::test]
 async fn refused_settings_are_problems() {
     let m = Managed {
-        invalid: vec!["Chrome: bad".into()],
+        refused: vec![Refused {
+            browser: Browser::Chrome,
+            why: "Chrome: bad".into(),
+        }],
         ..Managed::default()
     };
     let out = round(&Fake::default(), &m, &mut Ours::default()).await;
     assert_eq!(out.problems, vec!["Chrome: bad"]);
+}
+
+#[tokio::test]
+async fn an_unmanaged_browser_isnt_even_read() {
+    let fake = Fake::default();
+    round(&fake, &chrome_only(), &mut Ours::default()).await;
+    assert_eq!(fake.reads(), vec![Browser::Chrome]);
 }
 
 #[test]
@@ -463,7 +494,7 @@ fn the_setting_is_checked_again_on_the_agent() {
         m.edge.as_ref().unwrap().entry(),
         format!("{ID2};https://u.example/x.xml")
     );
-    assert!(m.invalid.is_empty());
+    assert!(m.refused.is_empty());
     assert_eq!(
         Managed::from_policy(&policy(None, Some((ID, ""))))
             .edge
@@ -485,9 +516,12 @@ fn the_setting_is_checked_again_on_the_agent() {
     ] {
         let m = Managed::from_policy(&policy(Some((bad_id, "")), None));
         assert!(m.chrome.is_none(), "{bad_id}");
-        assert_eq!(m.invalid.len(), 1, "{bad_id}");
+        assert_eq!(m.refused.len(), 1, "{bad_id}");
+        assert_eq!(m.refused[0].browser, Browser::Chrome);
     }
-    let long = format!("https://u.example/{}", "a".repeat(MAX_UPDATE_URL));
+    // One byte over the limit.
+    let long = format!("https://u.example/{}", "a".repeat(MAX_UPDATE_URL - 17));
+    assert_eq!(long.len(), MAX_UPDATE_URL + 1);
     for bad_url in [
         "http://u.example/x",
         "https://u.example/x;y",
@@ -505,7 +539,7 @@ fn the_setting_is_checked_again_on_the_agent() {
         let m = Managed::from_policy(&policy(None, Some((ID, bad_url))));
         assert!(m.edge.is_none(), "{bad_url}");
         assert!(
-            m.invalid[0].starts_with("Edge: the update URL"),
+            m.refused[0].why.starts_with("Edge: the update URL"),
             "{bad_url}"
         );
     }
@@ -613,47 +647,35 @@ async fn health_wakes_posture_only_on_a_change() {
     assert!(!woke(&h).await);
 }
 
-struct Dir(PathBuf);
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn store(name: &str) -> (Dir, Store) {
-    let dir = std::env::temp_dir().join(format!("samara-bm-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let store = Store::new(dir.clone());
-    store.ensure_dir().unwrap();
-    (Dir(dir), store)
-}
-
 #[tokio::test]
 async fn nothing_is_touched_until_a_policy_has_been_received() {
-    let (_d, store) = store("none");
-    let mut mgr = Manager::new(Fake::default(), store.clone());
+    let mut mgr = Manager::load(Fake::default()).await;
     assert!(mgr.tick(None, Some(&host())).await.is_none());
     assert!(mgr.backend.ops().is_empty());
+    assert!(mgr.backend.reads().is_empty());
 }
 
 #[tokio::test]
 async fn a_restart_without_the_server_keeps_management() {
-    let (_d, store) = store("restart");
-    let mut mgr = Manager::new(Fake::default(), store.clone());
+    let mut mgr = Manager::load(Fake::default()).await;
     let out = mgr.tick(Some(chrome_only()), Some(&host())).await.unwrap();
     assert!(out.on);
-    assert_eq!(store.browser_managed().unwrap(), Some(chrome_only()));
+    let fake = std::mem::take(&mut mgr.backend);
+    assert_eq!(fake.record(Record::Managed), Some(chrome_only()));
     assert_eq!(
-        store.browser_ours().unwrap().unwrap().chrome.values.len(),
+        fake.record::<Ours>(Record::Ours)
+            .unwrap()
+            .chrome
+            .values
+            .len(),
         3
     );
-    let fake = std::mem::take(&mut mgr.backend);
     fake.ops();
 
     // Restarted, no policy yet: the stored setting stands, and what was
     // removed meanwhile is put back.
     fake.edit(Browser::Chrome, |f| f.force.clear());
-    let mut mgr = Manager::new(fake, store.clone());
+    let mut mgr = Manager::load(fake).await;
     let out = mgr.tick(None, Some(&host())).await.unwrap();
     assert!(out.on);
     assert_eq!(
@@ -668,31 +690,77 @@ async fn a_restart_without_the_server_keeps_management() {
         .unwrap();
     assert!(!out.on);
     assert_eq!(mgr.backend.found(Browser::Chrome), Found::default());
-    assert_eq!(store.browser_managed().unwrap(), Some(Managed::default()));
-    assert_eq!(store.browser_ours().unwrap(), Some(Ours::default()));
+    assert_eq!(
+        mgr.backend.record(Record::Managed),
+        Some(Managed::default())
+    );
+    assert_eq!(mgr.backend.record(Record::Ours), Some(Ours::default()));
 }
 
 #[tokio::test]
 async fn a_record_that_cant_be_written_is_a_problem() {
-    let (d, store) = store("unwritable");
-    let mut mgr = Manager::new(Fake::default(), store);
-    std::fs::remove_dir_all(&d.0).unwrap();
+    let mut mgr = Manager::load(Fake::default()).await;
+    mgr.backend.fail("save");
     let out = mgr.tick(Some(chrome_only()), Some(&host())).await.unwrap();
     assert!(out.problems[0].starts_with("the record of what the agent set can't be written"));
     // Still remembered in memory, and written once it can be.
-    std::fs::create_dir_all(&d.0).unwrap();
+    mgr.backend.unfail("save");
     let out = mgr.tick(None, Some(&host())).await.unwrap();
     assert!(out.problems.is_empty(), "{out:?}");
     assert_eq!(
-        mgr.store
-            .browser_ours()
-            .unwrap()
+        mgr.backend
+            .record::<Ours>(Record::Ours)
             .unwrap()
             .chrome
             .values
             .len(),
         3
     );
+}
+
+#[tokio::test]
+async fn a_refused_setting_keeps_the_last_good_one() {
+    let mut mgr = Manager::load(Fake::default()).await;
+    mgr.tick(Some(chrome_only()), Some(&host())).await.unwrap();
+    mgr.backend.ops();
+    // The server sends one the agent refuses: Chrome stays managed as it
+    // was, nothing is removed, and the refusal is a problem.
+    let bad = Managed::from_policy(&policy(Some(("nope", "")), None));
+    assert!(bad.chrome.is_none());
+    let out = mgr.tick(Some(bad), Some(&host())).await.unwrap();
+    assert!(out.on);
+    assert_eq!(out.problems.len(), 1, "{out:?}");
+    assert!(mgr.backend.ops().is_empty());
+    let kept: Managed = mgr.backend.record(Record::Managed).unwrap();
+    assert_eq!(kept.chrome, chrome_only().chrome);
+    // Kept across a restart too.
+    let fake = std::mem::take(&mut mgr.backend);
+    let mut mgr = Manager::load(fake).await;
+    let out = mgr.tick(None, Some(&host())).await.unwrap();
+    assert!(out.on && mgr.backend.ops().is_empty());
+    // A refused browser never managed before stays unmanaged.
+    let mut mgr = Manager::load(Fake::default()).await;
+    let bad = Managed::from_policy(&policy(None, Some((ID, "http://u.example/x"))));
+    let out = mgr.tick(Some(bad), Some(&host())).await.unwrap();
+    assert!(!out.on);
+    assert!(mgr.backend.ops().is_empty());
+    // A good setting afterwards takes over.
+    let out = mgr
+        .tick(Some(Managed::default()), Some(&host()))
+        .await
+        .unwrap();
+    assert!(!out.on && out.problems.is_empty());
+}
+
+#[tokio::test]
+async fn unreadable_or_garbled_records_count_as_missing() {
+    let fake = Fake::default();
+    fake.records
+        .lock()
+        .unwrap()
+        .insert(Record::Managed.name(), "not = [toml".into());
+    let mut mgr = Manager::load(fake).await;
+    assert!(mgr.tick(None, Some(&host())).await.is_none());
 }
 
 #[test]
@@ -762,6 +830,24 @@ fn plists_are_parsed() {
     );
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+struct Dir(PathBuf);
+#[cfg(any(windows, target_os = "macos"))]
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn store(name: &str) -> (Dir, crate::state::Store) {
+    let dir = std::env::temp_dir().join(format!("samara-bm-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = crate::state::Store::new(dir.clone());
+    store.ensure_dir().unwrap();
+    (Dir(dir), store)
+}
+
 /// The real registry, under a scratch key in HKCU (CI's Windows runner).
 #[cfg(windows)]
 #[tokio::test]
@@ -792,7 +878,28 @@ async fn the_registry_backend_round_trips() {
             ..Outcome::default()
         }
     );
-    // Someone else's entry at 1: ours goes to the first free number.
+    // Both views point at the manifest.
+    for view in [View::Bit64, View::Bit32] {
+        let p = reg.host_path(view, Browser::Chrome).await.unwrap().unwrap();
+        assert_eq!(Path::new(&p), reg.store.path("chrome-host.json"));
+    }
+    // The 32-bit one removed is put back.
+    reg.reg_ok_in(
+        View::Bit32,
+        &["delete", &reg.host_key(Browser::Chrome), "/f"],
+    )
+    .await
+    .unwrap();
+    let out = reconcile(&reg, &chrome_only(), Some(&host()), &mut ours).await;
+    assert_eq!(out.repairs.len(), 1, "{out:?}");
+    assert!(
+        reg.host_path(View::Bit32, Browser::Chrome)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Someone else's entry at 1, and a value of another type at 2: ours
+    // goes to the first number not taken by either.
     reg.apply(
         Browser::Chrome,
         &Op::RemoveForce(format!("{ID};{CHROME_STORE}")),
@@ -812,10 +919,45 @@ async fn the_registry_backend_round_trips() {
     ])
     .await
     .unwrap();
+    reg.reg_ok(&[
+        "add",
+        &reg.force_key(Browser::Chrome),
+        "/v",
+        "2",
+        "/t",
+        "REG_DWORD",
+        "/d",
+        "5",
+        "/f",
+    ])
+    .await
+    .unwrap();
     let out = reconcile(&reg, &chrome_only(), Some(&host()), &mut ours).await;
     assert_eq!(out.repairs.len(), 1, "{out:?}");
     let entries = reg.force_entries(Browser::Chrome).await.unwrap();
-    assert_eq!(entries[1], ("2".into(), format!("{ID};{CHROME_STORE}")));
+    assert_eq!(entries[1], ("3".into(), format!("{ID};{CHROME_STORE}")));
+    // An existing value is never overwritten.
+    assert!(
+        reg.reg_ok(&[
+            "add",
+            &reg.force_key(Browser::Chrome),
+            "/v",
+            "1",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "y;https://o",
+        ])
+        .await
+        .is_err()
+    );
+    // Records round-trip, as one hex line.
+    reg.save(Record::Ours, "a = \"b;c\"\n[x]\n").await.unwrap();
+    assert_eq!(
+        reg.load(Record::Ours).await.unwrap().as_deref(),
+        Some("a = \"b;c\"\n[x]\n")
+    );
+    assert_eq!(reg.load(Record::Managed).await.unwrap(), None);
     // Off: only ours goes.
     let out = reconcile(&reg, &Managed::default(), Some(&host()), &mut ours).await;
     assert!(out.problems.is_empty(), "{out:?}");
@@ -823,6 +965,14 @@ async fn the_registry_backend_round_trips() {
     assert!(f.values.is_empty());
     assert_eq!(f.force, vec!["x;https://o"]);
     assert_eq!(f.host, None);
+    for view in [View::Bit64, View::Bit32] {
+        assert!(
+            reg.host_path(view, Browser::Chrome)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     // Removing what's already gone is fine.
     reg.apply(Browser::Chrome, &Op::Remove("Nope".into()))
         .await
@@ -836,10 +986,11 @@ async fn the_registry_backend_round_trips() {
 #[tokio::test]
 async fn the_managed_preferences_backend_round_trips() {
     use std::os::unix::fs::PermissionsExt;
-    let (d, _store) = store("prefs");
+    let (d, store) = store("prefs");
     let mp = ManagedPrefs {
         prefs: d.0.join("Managed Preferences"),
         library: d.0.join("Library"),
+        store,
     };
     // Something an MDM put there stays.
     std::fs::create_dir_all(&mp.prefs).unwrap();
@@ -907,4 +1058,92 @@ async fn the_managed_preferences_backend_round_trips() {
     .unwrap();
     let f = mp.read(Browser::Edge).await.unwrap();
     assert_eq!(f.values["IncognitoModeAvailability"], Val::Int(1));
+    // Records are files in the data directory.
+    mp.save(Record::Ours, "a = 1\n").await.unwrap();
+    assert_eq!(
+        mp.load(Record::Ours).await.unwrap().as_deref(),
+        Some("a = 1\n")
+    );
+    assert_eq!(mp.load(Record::Managed).await.unwrap(), None);
+}
+
+/// Writes as root go only where nobody else could have redirected them.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn managed_preferences_refuse_symlinks_and_open_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, store) = store("unsafe");
+    let mp = ManagedPrefs {
+        prefs: d.0.join("Managed Preferences"),
+        library: d.0.join("Library"),
+        store,
+    };
+    let elsewhere = d.0.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(&mp.library).unwrap();
+    std::fs::create_dir_all(&mp.prefs).unwrap();
+    let write = Op::WriteHost(manifest());
+    let set = Op::Set("BrowserGuestModeEnabled".into(), Val::Bool(false));
+
+    // A directory on the way that's a symlink.
+    std::os::unix::fs::symlink(&elsewhere, mp.library.join("Google")).unwrap();
+    assert!(mp.apply(Browser::Chrome, &write).await.is_err());
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    std::fs::remove_file(mp.library.join("Google")).unwrap();
+
+    // A world-writable one.
+    let open = mp.library.join("Google");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(mp.apply(Browser::Chrome, &write).await.is_err());
+    // Writable by everyone but not by the group.
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o757)).unwrap();
+    assert!(mp.apply(Browser::Chrome, &write).await.is_err());
+    // Group-writable by a group that isn't wheel or admin (staff, 20).
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o775)).unwrap();
+    {
+        use std::os::unix::fs::MetadataExt;
+        let gid = std::fs::metadata(&open).unwrap().gid();
+        if gid != 0 && gid != 80 {
+            assert!(mp.apply(Browser::Chrome, &write).await.is_err());
+        }
+    }
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mp.apply(Browser::Chrome, &write).await.unwrap();
+
+    // The plist itself a symlink: not read, not written through.
+    let target = elsewhere.join("target.plist");
+    std::fs::write(&target, "keep").unwrap();
+    std::os::unix::fs::symlink(&target, mp.plist(Browser::Edge)).unwrap();
+    assert!(mp.apply(Browser::Edge, &set).await.is_err());
+    assert!(mp.read(Browser::Edge).await.is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+
+    // The base itself world-writable.
+    std::fs::set_permissions(&mp.prefs, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(mp.apply(Browser::Chrome, &set).await.is_err());
+    std::fs::set_permissions(&mp.prefs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mp.apply(Browser::Chrome, &set).await.unwrap();
+}
+
+#[tokio::test]
+async fn turning_off_touches_only_what_is_still_there() {
+    let fake = Fake::default();
+    let mut ours = Ours::default();
+    round(&fake, &chrome_only(), &mut ours).await;
+    fake.ops();
+    // Someone removed the entry and the host meanwhile.
+    fake.edit(Browser::Chrome, |f| {
+        f.force.clear();
+        f.host = None;
+    });
+    let out = round(&fake, &Managed::default(), &mut ours).await;
+    assert!(out.problems.is_empty(), "{out:?}");
+    let ops = fake.ops();
+    assert!(
+        ops.iter()
+            .all(|(_, op)| !matches!(op, Op::RemoveForce(_) | Op::RemoveHost)),
+        "{ops:?}"
+    );
+    assert_eq!(ours, Ours::default());
 }

@@ -69,14 +69,12 @@ pub async fn run(store: Store) -> Result<()> {
     #[cfg(windows)]
     tokio::spawn(manage::run(
         manage::Registry::system(store.clone()),
-        store.clone(),
         managed_rx,
         browser_health,
     ));
     #[cfg(target_os = "macos")]
     tokio::spawn(manage::run(
-        manage::ManagedPrefs::system(),
-        store.clone(),
+        manage::ManagedPrefs::system(store.clone()),
         managed_rx,
         browser_health,
     ));

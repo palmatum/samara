@@ -20,12 +20,6 @@ const ENROLLMENT_FILE: &str = "enrollment.toml";
 const STATUS_FILE: &str = "status.toml";
 const POSTURE_FILE: &str = "posture.toml";
 const BROWSER_FILE: &str = "browser.toml";
-/// The browser management the service last received (only the service
-/// reads it).
-const MANAGED_FILE: &str = "browser-managed.toml";
-/// What the service wrote into the browsers' policy, so turning management
-/// off removes only that.
-const OURS_FILE: &str = "browser-ours.toml";
 
 /// Platform default data directory (must be writable only by the service).
 pub fn default_data_dir() -> PathBuf {
@@ -186,22 +180,6 @@ impl Store {
 
     pub fn save_browser_rules(&self, r: &crate::browser::BrowserRules) -> Result<()> {
         write_toml(&self.path(BROWSER_FILE), r)
-    }
-
-    pub fn browser_managed(&self) -> Result<Option<crate::browser::manage::Managed>> {
-        read_toml(&self.path(MANAGED_FILE))
-    }
-
-    pub fn save_browser_managed(&self, m: &crate::browser::manage::Managed) -> Result<()> {
-        write_toml(&self.path(MANAGED_FILE), m)
-    }
-
-    pub fn browser_ours(&self) -> Result<Option<crate::browser::manage::Ours>> {
-        read_toml(&self.path(OURS_FILE))
-    }
-
-    pub fn save_browser_ours(&self, o: &crate::browser::manage::Ours) -> Result<()> {
-        write_toml(&self.path(OURS_FILE), o)
     }
 
     pub fn write_secret(&self, name: &str, contents: &str) -> Result<()> {

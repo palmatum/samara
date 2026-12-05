@@ -211,10 +211,43 @@ async fn managed_browsers_are_validated_kept_and_reach_agents() {
         "https://updates.example/samara.xml"
     );
 
+    // The audit log records exactly what agents will force-install.
+    let last = || {
+        let e = server.app.store.audit(None, None, 1).unwrap();
+        e[0].detail["managed_browsers"].clone()
+    };
+    assert_eq!(
+        last(),
+        json!({"before": {}, "after": {
+            "chrome": {"extension_id": ID, "update_url": CHROME_STORE},
+            "edge": {"extension_id": ID, "update_url": "https://updates.example/samara.xml"}}})
+    );
+    let (s, _) = call(
+        &server,
+        "PUT",
+        &policy,
+        Some(json!({"browser": with(json!({"chrome": {"extension_id": ID}}))})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        last()["before"]["edge"]["update_url"],
+        "https://updates.example/samara.xml"
+    );
+    assert_eq!(
+        last()["after"],
+        json!({"chrome": {"extension_id": ID, "update_url": CHROME_STORE}})
+    );
+    let m = json!({"chrome": {"extension_id": ID},
+                   "edge": {"extension_id": ID, "update_url": "https://Updates.Example/samara.xml"}});
+    let (s, _) = call(&server, "PUT", &browser, Some(with(m))).await;
+    assert_eq!(s, StatusCode::OK);
+
     // Saving the rules alone, the DLP rules alone, or a whole policy whose
     // browser section leaves it out keeps it.
     let (s, _) = call(&server, "PUT", &browser, Some(rules())).await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(last(), Value::Null, "nothing to record when it's kept");
     let (s, _) = call(&server, "PUT", &policy, Some(json!({"dlp_rules": []}))).await;
     assert_eq!(s, StatusCode::OK);
     let (s, _) = call(&server, "PUT", &policy, Some(json!({"browser": rules()}))).await;

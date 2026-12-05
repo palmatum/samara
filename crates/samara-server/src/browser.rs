@@ -289,15 +289,30 @@ impl Checked {
         self.policy.url_rules.len()
     }
 
-    /// Whether managed browsers were given, and which.
-    pub fn managed(&self) -> Option<Vec<&'static str>> {
-        self.manage.as_ref().map(|m| {
-            [("chrome", m.chrome.is_some()), ("edge", m.edge.is_some())]
-                .into_iter()
-                .filter_map(|(n, on)| on.then_some(n))
-                .collect()
-        })
+    /// Whether managed browsers were given.
+    pub fn sets_managed(&self) -> bool {
+        self.manage.is_some()
     }
+}
+
+/// The managed browsers for the audit log: each browser's extension ID and
+/// update URL. Whoever can save the setting chooses what the agent
+/// force-installs, so the log records exactly what it was.
+pub fn managed_audit(m: Option<&BrowserManagement>) -> serde_json::Value {
+    let one = |b: &Option<samara_proto::v1::ManagedBrowser>| {
+        b.as_ref().map(
+            |b| serde_json::json!({"extension_id": b.extension_id, "update_url": b.update_url}),
+        )
+    };
+    let mut v = serde_json::Map::new();
+    if let Some(m) = m {
+        for (name, b) in [("chrome", &m.chrome), ("edge", &m.edge)] {
+            if let Some(b) = one(b) {
+                v.insert(name.into(), b);
+            }
+        }
+    }
+    serde_json::Value::Object(v)
 }
 
 fn check_message(m: &str) -> Result<(), String> {
@@ -750,7 +765,7 @@ mod tests {
         }
         .check()
         .unwrap();
-        assert_eq!(rules_only.managed(), None);
+        assert!(!rules_only.sets_managed());
         let merged = rules_only.over(Some(current.clone()));
         assert_eq!(merged.manage, current.manage, "kept");
         assert_eq!(merged.url_rules.len(), 1);
@@ -761,7 +776,7 @@ mod tests {
         }
         .check()
         .unwrap();
-        assert_eq!(none.managed(), Some(vec![]));
+        assert!(none.sets_managed());
         let merged = none.over(Some(current.clone()));
         assert_eq!(merged.manage, Some(BrowserManagement::default()));
         // A bad one refuses the whole section.
