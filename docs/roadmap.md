@@ -138,10 +138,15 @@ rest.
     title, printer and user, see [dlp.md](dlp.md#printing) (r2#5).
   - [x] EMF and EMF spool file text, and XPS pages, which Windows print
     jobs are (r2#6).
-  - [ ] Printing on Windows: watching the spooler's jobs (EMF or XPS
-    spool files) and naming them from the spooler, scanned at once since
-    it deletes them once printed unless the printer keeps them. Only
-    files the spooler owns: users can create files in its folder.
+  - [x] Printing on Windows: the spooler's jobs (EMF or XPS spool
+    files), held open from the first write since it deletes them once
+    printed, and named from their shadow files, see
+    [dlp.md](dlp.md#printing) (r2#7).
+  - [ ] Text drawn as glyph indices in EMF (some drivers, browsers):
+    map them through the font, or the standard fonts' layout.
+  - [ ] Scanning not held up by one file (on Windows, an oplock a user
+    keeps on a file they wrote holds up the open, on any channel): open
+    with a time limit, off the scanning worker, and report the file.
   - [ ] Email attachments.
 - [ ] **Warn:** tell the user at the moment of the action, with a reason.
 - [ ] **Block:** stop the action, per policy and per channel.
