@@ -574,7 +574,9 @@ async fn spooled_print_jobs_are_reported_named_from_their_attributes() {
     };
     let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
     let (fixed, _) = Fixed::new(vec![Root {
-        quiet: Duration::from_secs(1),
+        // Longer than other folders' (`watch::QUIET`), since CUPS writes
+        // the attributes late.
+        quiet: Duration::from_secs(6),
         ..Root::at(spool.clone(), PRINT)
     }]);
     let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
@@ -594,6 +596,12 @@ async fn spooled_print_jobs_are_reported_named_from_their_attributes() {
     .unwrap();
     std::fs::write(spool.join("tmp").join("d00007-001"), &two).unwrap();
     std::fs::write(spool.join("d00007-001"), &two).unwrap();
+    assert!(
+        next_finding(&mut rx, super::watch::QUIET * 2)
+            .await
+            .is_none(),
+        "scanned before the spool's quiet time"
+    );
     let v = next_finding(&mut rx, Duration::from_secs(20))
         .await
         .expect("a finding for the spooled document");
@@ -629,4 +637,38 @@ async fn the_print_spool_is_watched_only_where_there_is_one() {
         return;
     }
     assert!(roots.is_empty());
+}
+
+#[test]
+fn only_the_first_64_kib_of_a_job_s_attributes_are_read() {
+    use super::print::{MAX_CONTROL, job, tests::control};
+    let spool = canon(&tmp("spool-big"));
+    let place = super::Place {
+        anchor: &spool,
+        root: &spool,
+    };
+    let pad = vec![b'x'; usize::from(u16::MAX)];
+    let write = |n: &str, attrs: &[(u8, &str, &[u8])]| {
+        let b = control(attrs);
+        std::fs::write(spool.join(n), &b).unwrap();
+        b.len() as u64
+    };
+    let small = write(
+        "c1",
+        &[(0x41, "pad", &pad[..60_000]), (0x42, "job-name", b"seen")],
+    );
+    assert!(small < MAX_CONTROL);
+    assert_eq!(job(place, &spool.join("c1")).unwrap().name, "seen");
+    let big = write(
+        "c2",
+        &[
+            (0x41, "pad", &pad),
+            (0x41, "pad", &pad),
+            (0x42, "job-name", b"past the limit"),
+        ],
+    );
+    assert!(big > MAX_CONTROL);
+    assert_eq!(job(place, &spool.join("c2")).unwrap().name, "");
+    assert!(job(place, &spool.join("c3")).is_none());
+    std::fs::remove_dir_all(&spool).unwrap();
 }

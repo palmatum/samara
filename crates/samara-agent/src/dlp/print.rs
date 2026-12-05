@@ -117,11 +117,8 @@ pub fn parse_control(b: &[u8]) -> Job {
             break;
         };
         i += 2 + n;
-        // A value with no name is another of the last attribute's: only
-        // the first counts.
-        if key.is_empty() {
-            continue;
-        }
+        // A value with no name is another of the last attribute's: it
+        // matches none below, so only the first counts.
         let text = || display_safe(&String::from_utf8_lossy(value), MAX_FIELD);
         let field = match key {
             b"job-name" => &mut job.name,
@@ -257,11 +254,15 @@ pub(crate) mod tests {
             (0x42, "job-name", "Q3\u{1b}[2J\n\u{202e}fdp.exe".as_bytes()),
             (0x42, "job-originating-user-name", long.as_bytes()),
             (0x42, "document-name-supplied", b"\xff\xfe bad utf-8"),
+            (0x45, "printer-uri", b"ipp://h/printers/Q\x1b]0;x\x07\n"),
+            // Named again: the first still counts.
+            (0x42, "job-name", b"Innocent.pdf"),
         ]);
         let job = parse_control(&b);
         assert_eq!(job.name, "Q3\u{FFFD}[2J\u{FFFD}\u{FFFD}fdp.exe");
         assert_eq!(job.user.chars().count(), MAX_FIELD);
         assert_eq!(job.document, "\u{FFFD}\u{FFFD} bad utf-8");
+        assert_eq!(job.printer, "Q\u{FFFD}]0;x\u{FFFD}\u{FFFD}");
         // Cut anywhere, or with lengths past the end: what came before.
         for n in 0..b.len() {
             let _ = parse_control(&b[..n]);
