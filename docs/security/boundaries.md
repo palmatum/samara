@@ -736,8 +736,9 @@ alters its state, or silences it.
   compliant only if it is enrolled, the files are the service's, the last
   sync succeeded within three heartbeats, and the server's verdict was
   `compliant`. Anything else, including an unreadable or oversized file,
-  is "not compliant" with a reason. Requests are capped at 4 KiB (a longer
-  length prefix ends the session unread). Replies stay under 512 KiB, half
+  is "not compliant" with a reason. Requests are capped at what a 16 MiB
+  scan request takes in base64 (`MAX_REQUEST`; a longer length prefix ends
+  the session unread). Replies stay under 512 KiB, half
   the browser's limit, with rules sent in pages. Unknown request types
   get an error. The agent checks the server's rules again before writing
   them: unknown match kinds or conditions and over-long or control-
@@ -776,7 +777,25 @@ alters its state, or silences it.
   one of those characters appears), or is reported if it can't be enforced (a regex over the
   browser's limits). An unknown condition applies always.
   The extension fails closed: an unreachable host or a malformed answer
-  means "not compliant", and the last rules received stay in force. An
+  means "not compliant", and the last rules received stay in force.
+  **Its DLP content script runs in the page's process** (`content.js`,
+  every http(s) page and frame), so the service worker trusts nothing it
+  sends (`dlp.js`). The script reads only events the browser marks as the
+  user's (`isTrusted`: a paste, a file input's choice, a drop; the choice
+  is read on `input`, in a listener that runs before any of the page's,
+  so a page can't swap the files first), reads
+  nothing until the worker says a rule covers the channel, and never
+  stops or changes an event. The worker takes messages only from its own
+  content scripts in tabs on http(s) pages (no `externally_connectable`,
+  so pages can't message it). It uses the origin the browser gives for
+  the sender, never one in the message, sends only for the channels the
+  agent's last state lists, checks the content is base64 within 16 MiB,
+  the size no less than what was sent, an upload's name within 255 bytes
+  and a paste's empty, and has at most four scans in hand at once. A page
+  learns only that something was sent. Residual: a compromised renderer
+  can send anything through the content script, which is the spoofing B6
+  already records (a false finding in the user's own name); a page can
+  keep content from being seen (below, and in `docs/dlp.md`). An
   agent reporting policy version 0 never replaces them. The
   block page sets every string from the agent as text, under a CSP that
   allows only the extension's own scripts and styles.

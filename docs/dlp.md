@@ -274,7 +274,7 @@ What the agent reads, and how much:
 
 Channels `browser_upload` and `browser_paste`: what the browser extension
 sees chosen for upload or pasted into a page in Chrome or Edge. The
-extension hands it to the agent, which scans it like a file: uploads as
+extension's content script, in every page and frame, hands it to the agent, which scans it like a file: uploads as
 documents (above), pastes as text, at most 16 MiB of either (beyond that
 the finding says `truncated`). The finding names the signed-in user and
 the page's origin, never its full address; an upload's names the file.
@@ -310,6 +310,13 @@ How it gets there, and what the extension sends: [browser.md](browser.md#dlp-upl
     and the browser's own sync aren't seen, nor is what a page sends by
     script without a file input, a drop or a paste (typed text, a form
     filled in by script).
+  - A file input inside a shadow root (some web components) isn't seen:
+    its choice doesn't leave the shadow root. Nor are files opened through
+    the File System Access API (`showOpenFilePicker`), or more than 20
+    files from one choice, paste or drop (the rest are logged as not
+    scanned, in the browser's console).
+  - A paste is read as plain text; pasted images and rich text aren't
+    scanned as such.
   - A user can send the agent content that never went near a browser, a
     false finding in their own name.
 

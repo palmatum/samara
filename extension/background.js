@@ -10,6 +10,7 @@
 // browser keeps its blocking rules across restarts.
 
 import { appliedAfter, blockPath, install, matches, prune, remember, toBrowserRules, toClear } from "./rules.js";
+import { MAX_IN_FLIGHT, channelsFrom, senderOrigin, toScan } from "./dlp.js";
 
 export const HOST = "samara.browser_host";
 /** How often the agent is asked again, in minutes (the browser's minimum is 0.5). */
@@ -31,6 +32,7 @@ async function deviceState() {
         reason: typeof s.reason === "string" ? s.reason : null,
         failing: Array.isArray(s.failing) ? s.failing : [],
         policy_version: Number.isSafeInteger(s.policy_version) ? s.policy_version : null,
+        dlp_channels: channelsFrom(s),
       };
     }
     return notCompliant("The Samara agent gave an answer this extension doesn't understand.");
@@ -40,7 +42,8 @@ async function deviceState() {
 }
 
 function notCompliant(reason) {
-  return { compliant: false, reason, failing: [], policy_version: null };
+  // No DLP channels: with no agent to scan, nothing is sent.
+  return { compliant: false, reason, failing: [], policy_version: null, dlp_channels: [] };
 }
 
 /** All pages of the rules, from one policy version, or null. */
@@ -178,6 +181,45 @@ chrome.webNavigation.onCommitted.addListener(({ url, tabId, frameId }) => {
     }
     return remember(seen, rules.url_rules.filter((r) => !inForce.has(r.id)), url);
   });
+});
+
+// DLP: content scripts hand over uploads and pastes (content.js). Only for
+// the channels the agent's last state lists, from web pages in tabs, with
+// the origin the browser gives; the page learns only that it was sent.
+let inFlight = 0;
+async function dlpChannels() {
+  const { state } = await chrome.storage.local.get("state");
+  return channelsFrom(state);
+}
+async function dlpScan(m, origin) {
+  const req = toScan(m, origin, await dlpChannels());
+  if (typeof req === "string") return { scan: "refused", why: req };
+  if (inFlight >= MAX_IN_FLIGHT) {
+    console.warn("Samara: an upload or paste wasn't scanned: too many at once");
+    return { scan: "busy" };
+  }
+  inFlight++;
+  try {
+    const r = await ask(req);
+    return { scan: r && r.type === "scan" && typeof r.scan === "string" ? r.scan : "unavailable" };
+  } catch {
+    return { scan: "unavailable" };
+  } finally {
+    inFlight--;
+  }
+}
+chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  const origin = senderOrigin(sender, chrome.runtime.id);
+  if (origin === null || !m || typeof m !== "object") return false;
+  if (m.type === "dlp-channels") {
+    dlpChannels().then(reply, () => reply([]));
+    return true;
+  }
+  if (m.type === "dlp-scan") {
+    dlpScan(m, origin).then(reply, () => reply({ scan: "unavailable" }));
+    return true;
+  }
+  return false;
 });
 
 chrome.runtime.onInstalled.addListener(() => {
