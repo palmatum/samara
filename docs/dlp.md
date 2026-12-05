@@ -233,9 +233,10 @@ Files are untrusted, so extraction is bounded:
   page resources are looked through once and kept.
 - message parts decode within the same limits as archive entries, and a
   message in a message counts as an archive level. A message is read in
-  one pass: parts end at a delimiter of a boundary declared earlier, so
-  they never overlap. At most 10,000 boundaries are remembered (more, and
-  the file is marked cut short).
+  one pass, following its structure as mail clients do (attached messages
+  included). Where clients would read it differently, both ways are
+  decoded. Multiparts nest at most 32 deep (deeper, the file is marked
+  cut short).
 
 When a limit cuts something off, the result says so (`truncated`), as it
 does for an archive nested too deep to open, and for entries it couldn't
