@@ -12,3 +12,7 @@ identity.pem
 *.tmp
 .DS_Store
 .claude/settings.local.json
+# Documentation site build (mkdocs.yml)
+/site/
+/.venv/
+__pycache__/

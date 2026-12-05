@@ -23,6 +23,7 @@ See docs/security/review-process.md. -->
 - [ ] Tenant (organization) scoping is preserved
 - [ ] New dependencies (if any) are justified below and pass `cargo deny`
 - [ ] Boundary changes include adversarial tests that fail when the control is removed
+- [ ] I updated all the documentation this change affects: user-facing docs and the site's admin guides in `docs/`, `docs/security/`, `docs/roadmap.md`, `README.md`, the example config, and code comments or READMEs for the changed behaviour (if none, I said why below)
 
 Security notes / residual risk:
 

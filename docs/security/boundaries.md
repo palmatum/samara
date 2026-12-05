@@ -1482,7 +1482,18 @@ bounded, DLP samples dropped, built-ins neither missing nor over-matching),
 - Protobuf is compiled with a vendored `protoc`, with no system tools.
 - Workflows run with least-privilege `permissions`. Untrusted PR fields are
   passed through environment variables, never interpolated into scripts.
-- Dependabot covers both Cargo and GitHub Actions.
+- Dependabot covers Cargo, GitHub Actions and the documentation site's
+  Python tools.
+- **The documentation site** (`.github/workflows/docs.yml`) is built on
+  every PR with read-only `contents` and no secrets. Only its `deploy`
+  job, which runs on pushes to `main` and never for a PR, gets
+  `pages: write` and `id-token: write`, to publish the artifact the build
+  job made. The workflow uses `pull_request`, never `pull_request_target`,
+  so a PR's code never runs with write access. MkDocs and every one of its
+  dependencies are pinned by version and hash
+  (`scripts/docs/requirements.txt`, installed with `--require-hashes`).
+  The site's pages are the tracked `docs/` files, so the private-data
+  check covers what it publishes.
 - **Nothing read off a real machine is published** in the repository.
   Fixtures captured from test hosts keep their shape, with placeholder
   values. `scripts/check-private-data.py` (CI, in the `fmt` job) refuses
@@ -1502,7 +1513,11 @@ bounded, DLP samples dropped, built-ins neither missing nor over-matching),
   merged PR stays on GitHub after the history is rewritten, until GitHub
   Support purges it.
 - GitHub Actions are pinned by tag, not commit SHA. Pin them before the first
-  release.
+  release. That includes `actions/deploy-pages`, whose job can publish to
+  the project's Pages site.
+- The site's build hook (`scripts/docs/hooks.py`) runs as code at build
+  time, like the rest of the repository's code in CI; it reads only the
+  repository and runs with the build job's read-only token.
 - No signed releases or SBOM yet. Planned: Sigstore/cosign signatures and SLSA
   provenance. Windows Authenticode and an EV-signed driver; Apple Developer
   ID notarization.

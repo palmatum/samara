@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Validates the "## Security review" section of a PR description.
+# Validates the "## Security review" section of a PR description,
+# including its documentation item.
 # Usage: PR_BODY="..." scripts/check-security-review.sh
 set -euo pipefail
 
@@ -22,6 +23,13 @@ checked="$(printf '%s\n' "$section" | grep -Eci '^- \[x\]' || true)"
 unchecked="$(printf '%s\n' "$section" | grep -Ec '^- \[ \]' || true)"
 if [ "$checked" -eq 0 ] || [ "$unchecked" -ne 0 ]; then
   fail "Security review checklist incomplete ($checked checked, $unchecked unchecked). Check every item; explain N/A items in the notes."
+fi
+
+# The documentation rule (AGENTS.md, "Every change must"): its item must be
+# there and checked, not deleted from the template. No `grep -q`: it would
+# stop reading early, and printf's SIGPIPE would fail the pipeline.
+if ! printf '%s\n' "$section" | grep -Ei '^- \[x\] .*all the documentation this change affects' >/dev/null; then
+  fail "Check the documentation item ('I updated all the documentation this change affects ...'). Update every doc the change affects; if none, say why in the notes."
 fi
 
 echo "Security review section complete: boundaries [$boundaries], $checked items checked."

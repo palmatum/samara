@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The documentation site's tools (mkdocs.yml). After changing this file,
+# regenerate the pinned, hash-checked requirements.txt with pip-tools:
+#   pip-compile --generate-hashes --strip-extras --no-emit-index-url \
+#     scripts/docs/requirements.in -o scripts/docs/requirements.txt
+mkdocs==1.6.1
+mkdocs-material==9.8.2
+pymdown-extensions==13.1.2
