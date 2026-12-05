@@ -1,0 +1,7 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #f6f6f4; color: #1f1f1f; }
+main { max-width: 40rem; margin: 10vh auto; padding: 2rem; background: #fff; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+h1 { font-size: 1.4rem; margin-top: 0; }
+#rule { font-weight: 600; }
+li strong { display: block; }
+.small { color: #666; font-size: .85rem; margin-bottom: 0; }

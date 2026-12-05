@@ -225,6 +225,11 @@ fn regex(p: &str) -> Result<String, String> {
     if p.chars().any(|c| c.is_control()) {
         return Err("pattern has control characters".into());
     }
+    // The browser refuses them, and they could never match: URLs reach it
+    // in punycode and percent-encoded.
+    if !p.is_ascii() {
+        return Err("pattern must be ASCII: write names in punycode (xn--...) and other characters percent-encoded".into());
+    }
     let ast = regex_syntax::ast::parse::Parser::new()
         .parse(p)
         .map_err(|e| format!("not a regular expression: {e}"))?;
@@ -392,6 +397,12 @@ mod tests {
         assert_eq!(
             ok(r"(?i)^https://(?:www\.)?[^/]+\.example\b"),
             r"(?i)^https://(?:www\.)?[^/]+\.example\b"
+        );
+        let err = one(rule("regex", r"^https://bücher\.example/")).unwrap_err();
+        assert!(err.contains("ASCII"), "{err}");
+        assert_eq!(
+            ok(r"^https://xn--bcher-kva\.example/%C3%A9"),
+            r"^https://xn--bcher-kva\.example/%C3%A9"
         );
         for re2 in [
             r"[a-z&&[^x]]",

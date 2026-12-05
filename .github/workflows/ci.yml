@@ -67,7 +67,8 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   console:
-    # The web console in a real browser, against hostile endpoint data.
+    # The web console and the browser extension in a real browser, against
+    # hostile endpoint data.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -88,3 +89,9 @@ jobs:
           rm -f "$fx"   # stops the fixture even if the script died early
           wait "$fixture" || status=$?
           exit "$status"
+      - name: Extension rule translation
+        if: ${{ !cancelled() }}
+        run: node --test extension/test/*.test.mjs
+      - name: Extension in headless Chrome
+        if: ${{ !cancelled() }}
+        run: node scripts/extension-browser-test.mjs

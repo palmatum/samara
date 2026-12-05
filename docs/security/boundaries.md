@@ -731,6 +731,39 @@ alters its state, or silences it.
   up to 4 MiB (`MAX_BROWSER_FILE`); every other state file stays at 1 MiB.
   A last sync more than a minute in the future (the clock went back) isn't
   "in sync".
+- **The browser extension enforces the URL rules in the browser itself**
+  (`extension/`). It talks only to the native host, never to pages or the
+  network. The rules become `declarativeNetRequest` redirects to its block
+  page for whole pages and frames, so the browser refuses a blocked page
+  before any request goes out. Every other request type to the site
+  (fetch, XHR, sockets, beacons, objects, embeds, subresources) is
+  blocked. When a rule comes into force or is edited (rules are compared
+  by content, not id), service workers and caches are removed for the
+  origins it names and the origins of pages it matched while not in force
+  (noted through `webNavigation`: origins only, at most 200, only pages a
+  rule matches, pruned when rules go); a failed removal is retried. A
+  page that opens although a rule in force matches it was served by a
+  worker: its origin's workers are removed and the tab goes to the block
+  page (a frame served this way stays until reloaded). Domain and prefix
+  rules are translated to expressions that also match a user name, a
+  trailing dot and an explicit default port; a prefix also covers its
+  site's sockets (`ws`/`wss`). Prefix paths also match repeated slashes,
+  and a prefix with a path also blocks every URL on its host with a `%`
+  or `;` in the path (and `%`, `;` or `+` in the query, if it has one), so
+  an encoded or `;`-parameter spelling of the path can't get past it.
+  Expressions are counted against the browser's limit of 1,000: regex
+  rules first (they have no fallback), then compliance rules. The server
+  refuses non-ASCII regular expressions; the extension drops any that
+  still arrive. If the browser refuses the whole rule set, the rules are
+  added one at a time. A rule the browser can't take as an expression falls
+  back to blocking more (a domain match; a prefix's host where the path or
+  one of those characters appears), or is reported if it can't be enforced (a regex over the
+  browser's limits). An unknown condition applies always.
+  The extension fails closed: an unreachable host or a malformed answer
+  means "not compliant", and the last rules received stay in force. An
+  agent reporting policy version 0 never replaces them. The
+  block page sets every string from the agent as text, under a CSP that
+  allows only the extension's own scripts and styles.
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
   `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
   driver, no entitlement, no `unsafe` in the sensors (ETW goes through
@@ -851,7 +884,15 @@ alters its state, or silences it.
   the next posture report is judged, about one posture interval. On Windows
   the files aren't owner-checked yet (below), so any user can fake them.
   Access to a sensitive app should also be gated where the app is: the
-  identity provider asking the server (planned).
+  identity provider asking the server (planned). Until the agent
+  force-installs it, a user can also turn the extension off. Incognito
+  and guest windows aren't covered (a force-installed extension can't be
+  allowed in incognito), so the force-install policy must also turn them
+  off. Other browsers aren't covered at all. A regex rule matches the
+  URL only as written; the docs and console steer admins to domain and
+  prefix rules, which allow for the other forms. A
+  compliance change takes up to about 30 seconds to reach the browser,
+  and pages already open stay open.
 - **Windows: the tray needs users to read the display files.** When the
   SYSTEM/Administrators-only DACL above is added, grant Users read on
   `enrollment.toml`, `status.toml`, `posture.toml` and `browser.toml`
