@@ -17,13 +17,15 @@
 //! counted. XML is read as a stream: no tree, no DTD, and no entity
 //! expansion beyond the five predefined ones and character references.
 //! PDFs are read by `extract/pdf.rs`, within the same limits and its own (see
-//! there). Whatever a limit stops from being read is flagged `truncated`.
+//! there), and Windows metafiles and EMF print spool files by
+//! `extract/emf.rs`. Whatever a limit stops from being read is flagged `truncated`.
 
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
 
 use quick_xml::events::{BytesStart, Event};
 
+mod emf;
 mod pdf;
 
 /// Bounds on extraction.
@@ -66,6 +68,8 @@ pub enum Kind {
     Zip,
     /// A PDF: its pages' text, other strings and embedded files.
     Pdf,
+    /// A Windows metafile, or an EMF print spool file: the text it draws.
+    Emf,
 }
 
 /// Text to scan, and how complete it is.
@@ -136,6 +140,14 @@ impl Extractor {
                 let _ = self.zip(bytes, depth);
             }
             return Kind::Pdf;
+        }
+        if emf::is_emf(bytes) && self.emf(bytes) {
+            // A file that is also a zip: its entries too.
+            if zip_entries(bytes).is_some() && depth < MAX_DEPTH {
+                self.push(b"\n");
+                let _ = self.zip(bytes, depth);
+            }
+            return Kind::Emf;
         }
         if let Some(entries) = zip_entries(bytes) {
             if depth >= MAX_DEPTH {
@@ -215,7 +227,9 @@ impl Extractor {
             }
             drop(entry);
             let lower = name.to_ascii_lowercase();
-            if lower.ends_with(".xml") || lower.ends_with(".rels") {
+            // XPS pages (`.fpage`), as the spooler keeps XPS jobs, hold
+            // their text in attributes.
+            if lower.ends_with(".xml") || lower.ends_with(".rels") || lower.ends_with(".fpage") {
                 self.xml(&buf);
             } else {
                 self.any(&buf, depth + 1);

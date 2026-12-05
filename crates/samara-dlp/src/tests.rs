@@ -450,6 +450,23 @@ fn entries_past_the_limit_are_not_read() {
 }
 
 #[test]
+fn xps_pages_are_read_as_xml() {
+    // An XPS job as the spooler keeps it: the text is in the glyphs'
+    // attributes, entity-encoded, in a part that isn't named .xml.
+    let page = br#"<FixedPage xmlns="x"><Glyphs UnicodeString="SSN&#x20;123-45-6789" /><Glyphs UnicodeString="SSN 234-56-7890"/></FixedPage>"#;
+    let xps = zip(&[
+        ("[Content_Types].xml", b"<Types/>", true),
+        ("Documents/1/Pages/1.fpage", page, true),
+    ]);
+    let x = extract::text(&xps, Limits::default());
+    assert!(
+        has(&x.text, b"SSN 123-45-6789\nSSN 234-56-7890"),
+        "{:?}",
+        String::from_utf8_lossy(&x.text)
+    );
+}
+
+#[test]
 fn archives_are_opened_only_so_deep() {
     let inner = zip(&[("c.txt", b"SSN 123-45-6789 SSN 123-45-6789", true)]);
     let mid = zip(&[("inner.zip", &inner, false)]);

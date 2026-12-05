@@ -1239,6 +1239,19 @@ surveillance store.
   and nothing is fetched: actions, JavaScript and external references are
   never followed. A fixed-seed mutation test checks mangled files never
   panic.
+  **EMF** (`extract/emf.rs`): each metafile is found by its header record
+  wherever it is (a spool file's own records aren't parsed), and its
+  records are walked with every length checked against what is left: a
+  record shorter than 8 bytes, misaligned or past the end ends the page,
+  and the search resumes after it, so each byte is looked at a bounded
+  number of times. Text is copied only from inside its record (characters
+  and advances alike). So that nothing hides by looking like a metafile,
+  everything outside the text records read (other records, bytes between
+  or after pages) is scanned as its runs of printable ASCII, single-byte
+  and UTF-16, and a file that is also a zip has its entries read: the
+  output is at most about twice the input, and stops at the text limit.
+  Nothing in a metafile is drawn or run. XPS pages (`.fpage`) are read as
+  XML, as above.
 - The DLP engine has no I/O and is platform-independent, which makes it easy
   to test and fuzz.
 - **The agent reads users' files with its privileges only where it must**
