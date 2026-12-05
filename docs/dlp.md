@@ -206,11 +206,17 @@ Files are untrusted, so extraction is bounded:
 - XML is read as a stream. No DTD is loaded, and only the five predefined
   entities and character references are expanded;
 - PDF streams inflate (`FlateDecode` only) within the same limits as
-  archive entries. At most 200,000 objects and 1,000,000 values in them are
-  kept, nested at most 32 deep; a font's ToUnicode map holds at most
-  65,536 codes; page trees, form XObjects and parents are followed with a
-  visited set or a depth limit, so a loop ends; and the work of finding
-  objects is linear in the file's size, however it is laid out.
+  archive entries, and uncompressed ones count against them too, each time
+  one is read: a stream listed many times costs as much as many streams.
+  A page's content is at most `max_part` bytes. At most 200,000 objects and
+  1,000,000 values in them are kept, nested at most 32 deep; a font's
+  ToUnicode map holds at most 65,536 codes; page trees, form XObjects and
+  parents are followed with a visited set or a depth limit, so a loop
+  ends; the work of finding objects is linear in the file's size, however
+  it is laid out; and what is done again for each use of a shared object
+  (reading a stream, looking through a dictionary, a CMap range or a run
+  of glyph widths) is at most about four million steps per file, while
+  page resources are looked through once and kept.
 
 When a limit cuts something off, the result says so (`truncated`), as it
 does for an archive nested too deep to open, and for entries it couldn't

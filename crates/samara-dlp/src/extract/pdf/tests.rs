@@ -479,14 +479,18 @@ fn tounicode_maps_are_bounded() {
         1 beginbfrange <00000000> <0000FFFF> <0041> endbfrange\n\
         1 beginbfchar <00000001> <0053> endbfchar";
     let mut font = Font::default();
-    parse_cmap(cmap, &mut font);
+    parse_cmap(cmap, &mut font, &mut { usize::MAX });
     // The range of four billion codes is left out; the one of 65,536 fills
     // the map, so the last code doesn't fit.
     assert_eq!(font.map.len(), MAX_CMAP);
     assert_eq!(font.map[&0], "A");
     assert_eq!(font.map[&1], "B");
     let mut font = Font::default();
-    parse_cmap(b"1 beginbfrange <0000> <00FF> <0041> endbfrange", &mut font);
+    parse_cmap(
+        b"1 beginbfrange <0000> <00FF> <0041> endbfrange",
+        &mut font,
+        &mut { usize::MAX },
+    );
     assert_eq!(font.map.len(), 256);
     assert_eq!(font.map[&1], "B");
 }
@@ -653,4 +657,280 @@ fn objects_inside_stream_data_are_not_objects() {
         false,
     ));
     assert!(found(&pdf(&objects), "us_ssn"));
+}
+
+/// A dictionary body with `n` entries of `val`, keys `/K0`, `/K1`, ...
+fn entries(n: usize, val: &str) -> String {
+    (0..n).map(|i| format!("/K{i} {val} ")).collect()
+}
+
+#[test]
+fn shared_and_repeated_objects_take_bounded_time() {
+    // Each of these does the same work again for every use of one object,
+    // or every repeat of one entry: without a limit or a cache, the work
+    // grows with the product of two sizes.
+    let pages = |n: usize, dict: &str| -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| {
+                obj(
+                    100 + i as u32,
+                    &format!("<< /Type /Page /Parent 2 0 R {dict} >>"),
+                )
+            })
+            .collect()
+    };
+    let mb = b"q Q\n".repeat(1 << 18);
+    // Objects whose /Length points into a comment at the end, each with an
+    // `endstream` of its own just after: every one scanned the comment.
+    let k = 50_000;
+    let head = b"%PDF-1.7\n".len();
+    let one = |i: usize, len: usize| {
+        format!(
+            "{:06} 0 obj<</Length {len:010}>>stream\nendstream endobj\n",
+            i + 1
+        )
+    };
+    let size = one(0, 0).len();
+    let comment = head + k * size;
+    let mut lengths = b"%PDF-1.7\n".to_vec();
+    for i in 0..k {
+        let s = head + i * size + one(i, 0).find("stream\n").unwrap() + 7;
+        lengths.extend_from_slice(one(i, comment - s).as_bytes());
+    }
+    lengths.push(b'%');
+    lengths.extend_from_slice(&b"x".repeat(2 << 20));
+    let fonts = 10_000;
+    let cmap: Vec<u8> = [
+        b"1 begincodespacerange <0000> <FFFF> endcodespacerange\n".to_vec(),
+        [
+            b"100 beginbfrange ".to_vec(),
+            b"<0000> <7FFF> <0041> ".repeat(100),
+            b"endbfrange\n".to_vec(),
+        ]
+        .concat()
+        .repeat(100),
+    ]
+    .concat();
+    let unlimited = Limits {
+        max_inflated: 1 << 40,
+        max_part: 1 << 20,
+        ..Limits::default()
+    };
+    let cases: Vec<(&str, Vec<u8>, Limits)> = vec![
+        (
+            "one page listing a large stream many times",
+            pdf(&[
+                obj(
+                    3,
+                    &format!("<< /Type /Page /Contents [{}] >>", "4 0 R ".repeat(100_000)),
+                ),
+                stream(4, "", &mb, false),
+            ]),
+            unlimited,
+        ),
+        (
+            "many pages drawing one large uncompressed stream",
+            pdf(&[
+                pages(20_000, "/Contents 4 0 R").concat(),
+                stream(4, "", &mb, false),
+            ]),
+            Limits {
+                max_inflated: 8 << 20,
+                ..Limits::default()
+            },
+        ),
+        (
+            "objects followed by a comment holding the rest",
+            [b"%PDF-1.7\n".to_vec(), b"1 0 obj<<>>%".repeat(200_000)].concat(),
+            Limits::default(),
+        ),
+        (
+            "objects in a comment that ends where a stream starts",
+            [
+                b"%PDF-1.7\n".to_vec(),
+                b"1 0 obj<<>>%".repeat(200_000),
+                b"\nstream\nendstream\n".to_vec(),
+            ]
+            .concat(),
+            Limits::default(),
+        ),
+        (
+            "streams followed by a comment holding the rest",
+            [
+                b"%PDF-1.7\n".to_vec(),
+                b"1 0 obj<</Length 0>>stream endstream%".repeat(100_000),
+            ]
+            .concat(),
+            Limits::default(),
+        ),
+        (
+            "stream lengths pointing into a long comment",
+            lengths,
+            Limits::default(),
+        ),
+        (
+            "many pages under one large page tree node",
+            pdf(&[
+                pages(40_000, "").concat(),
+                obj(2, &format!("<< /Type /Pages {} >>", entries(200_000, "1"))),
+            ]),
+            Limits::default(),
+        ),
+        (
+            "many pages sharing large resources",
+            pdf(&[
+                pages(40_000, "/Resources 7 0 R").concat(),
+                obj(
+                    7,
+                    &format!("<< /Font << {} >> >>", entries(200_000, "5 0 R")),
+                ),
+            ]),
+            Limits::default(),
+        ),
+        (
+            "many pages naming one large font dictionary",
+            pdf(&[
+                pages(40_000, "/Resources << /Font 7 0 R >>").concat(),
+                obj(7, &format!("<< {} >>", entries(200_000, "5 0 R"))),
+            ]),
+            Limits::default(),
+        ),
+        (
+            "many pages listing one stream with a large dictionary",
+            pdf(&[
+                pages(40_000, "/Contents 4 0 R").concat(),
+                stream(4, &entries(200_000, "1"), b"", false),
+            ]),
+            Limits::default(),
+        ),
+        (
+            "many pages listing one long array of missing streams",
+            pdf(&[
+                pages(30_000, "/Contents 6 0 R").concat(),
+                obj(6, &format!("[{}]", "9 0 R ".repeat(200_000))),
+            ]),
+            Limits::default(),
+        ),
+        (
+            "an image with a large dictionary drawn many times",
+            pdf(&[
+                obj(
+                    3,
+                    "<< /Type /Page /Resources << /XObject << /X0 8 0 R >> >> /Contents 4 0 R >>",
+                ),
+                stream(4, "", &b"/X0 Do\n".repeat(1 << 18), true),
+                obj(
+                    8,
+                    &format!("<< /Subtype /Image {} >>", entries(200_000, "1")),
+                ),
+            ]),
+            Limits::default(),
+        ),
+        (
+            "a large font dictionary and many font changes",
+            pdf(&[
+                obj(
+                    3,
+                    &format!(
+                        "<< /Type /Page /Resources << /Font << /F0 5 0 R {} >> >> /Contents 4 0 R >>",
+                        entries(200_000, "5 0 R")
+                    ),
+                ),
+                stream(4, "", &b"/F0 1 Tf\n".repeat(1 << 18), true),
+                obj(5, HELVETICA),
+            ]),
+            Limits::default(),
+        ),
+        (
+            "a font's widths, one run repeated",
+            pdf(&one_page(
+                b"BT /F1 1 Tf (x) Tj ET",
+                &format!(
+                    "<< /Type /Font /Subtype /Type0 /DescendantFonts [<< /W [{}] >>] >>",
+                    "0 30000 500 ".repeat(100_000)
+                ),
+                true,
+            )),
+            Limits::default(),
+        ),
+        (
+            "many fonts sharing a long widths array",
+            pdf(&[
+                obj(
+                    3,
+                    &format!(
+                        "<< /Type /Page /Resources << /Font << {} >> >> /Contents 4 0 R >>",
+                        (0..fonts)
+                            .map(|i| format!("/F{i} {} 0 R ", 1000 + i))
+                            .collect::<String>()
+                    ),
+                ),
+                stream(
+                    4,
+                    "",
+                    (0..fonts)
+                        .map(|i| format!("/F{i} 1 Tf\n"))
+                        .collect::<String>()
+                        .as_bytes(),
+                    true,
+                ),
+                (0..fonts)
+                    .map(|i| {
+                        obj(
+                            1000 + i as u32,
+                            "<< /Type /Font /Subtype /Type0 /DescendantFonts [9 0 R] >>",
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .concat(),
+                obj(9, &format!("<< /W [0 [{}]] >>", "1 ".repeat(65_536))),
+            ]),
+            Limits::default(),
+        ),
+        (
+            "a ToUnicode map, one range repeated",
+            pdf(&[
+                one_page(
+                    b"BT /F1 1 Tf <0041> Tj ET",
+                    "<< /Type /Font /Subtype /Type0 /ToUnicode 6 0 R >>",
+                    true,
+                )
+                .concat(),
+                stream(6, "", &cmap, true),
+            ]),
+            Limits::default(),
+        ),
+    ];
+    for (what, doc, limits) in cases {
+        let t = std::time::Instant::now();
+        let _ = extract::text(&doc, limits);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "{what}: {:?}",
+            t.elapsed()
+        );
+        eprintln!("{what}: {:?}", t.elapsed());
+    }
+}
+
+#[test]
+fn repeated_cmap_ranges_stop_when_the_work_is_spent() {
+    let cmap = b"2 beginbfrange <0000> <00FF> <0041> <0000> <00FF> <0041> endbfrange\n\
+        1 beginbfchar <0001> <0053> endbfchar";
+    let mut font = Font::default();
+    let mut work = 300;
+    parse_cmap(cmap, &mut font, &mut work);
+    assert_eq!(work, 0);
+    // The first range, then 44 codes of the second; the char is left out.
+    assert_eq!(font.map.len(), 256);
+    assert_eq!(font.map[&1], "B");
+    // Single codes are charged too.
+    let mut font = Font::default();
+    let mut work = 1;
+    parse_cmap(
+        b"2 beginbfchar <0001> <0053> <0002> <0054> endbfchar",
+        &mut font,
+        &mut work,
+    );
+    assert_eq!(font.map.len(), 1);
 }

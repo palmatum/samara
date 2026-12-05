@@ -9,11 +9,17 @@
 //!   what it has; at most [`MAX_OBJECTS`] are kept, and all of them
 //!   together hold at most [`MAX_NODES`] values, nested at most
 //!   [`MAX_NESTING`] deep;
+//! - finding them is linear in the file's size, whatever the layout:
+//!   everything scanned is charged to a budget;
 //! - streams are inflated (`FlateDecode` only) within the extractor's
-//!   part and total limits, the same as archive entries;
+//!   part and total limits, the same as archive entries, and uncompressed
+//!   ones are charged to the same limits on every read;
 //! - page trees, form XObjects and embedded files are followed with a
 //!   visited set and a depth limit, so a loop ends;
-//! - a font's ToUnicode map holds at most [`MAX_CMAP`] codes.
+//! - a font's ToUnicode map holds at most [`MAX_CMAP`] codes;
+//! - a file can name one object any number of times: page resources are
+//!   resolved once and kept, and whatever is redone per use comes out of
+//!   [`MAX_WORK`].
 //!
 //! Out comes each page's text, in page order (from the text-showing
 //! operators, decoded with the font's ToUnicode map where it has one), then
@@ -24,6 +30,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::rc::Rc;
 
 use super::{Extractor, MAX_DEPTH};
 
@@ -41,6 +48,11 @@ const MAX_FORM_DEPTH: u32 = 8;
 const OPERAND_NODES: usize = 65_536;
 /// `/Parent` links followed to find a page's resources.
 const MAX_PARENTS: u32 = 64;
+/// Steps for everything done again for each use of a shared object (a
+/// stream read, a dictionary looked through, a CMap range or a run of
+/// widths filled in), across the whole file: a hostile file can list one
+/// object any number of times.
+const MAX_WORK: usize = 1 << 22;
 
 /// Whether `bytes` is a PDF: `%PDF-` in its first kilobyte.
 pub(super) fn is_pdf(bytes: &[u8]) -> bool {
@@ -432,8 +444,12 @@ impl<'a> Doc<'a> {
             let Some((obj, mut end)) = doc.parse_at(bytes, o + 3) else {
                 break;
             };
+            // Scanning past the value is charged too: whitespace, comments
+            // and stream data can be what objects found inside others
+            // have after them.
             let mut lx = Lexer::new(bytes, end, 0);
             lx.skip_space();
+            doc.work = doc.work.saturating_sub(lx.pos - end);
             let mut stream = None;
             if bytes[lx.pos..].starts_with(b"stream") {
                 let mut s = lx.pos + 6;
@@ -443,14 +459,19 @@ impl<'a> Doc<'a> {
                 if bytes.get(s) == Some(&b'\n') {
                     s += 1;
                 }
-                let e = stream_end(bytes, s, obj.get(b"Length").and_then(Obj::int));
+                let (e, scanned) = stream_end(bytes, s, obj.get(b"Length").and_then(Obj::int));
                 stream = Some((s, e));
-                end = find(bytes, b"endstream", e).map_or(e, |p| p + 9);
+                let after = find(bytes, b"endstream", e);
+                end = after.map_or(e, |p| p + 9);
+                doc.work = doc
+                    .work
+                    .saturating_sub(scanned + after.unwrap_or(bytes.len()) - e);
                 // Nothing in a stream's data is an object of the file.
                 at = at.max(e);
             }
             let mut lx = Lexer::new(bytes, end, 0);
             lx.skip_space();
+            doc.work = doc.work.saturating_sub(lx.pos - end);
             if bytes[lx.pos..].starts_with(b"endobj") {
                 end = lx.pos + 6;
             }
@@ -555,8 +576,10 @@ fn object_header(b: &[u8], o: usize) -> Option<(u32, usize)> {
 }
 
 /// Where a stream's data ends: by its `/Length` if `endstream` follows it
-/// there, otherwise at the next `endstream` (or the end of the file).
-fn stream_end(b: &[u8], start: usize, length: Option<i64>) -> usize {
+/// there, otherwise at the next `endstream` (or the end of the file). And
+/// how many bytes were scanned to find out.
+fn stream_end(b: &[u8], start: usize, length: Option<i64>) -> (usize, usize) {
+    let mut scanned = 0;
     if let Some(len) = length.and_then(|l| usize::try_from(l).ok())
         && let Some(e) = start.checked_add(len)
         && e <= b.len()
@@ -564,10 +587,11 @@ fn stream_end(b: &[u8], start: usize, length: Option<i64>) -> usize {
         let mut lx = Lexer::new(b, e, 0);
         lx.skip_space();
         if b[lx.pos..].starts_with(b"endstream") {
-            return e;
+            return (e, lx.pos - e);
         }
+        scanned = lx.pos - e;
     }
-    match find(b, b"endstream", start) {
+    let e = match find(b, b"endstream", start) {
         Some(mut e) => {
             // The end-of-line before `endstream` isn't data.
             if e > start && b[e - 1] == b'\n' {
@@ -579,7 +603,8 @@ fn stream_end(b: &[u8], start: usize, length: Option<i64>) -> usize {
             e
         }
         None => b.len(),
-    }
+    };
+    (e, scanned + (e - start))
 }
 
 /// Where text is being drawn, to tell words and lines apart: a PDF
@@ -772,7 +797,7 @@ fn text_string(s: &[u8], out: &mut Vec<u8>) {
 
 /// A ToUnicode CMap: its code space and code-to-text map, within
 /// [`MAX_CMAP`] codes.
-fn parse_cmap(data: &[u8], font: &mut Font) {
+fn parse_cmap(data: &[u8], font: &mut Font, work: &mut usize) {
     let mut lx = Lexer::new(data, 0, MAX_CMAP * 4);
     let mut prev: Vec<Obj> = vec![];
     let utf16 = |s: &[u8]| {
@@ -802,7 +827,9 @@ fn parse_cmap(data: &[u8], font: &mut Font) {
                     if let [Obj::Str(src), Obj::Str(dst)] = p
                         && let Some(c) = code(src)
                         && font.map.len() < MAX_CMAP
+                        && *work > 0
                     {
+                        *work -= 1;
                         font.map.insert(c, utf16(dst));
                     }
                 }
@@ -820,6 +847,11 @@ fn parse_cmap(data: &[u8], font: &mut Font) {
                         continue;
                     }
                     for (i, c) in (lo..=hi).enumerate() {
+                        // Ranges can repeat, writing over the same codes.
+                        if *work == 0 {
+                            break;
+                        }
+                        *work -= 1;
                         let t = match &p[2] {
                             Obj::Str(d) if d.len() >= 2 => {
                                 // The last unit counts up through the range.
@@ -875,6 +907,10 @@ impl Extractor {
             fonts: HashMap::new(),
             forms: HashSet::new(),
             depth,
+            work: MAX_WORK,
+            res_of: HashMap::new(),
+            res: HashMap::new(),
+            names: HashMap::new(),
         };
         pdf.objstms();
         pdf.pages();
@@ -885,12 +921,156 @@ impl Extractor {
     }
 }
 
+/// A font's glyph widths: `/FirstChar` and `/Widths` for a simple font,
+/// the descendant's `/W` and `/DW` for a composite one. The font is read
+/// once, but what it refers to may be shared by many: each step is
+/// charged to `work`.
+fn widths(doc: &Doc, fo: &Obj, f: &mut Font, work: &mut usize) {
+    let mut charge = |n: usize| {
+        let ok = *work >= n;
+        *work = work.saturating_sub(n);
+        ok
+    };
+    fn arr<'o>(doc: &'o Doc, o: Option<&'o Obj>) -> &'o [Obj] {
+        match o.and_then(|o| doc.get(o)) {
+            Some(Obj::Arr(a)) => a,
+            _ => &[],
+        }
+    }
+    if f.composite {
+        let Some(d) = arr(doc, fo.get(b"DescendantFonts"))
+            .first()
+            .and_then(|d| doc.get(d))
+        else {
+            return;
+        };
+        if !charge(dict_len(d)) {
+            return;
+        }
+        f.default_width = Some(d.get(b"DW").and_then(Obj::num).unwrap_or(1000.0));
+        let w = arr(doc, d.get(b"W"));
+        let mut i = 0;
+        while i + 1 < w.len() && f.widths.len() < MAX_CMAP {
+            let Some(first) = w[i].int().and_then(|c| u32::try_from(c).ok()) else {
+                break;
+            };
+            match doc.get(&w[i + 1]) {
+                // c [w1 w2 ...]
+                Some(Obj::Arr(ws)) => {
+                    let n = ws.len().min(MAX_CMAP - f.widths.len());
+                    if !charge(n + 1) {
+                        return;
+                    }
+                    for (k, v) in ws[..n].iter().enumerate() {
+                        if let Some(v) = v.num() {
+                            f.widths.insert(first.saturating_add(k as u32), v);
+                        }
+                    }
+                    i += 2;
+                }
+                // first last w
+                Some(last) => {
+                    let (Some(last), Some(v)) = (
+                        last.int().and_then(|c| u32::try_from(c).ok()),
+                        w.get(i + 2).and_then(Obj::num),
+                    ) else {
+                        break;
+                    };
+                    if last >= first && ((last - first) as usize) < MAX_CMAP - f.widths.len() {
+                        // Runs can repeat, writing over the same codes.
+                        if !charge((last - first) as usize + 1) {
+                            return;
+                        }
+                        for c in first..=last {
+                            f.widths.insert(c, v);
+                        }
+                    } else if !charge(1) {
+                        return;
+                    }
+                    i += 3;
+                }
+                None => break,
+            }
+        }
+    } else {
+        let first = fo
+            .get(b"FirstChar")
+            .and_then(Obj::int)
+            .and_then(|c| u32::try_from(c).ok())
+            .unwrap_or(0);
+        if !charge(256) {
+            return;
+        }
+        for (k, v) in arr(doc, fo.get(b"Widths")).iter().enumerate().take(256) {
+            if let Some(v) = v.num() {
+                f.widths.insert(first.saturating_add(k as u32), v);
+            }
+        }
+        if let Some(d) = fo.get(b"FontDescriptor").and_then(|d| doc.get(d))
+            && charge(dict_len(d))
+            && let Some(m) = d.get(b"MissingWidth").and_then(Obj::num)
+        {
+            f.default_width = Some(m);
+        }
+    }
+}
+
 struct Pdf<'x, 'a> {
     x: &'x mut Extractor,
     doc: Doc<'a>,
     fonts: HashMap<u32, Font>,
+    /// Form XObjects tried, read or not.
     forms: HashSet<u32>,
     depth: u32,
+    /// See [`MAX_WORK`].
+    work: usize,
+    /// For a page (or a page tree node), whose resources it uses: see
+    /// [`Pdf::res_key`].
+    res_of: HashMap<u32, Option<u64>>,
+    /// Resources by key, each looked through once.
+    res: HashMap<u64, Rc<Res>>,
+    /// Font and XObject dictionaries by object number, for resources that
+    /// share them.
+    names: HashMap<u32, Rc<HashMap<Vec<u8>, u32>>>,
+}
+
+/// The fonts and XObjects a content stream can name.
+#[derive(Default)]
+struct Res {
+    fonts: Rc<HashMap<Vec<u8>, u32>>,
+    xobjects: Rc<HashMap<Vec<u8>, u32>>,
+}
+
+/// A dictionary's names for the objects it refers to (the last of a name
+/// counts, as in [`Obj::get`]).
+fn name_map(o: &Obj) -> HashMap<Vec<u8>, u32> {
+    let mut m = HashMap::new();
+    if let Obj::Dict(d) = o {
+        for (k, v) in d {
+            match v {
+                Obj::Ref(r) => m.insert(k.clone(), *r),
+                _ => m.remove(k),
+            };
+        }
+    }
+    m
+}
+
+/// How many entries a dictionary has: the cost of looking through it.
+fn dict_len(o: &Obj) -> usize {
+    match o {
+        Obj::Dict(d) => d.len(),
+        _ => 0,
+    }
+}
+
+/// A key for the resources an object's `/Resources` names: the referred
+/// object's number, or the object's own when they are written in it.
+fn res_key(holder: u32, r: &Obj) -> u64 {
+    match r {
+        Obj::Ref(r) => u64::from(*r) | 1 << 32,
+        _ => u64::from(holder),
+    }
 }
 
 impl Pdf<'_, '_> {
@@ -899,6 +1079,15 @@ impl Pdf<'_, '_> {
     fn data(&mut self, num: u32, count: bool) -> Option<Vec<u8>> {
         let e = self.doc.objects.get(&num)?;
         let (s, end) = e.stream?;
+        // Every read is charged: one stream can be listed any number of
+        // times, by pages, fonts and forms.
+        let cost = 1 + dict_len(&e.obj);
+        if self.work < cost {
+            self.work = 0;
+            self.x.truncated = true;
+            return None;
+        }
+        self.work -= cost;
         let raw = self.doc.bytes.get(s..end.max(s))?;
         let filters: Vec<&[u8]> = match e.obj.get(b"Filter") {
             None => vec![],
@@ -917,11 +1106,18 @@ impl Pdf<'_, '_> {
         };
         match filters.as_slice() {
             [] => {
-                let cap = self.x.limits.max_part;
+                // As much as an inflated one: it is copied out just the same.
+                let budget = self.x.limits.max_inflated.saturating_sub(self.x.inflated);
+                let cap = self.x.limits.max_part.min(budget);
                 if raw.len() > cap {
                     self.x.truncated = true;
                 }
-                Some(raw[..raw.len().min(cap)].to_vec())
+                if cap == 0 {
+                    return None;
+                }
+                let n = raw.len().min(cap);
+                self.x.inflated += n;
+                Some(raw[..n].to_vec())
             }
             [f] if (*f == b"FlateDecode" || *f == b"Fl") && predictor <= 1 => {
                 let budget = self.x.limits.max_inflated.saturating_sub(self.x.inflated);
@@ -1088,24 +1284,90 @@ impl Pdf<'_, '_> {
         }
     }
 
-    /// A page's resources, inherited through `/Parent` if it has none.
-    fn resources(&self, n: u32) -> Option<Obj> {
+    /// The key of a page's resources, inherited through `/Parent` if it
+    /// has none. Remembered for every node passed, so a page tree node
+    /// with many pages under it is looked through once.
+    fn res_key(&mut self, n: u32) -> Option<u64> {
+        let mut chain = vec![];
         let mut at = n;
-        for _ in 0..MAX_PARENTS {
-            let e = self.doc.objects.get(&at)?;
+        let found = loop {
+            if let Some(&k) = self.res_of.get(&at) {
+                break k;
+            }
+            if chain.len() >= MAX_PARENTS as usize {
+                break None;
+            }
+            chain.push(at);
+            let Some(e) = self.doc.objects.get(&at) else {
+                break None;
+            };
             if let Some(r) = e.obj.get(b"Resources") {
-                return self.doc.get(r).cloned();
+                break Some(res_key(at, r));
             }
             match e.obj.get(b"Parent") {
                 Some(Obj::Ref(p)) => at = *p,
-                _ => return None,
+                _ => break None,
             }
+        };
+        for c in chain {
+            self.res_of.insert(c, found);
         }
-        None
+        found
+    }
+
+    /// The resources for a key, looked through once.
+    fn res(&mut self, key: Option<u64>) -> Rc<Res> {
+        let Some(key) = key else {
+            return Rc::default();
+        };
+        if let Some(r) = self.res.get(&key) {
+            return r.clone();
+        }
+        let holder = (key & 0xFFFF_FFFF) as u32;
+        let dict = match self.doc.objects.get(&holder).map(|e| &e.obj) {
+            Some(o) if key >> 32 == 0 => o.get(b"Resources").and_then(|r| self.doc.get(r)),
+            o => o,
+        };
+        let mut names = |which: &[u8]| match dict.and_then(|d| d.get(which)) {
+            Some(Obj::Ref(r)) => self
+                .names
+                .entry(*r)
+                .or_insert_with(|| {
+                    Rc::new(
+                        self.doc
+                            .objects
+                            .get(r)
+                            .map_or_else(HashMap::new, |e| name_map(&e.obj)),
+                    )
+                })
+                .clone(),
+            Some(o) => Rc::new(name_map(o)),
+            None => Rc::default(),
+        };
+        let r = Rc::new(Res {
+            fonts: names(b"Font"),
+            xobjects: names(b"XObject"),
+        });
+        self.res.insert(key, r.clone());
+        r
     }
 
     fn page(&mut self, n: u32) {
-        let res = self.resources(n).unwrap_or(Obj::Null);
+        let key = self.res_key(n);
+        let res = self.res(key);
+        // Each listed stream is charged, read or not.
+        let work = &mut self.work;
+        let mut refs = |a: &[Obj]| {
+            let n = a.len().min(*work);
+            *work -= n;
+            a[..n]
+                .iter()
+                .filter_map(|o| match o {
+                    Obj::Ref(r) => Some(*r),
+                    _ => None,
+                })
+                .collect::<Vec<u32>>()
+        };
         let contents: Vec<u32> = match self
             .doc
             .objects
@@ -1114,27 +1376,19 @@ impl Pdf<'_, '_> {
         {
             Some(Obj::Ref(c)) => match self.doc.objects.get(c).map(|e| &e.obj) {
                 // A reference to an array of streams.
-                Some(Obj::Arr(a)) => a
-                    .iter()
-                    .filter_map(|o| match o {
-                        Obj::Ref(r) => Some(*r),
-                        _ => None,
-                    })
-                    .collect(),
+                Some(Obj::Arr(a)) => refs(a),
                 _ => vec![*c],
             },
-            Some(Obj::Arr(a)) => a
-                .iter()
-                .filter_map(|o| match o {
-                    Obj::Ref(r) => Some(*r),
-                    _ => None,
-                })
-                .collect(),
+            Some(Obj::Arr(a)) => refs(a),
             _ => vec![],
         };
         // A page's content may be split across streams at any token.
         let mut data = vec![];
         for c in contents {
+            if data.len() >= self.x.limits.max_part {
+                self.x.truncated = true;
+                break;
+            }
             if let Some(d) = self.data(c, true) {
                 data.extend_from_slice(&d);
                 data.push(b'\n');
@@ -1144,101 +1398,48 @@ impl Pdf<'_, '_> {
         self.x.push(b"\n");
     }
 
-    fn font(&mut self, res: &Obj, name: &[u8]) -> Option<u32> {
-        let fonts = self.doc.get(res.get(b"Font")?)?;
-        let Obj::Ref(r) = fonts.get(name)? else {
-            return None;
-        };
-        let r = *r;
+    fn font(&mut self, res: &Res, name: &[u8]) -> Option<u32> {
+        let r = *res.fonts.get(name)?;
         if !self.fonts.contains_key(&r) {
             let mut f = Font::default();
-            if let Some(fo) = self.doc.objects.get(&r).map(|e| e.obj.clone()) {
+            let mut tu = None;
+            if let Some(fo) = self.doc.objects.get(&r).map(|e| &e.obj) {
                 f.composite = fo.get(b"Subtype").and_then(Obj::name) == Some(b"Type0");
-                f.mac_roman = matches!(fo.get(b"Encoding"), Some(Obj::Name(e)) if e == b"MacRomanEncoding")
-                    || matches!(fo.get(b"Encoding").and_then(|e| self.doc.get(e)).and_then(|e| e.get(b"BaseEncoding")), Some(Obj::Name(e)) if e == b"MacRomanEncoding");
-                if let Some(Obj::Ref(tu)) = fo.get(b"ToUnicode")
-                    && let Some(d) = self.data(*tu, false)
-                {
-                    parse_cmap(&d, &mut f);
+                let mac =
+                    |e: Option<&Obj>| matches!(e, Some(Obj::Name(e)) if e == b"MacRomanEncoding");
+                f.mac_roman = match fo.get(b"Encoding") {
+                    Some(Obj::Ref(e)) => {
+                        // Possibly shared by every font.
+                        let e = self.doc.objects.get(e).map(|e| &e.obj);
+                        self.work = self.work.saturating_sub(e.map_or(0, dict_len));
+                        mac(e.and_then(|e| e.get(b"BaseEncoding")))
+                    }
+                    e @ Some(Obj::Name(_)) => mac(e),
+                    Some(e) => mac(e.get(b"BaseEncoding")),
+                    None => false,
+                };
+                if let Some(Obj::Ref(t)) = fo.get(b"ToUnicode") {
+                    tu = Some(*t);
                 }
-                self.widths(&fo, &mut f);
+            }
+            if let Some(tu) = tu
+                && let Some(d) = self.data(tu, false)
+            {
+                parse_cmap(&d, &mut f, &mut self.work);
+            }
+            if let Some(fo) = self.doc.objects.get(&r).map(|e| &e.obj) {
+                widths(&self.doc, fo, &mut f, &mut self.work);
+            }
+            if self.work == 0 {
+                self.x.truncated = true;
             }
             self.fonts.insert(r, f);
         }
         Some(r)
     }
 
-    /// A font's glyph widths: `/FirstChar` and `/Widths` for a simple
-    /// font, the descendant's `/W` and `/DW` for a composite one.
-    fn widths(&self, fo: &Obj, f: &mut Font) {
-        let arr = |o: Option<&Obj>| match o.and_then(|o| self.doc.get(o)) {
-            Some(Obj::Arr(a)) => a.clone(),
-            _ => vec![],
-        };
-        if f.composite {
-            let Some(d) = arr(fo.get(b"DescendantFonts"))
-                .first()
-                .and_then(|d| self.doc.get(d))
-                .cloned()
-            else {
-                return;
-            };
-            f.default_width = Some(d.get(b"DW").and_then(Obj::num).unwrap_or(1000.0));
-            let w = arr(d.get(b"W"));
-            let mut i = 0;
-            while i + 1 < w.len() && f.widths.len() < MAX_CMAP {
-                let Some(first) = w[i].int().and_then(|c| u32::try_from(c).ok()) else {
-                    break;
-                };
-                match self.doc.get(&w[i + 1]) {
-                    // c [w1 w2 ...]
-                    Some(Obj::Arr(ws)) => {
-                        for (k, v) in ws.iter().enumerate().take(MAX_CMAP - f.widths.len()) {
-                            if let Some(v) = v.num() {
-                                f.widths.insert(first.saturating_add(k as u32), v);
-                            }
-                        }
-                        i += 2;
-                    }
-                    // first last w
-                    Some(last) => {
-                        let (Some(last), Some(v)) = (
-                            last.int().and_then(|c| u32::try_from(c).ok()),
-                            w.get(i + 2).and_then(Obj::num),
-                        ) else {
-                            break;
-                        };
-                        if last >= first && ((last - first) as usize) < MAX_CMAP - f.widths.len() {
-                            for c in first..=last {
-                                f.widths.insert(c, v);
-                            }
-                        }
-                        i += 3;
-                    }
-                    None => break,
-                }
-            }
-        } else {
-            let first = fo
-                .get(b"FirstChar")
-                .and_then(Obj::int)
-                .and_then(|c| u32::try_from(c).ok())
-                .unwrap_or(0);
-            for (k, v) in arr(fo.get(b"Widths")).iter().enumerate().take(256) {
-                if let Some(v) = v.num() {
-                    f.widths.insert(first.saturating_add(k as u32), v);
-                }
-            }
-            if let Some(d) = fo.get(b"FontDescriptor").and_then(|d| self.doc.get(d))
-                && let Some(m) = d.get(b"MissingWidth").and_then(Obj::num)
-            {
-                f.default_width = Some(m);
-            }
-        }
-    }
-
     /// The text of a content stream.
-    fn content(&mut self, data: &[u8], res: &Obj, form_depth: u32) {
+    fn content(&mut self, data: &[u8], res: &Res, form_depth: u32) {
         let mut out: Vec<u8> = vec![];
         let mut lx = Lexer::new(data, 0, 0);
         let mut operands: Vec<Obj> = vec![];
@@ -1370,29 +1571,31 @@ impl Pdf<'_, '_> {
     }
 
     /// A form XObject the content draws, read once per file.
-    fn form(&mut self, res: &Obj, name: &[u8], form_depth: u32) {
-        let Some(xo) = res.get(b"XObject").and_then(|x| self.doc.get(x)) else {
+    fn form(&mut self, res: &Res, name: &[u8], form_depth: u32) {
+        let Some(&r) = res.xobjects.get(name) else {
             return;
         };
-        let Some(Obj::Ref(r)) = xo.get(name) else {
+        // Tried once: drawn again, it isn't looked through again.
+        if !self.forms.insert(r) {
             return;
-        };
-        let r = *r;
+        }
         let Some(e) = self.doc.objects.get(&r) else {
             return;
         };
-        if e.obj.get(b"Subtype").and_then(Obj::name) != Some(b"Form") || !self.forms.insert(r) {
+        if e.obj.get(b"Subtype").and_then(Obj::name) != Some(b"Form") {
             return;
         }
-        let own = e
-            .obj
-            .get(b"Resources")
-            .and_then(|o| self.doc.get(o))
-            .cloned();
+        let own = e.obj.get(b"Resources").map(|o| res_key(r, o));
         let Some(data) = self.data(r, true) else {
             return;
         };
-        self.content(&data, own.as_ref().unwrap_or(res), form_depth);
+        match own {
+            Some(k) => {
+                let own = self.res(Some(k));
+                self.content(&data, &own, form_depth);
+            }
+            None => self.content(&data, res, form_depth),
+        }
         self.x.push(b"\n");
     }
 
