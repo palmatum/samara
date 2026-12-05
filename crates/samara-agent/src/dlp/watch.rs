@@ -18,7 +18,7 @@
 //! finding with no matches and `unscanned` set, and the server alerts on
 //! it, so a copy can't be hidden by flooding the volume unnoticed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -230,6 +230,10 @@ pub(super) async fn run_with(
     let mut watchers: HashMap<PathBuf, Watched> = HashMap::new();
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
     let mut held: HashMap<PathBuf, Held> = HashMap::new();
+    // Holds being opened, off this loop: an open can be made to wait (an
+    // oplock on a file the user planted), and nothing else may wait on it.
+    let mut holding: HashSet<PathBuf> = HashSet::new();
+    let (opened, mut holds) = mpsc::channel::<(PathBuf, Option<Held>)>(MAX_HOLDING);
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut next_discover = Instant::now();
@@ -241,21 +245,34 @@ pub(super) async fn run_with(
                 let missed = owner(&watchers, &p).map(|w| w.missed.clone());
                 // A Windows print job is opened at once: it may be gone by
                 // the time it is quiet.
-                if let Some(root) = root
-                    && root.spool == Spool::Windows
-                    && !held.contains_key(&p)
-                    && held.len() < MAX_HELD
-                    && !ignored(&root, &p)
-                {
-                    let at = p.clone();
-                    if let Ok(Some(h)) = tokio::task::spawn_blocking(move || hold(&root, &at)).await {
-                        held.insert(p.clone(), h);
+                let hold_it = root.as_ref().is_some_and(|root| {
+                    root.spool == Spool::Windows
+                        && !held.contains_key(&p)
+                        && !holding.contains(&p)
+                        && held.len() + holding.len() < MAX_HELD
+                        && holding.len() < MAX_HOLDING
+                        && !ignored(root, &p)
+                });
+                if !queue_file(&mut pending, p.clone(), Instant::now(), max_pending) {
+                    if let Some(missed) = missed {
+                        missed.fetch_add(1, Ordering::Relaxed);
                     }
+                } else if hold_it && let Some(root) = root {
+                    holding.insert(p.clone());
+                    let opened = opened.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let h = hold(&root, &p);
+                        let _ = opened.blocking_send((p, h));
+                    });
                 }
-                if !queue_file(&mut pending, p, Instant::now(), max_pending)
-                    && let Some(missed) = missed
+            }
+            Some((p, h)) = holds.recv() => {
+                holding.remove(&p);
+                // Kept only while the file still waits to be scanned.
+                if let Some(h) = h
+                    && pending.contains_key(&p)
                 {
-                    missed.fetch_add(1, Ordering::Relaxed);
+                    held.insert(p, h);
                 }
             }
             changed = scanner.changed() => {
@@ -301,6 +318,8 @@ pub(super) async fn run_with(
                         }
                     }
                 }
+                // Every file held open is one waiting to be scanned.
+                held.retain(|p, _| pending.contains_key(p));
                 let due: Vec<PathBuf> = pending
                     .iter()
                     .filter(|(p, t)| {
@@ -384,6 +403,8 @@ struct Held {
 
 /// Spool files held open at once, at most.
 const MAX_HELD: usize = 256;
+/// Spool files being opened at once, at most.
+const MAX_HOLDING: usize = 8;
 
 /// Open a spool file as soon as it is written (see [`Held`]).
 fn hold(root: &Root, path: &Path) -> Option<Held> {

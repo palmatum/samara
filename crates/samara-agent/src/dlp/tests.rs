@@ -751,6 +751,180 @@ async fn windows_print_jobs_are_held_from_the_first_write_and_named_from_their_s
     std::fs::remove_dir_all(&elsewhere).unwrap();
 }
 
+/// Spool files written while too many files already wait aren't held open
+/// either: held for nothing, they'd fill the files held for good, and no
+/// job would be held again.
+#[tokio::test(flavor = "multi_thread")]
+async fn spool_files_that_overflow_are_not_held_for_good() {
+    use super::print::tests::shadow;
+    let spool = canon(&tmp("winspool-flood"));
+    let (sink, mut rx) = crate::collectors::queue(1000);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    const LIMIT: usize = 20;
+    let task = tokio::spawn(super::watch::run_with(
+        sink,
+        scanner_rx,
+        Fixed::new(vec![Root {
+            quiet: Duration::from_secs(4),
+            spool: Spool::Windows,
+            ..Root::at(spool.clone(), PRINT)
+        }])
+        .0,
+        LIMIT,
+    ));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Far more spool files than wait to be scanned, or than are held, each
+    // given time to be opened, and all before the first is quiet.
+    // First what fills the files waiting: anything (here, names in the
+    // spool that are never scanned, which wait all the same).
+    let start = tokio::time::Instant::now();
+    for i in 0..LIMIT {
+        std::fs::write(spool.join(format!("{i}.TMP")), b"x").unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for i in 0..400 {
+        std::fs::write(spool.join(format!("{i}.SPL")), b"x").unwrap();
+        // Batches smaller than the opens at once, so each is opened.
+        if i % 4 == 3 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "too slow to overflow"
+    );
+    // Once they have been handled, a job printed and deleted at once is
+    // still held, and reported.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    std::fs::write(
+        spool.join("FP00001.SHD"),
+        shadow("alice", "Payroll", "Office"),
+    )
+    .unwrap();
+    std::fs::write(spool.join("FP00001.SPL"), format!("{}\n{}", ssn(1), ssn(2))).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_file(spool.join("FP00001.SPL")).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let v = loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let v = next_finding(&mut rx, left)
+            .await
+            .expect("a finding for the job printed after the flood");
+        if !v.matches.is_empty() {
+            break v;
+        }
+    };
+    assert_eq!(v.resource, "\"Payroll\" printed to Office");
+    task.abort();
+    std::fs::remove_dir_all(&spool).unwrap();
+}
+
+/// A file a user planted in the spool can be made to hold up whoever opens
+/// it (an oplock, broken only when its owner lets go): while it does, other
+/// jobs are still held, and reported. Windows only (CI).
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_held_up_by_an_oplock_holds_up_no_other_job() {
+    use super::print::tests::shadow;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_IO_PENDING, GetLastError, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, WriteFile,
+    };
+    use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Ioctl::FSCTL_REQUEST_BATCH_OPLOCK;
+
+    let spool = canon(&tmp("winspool-oplock"));
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let (fixed, _) = Fixed::new(vec![Root {
+        quiet: Duration::from_secs(6),
+        spool: Spool::Windows,
+        ..Root::at(spool.clone(), PRINT)
+    }]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // A planted spool file under a batch oplock, then written, so the agent
+    // opens it and waits.
+    let wide: Vec<u16> = spool
+        .join("FP00007.SPL")
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    // SAFETY: plain Win32 calls on a handle owned here; the OVERLAPPEDs are
+    // leaked, so they outlive any I/O the kernel completes into them.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(h, INVALID_HANDLE_VALUE);
+    let oplock: &mut OVERLAPPED = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_REQUEST_BATCH_OPLOCK,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            oplock,
+        )
+    };
+    assert!(
+        ok == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING,
+        "no oplock"
+    );
+    let write: &mut OVERLAPPED = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
+    let mut n = 0u32;
+    unsafe {
+        WriteFile(h, b"x".as_ptr(), 1, std::ptr::null_mut(), write);
+        assert_ne!(GetOverlappedResult(h, write, &mut n, 1), 0);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Meanwhile a job is printed, and deleted before the oplock lets go.
+    std::fs::write(
+        spool.join("FP00008.SHD"),
+        shadow("alice", "Payroll", "Office"),
+    )
+    .unwrap();
+    std::fs::write(spool.join("FP00008.SPL"), format!("{}\n{}", ssn(1), ssn(2))).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::remove_file(spool.join("FP00008.SPL")).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Let go before the planted file is due, so the one scanning isn't
+    // held up either (that wait, as on any channel, is a blind spot).
+    unsafe { CloseHandle(h) };
+
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("a finding for the job printed while an open waited");
+    assert_eq!(v.resource, "\"Payroll\" printed to Office");
+    task.abort();
+    std::fs::remove_dir_all(&spool).unwrap();
+}
+
 /// The Windows spooler itself, end to end: a printer is added (printing to
 /// a file), a job printed through it, and the spooler deletes the job once
 /// printed. Only where `SAMARA_PRINT_TEST=1` (CI's disposable Windows

@@ -408,7 +408,10 @@ is. The job's details are in the shadow file beside it (`<n>.SHD`).
   - Windows: a job printed with "Print directly to the printer" set, a
     printer with its own spool folder, and more than 256 jobs written at
     once aren't all seen. A job whose shadow file can't be read is
-    reported as "a job printed to a printer".
+    reported as "a job printed to a printer". A user's file in the spool
+    folder can hold up the agent's open of it (an oplock): while 8 do,
+    jobs are opened only when quiet, and may be gone by then; and, as on
+    any channel, the scanning waits on such a file once it is due.
   - Windows: text a driver draws as glyph indices (some PostScript
     drivers, and browsers) isn't read from EMF, and a printer's own
     language (PCL, PostScript) is scanned as raw bytes.

@@ -1324,7 +1324,12 @@ surveillance store.
     spool file is opened as soon as it is written and held (at most 256
     at once) until it is scanned, so the spooler's delete after printing
     doesn't lose it; holding it doesn't stop the spooler writing or
-    deleting it. Its shadow file (`<n>.SHD`) is read the same way, at most
+    deleting it. Only a file waiting to be scanned is held (one that
+    overflows the files waiting isn't, nor kept once it is handed on), so
+    a flood can't fill what's held for good. The opens run off the
+    watching loop, at most 8 at once: an open a user's file holds up (an
+    oplock, kept as long as its owner likes) holds up no other job, and no
+    other channel. Its shadow file (`<n>.SHD`) is read the same way, at most
     64 KiB: a signature, then 64-bit offsets each checked against the file
     to UTF-16 strings read up to their end or 400 units, and only the
     user, title and printer kept, each cut to 200 characters and made
