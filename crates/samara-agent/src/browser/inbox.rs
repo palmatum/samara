@@ -19,7 +19,7 @@
 //! * findings name the user the operating system says connected, not one
 //!   the message claims, and the page's origin, never its path or query;
 //! * the host checks that the endpoint is the service's before sending
-//!   anything (root-owned socket; on Windows a pipe served by SYSTEM, opened
+//!   anything (root-owned socket; on Windows a pipe owned by SYSTEM, opened
 //!   at identification level so the server can't act as the user).
 //!
 //! A user can still submit content that never went near a browser, which
@@ -352,24 +352,34 @@ pub fn submit_socket(path: &std::path::Path, owner: u32, msg: &[u8]) -> Result<A
 /// users only read, write and attributes (0x12008b: FILE_GENERIC_READ |
 /// FILE_WRITE_DATA). Not FILE_APPEND_DATA, which for a pipe is
 /// FILE_CREATE_PIPE_INSTANCE: a user who could create an instance could
-/// answer other users' hosts.
+/// answer other users' hosts. Owned by SYSTEM, which hosts check: a user
+/// can't make SYSTEM the owner of a pipe they create.
 #[cfg(windows)]
-const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12008b;;;AU)";
+const PIPE_SDDL: &str = "O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12008b;;;AU)";
 
 /// What the host asks for when it opens the pipe: FILE_READ_DATA |
-/// FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, within the DACL
-/// above.
+/// FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL (to read the
+/// owner) | SYNCHRONIZE, within the DACL above.
 #[cfg(windows)]
-pub const PIPE_ACCESS: u32 = 0x0010_0083;
+pub const PIPE_ACCESS: u32 = 0x0012_0083;
 
 #[cfg(windows)]
 fn create_pipe(first: bool) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    create_pipe_as(PIPE, PIPE_SDDL, first)
+}
+
+#[cfg(windows)]
+fn create_pipe_as(
+    name: &str,
+    sddl: &str,
+    first: bool,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    let sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain([0]).collect();
+    let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut sd = std::ptr::null_mut();
     // SAFETY: `sddl` is a NUL-terminated UTF-16 string that outlives the
     // call; `sd` receives a LocalAlloc'd descriptor, freed below.
@@ -400,7 +410,7 @@ fn create_pipe(first: bool) -> Result<tokio::net::windows::named_pipe::NamedPipe
     // alive for the call (CreateNamedPipeW copies it).
     #[allow(unsafe_code)]
     let r = unsafe {
-        opts.create_with_security_attributes_raw(PIPE, (&mut sa as *mut SECURITY_ATTRIBUTES).cast())
+        opts.create_with_security_attributes_raw(name, (&mut sa as *mut SECURITY_ATTRIBUTES).cast())
     };
     // SAFETY: `sd` came from the conversion above and isn't used again.
     #[allow(unsafe_code)]
@@ -410,24 +420,54 @@ fn create_pipe(first: bool) -> Result<tokio::net::windows::named_pipe::NamedPipe
     r.context("creating the pipe")
 }
 
-/// The process id at the other end of a pipe handle.
+/// The process id of the client at the other end of a pipe handle.
 #[cfg(windows)]
-fn pipe_peer(handle: std::os::windows::io::RawHandle, server: bool) -> Option<u32> {
-    use windows_sys::Win32::System::Pipes::{
-        GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-    };
+fn pipe_client(handle: std::os::windows::io::RawHandle) -> Option<u32> {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     let mut pid = 0u32;
     // SAFETY: `handle` is an open pipe handle owned by the caller for the
     // duration of the call; `pid` is a valid out pointer.
     #[allow(unsafe_code)]
-    let ok = unsafe {
-        if server {
-            GetNamedPipeServerProcessId(handle, &mut pid)
-        } else {
-            GetNamedPipeClientProcessId(handle, &mut pid)
-        }
-    };
+    let ok = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) };
     (ok != 0 && pid != 0).then_some(pid)
+}
+
+/// Whether the pipe behind `handle` is owned by SYSTEM. The host can't
+/// look at the service's process (a user can't open a SYSTEM process's
+/// token), but it can read the pipe's owner, which only SYSTEM (or a
+/// process with the restore privilege, an administrator) can set to
+/// SYSTEM.
+#[cfg(windows)]
+fn owned_by_system(handle: std::os::windows::io::RawHandle) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinLocalSystemSid,
+    };
+    let mut owner = std::ptr::null_mut();
+    let mut sd = std::ptr::null_mut();
+    // SAFETY: `handle` is an open pipe handle owned by the caller; `owner`
+    // and `sd` are valid out pointers. `owner` points into `sd`, which is
+    // LocalAlloc'd and freed below after its last use.
+    #[allow(unsafe_code)]
+    unsafe {
+        let r = GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        let system =
+            r == ERROR_SUCCESS && !owner.is_null() && IsWellKnownSid(owner, WinLocalSystemSid) != 0;
+        if !sd.is_null() {
+            LocalFree(sd);
+        }
+        system
+    }
 }
 
 #[cfg(windows)]
@@ -444,8 +484,8 @@ fn process_user(pid: u32) -> Option<sysinfo::Uid> {
 }
 
 /// Serve the pipe until it can't be created. If another process holds the
-/// name, creating the first instance fails, and hosts refuse a pipe not
-/// served by SYSTEM anyway.
+/// name, creating the first instance fails, and hosts refuse a pipe SYSTEM
+/// doesn't own anyway.
 #[cfg(windows)]
 pub async fn run_pipe(sink: EventSink, scanner: watch::Receiver<Arc<Scanner>>) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
@@ -458,7 +498,7 @@ pub async fn run_pipe(sink: EventSink, scanner: watch::Receiver<Arc<Scanner>>) -
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue; // Busy: closed.
         };
-        let user = match pipe_peer(client.as_raw_handle(), false).and_then(process_user) {
+        let user = match pipe_client(client.as_raw_handle()).and_then(process_user) {
             Some(uid) => user_name(&uid),
             None => continue,
         };
@@ -470,7 +510,7 @@ pub async fn run_pipe(sink: EventSink, scanner: watch::Receiver<Arc<Scanner>>) -
     }
 }
 
-/// Send a message to the service's pipe, if SYSTEM serves it. Opened at
+/// Send a message to the service's pipe, if SYSTEM owns it. Opened at
 /// identification level, so a pipe someone else serves can't act as the
 /// user.
 #[cfg(windows)]
@@ -485,12 +525,8 @@ pub fn submit_pipe(msg: &[u8]) -> Result<Answer> {
         .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
         .open(PIPE)
         .context("the agent isn't listening")?;
-    let system: sysinfo::Uid = "S-1-5-18"
-        .parse()
-        .map_err(|e| anyhow::anyhow!("the SYSTEM SID: {e}"))?;
-    let server = pipe_peer(f.as_raw_handle(), true).and_then(process_user);
     anyhow::ensure!(
-        server.as_ref() == Some(&system),
+        owned_by_system(f.as_raw_handle()),
         "the pipe isn't the agent's"
     );
     f.write_all(msg)?;

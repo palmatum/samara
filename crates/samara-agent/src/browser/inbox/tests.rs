@@ -398,13 +398,54 @@ async fn the_socket_serves_every_user_and_hosts_check_its_owner() {
 }
 
 #[cfg(windows)]
+fn open_client(name: &str) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .access_mode(PIPE_ACCESS)
+        .open(name)
+        .unwrap()
+}
+
+#[cfg(windows)]
+fn is_system() -> bool {
+    process_user(std::process::id()).unwrap().to_string() == "S-1-5-18"
+}
+
+#[cfg(windows)]
 #[tokio::test]
 async fn the_pipe_takes_users_and_only_its_server_answers() {
-    // Only one service may hold the name.
-    let first = create_pipe(true).unwrap();
-    assert!(create_pipe(true).is_err());
-    drop(first);
-    // The descriptor parses and grants users no instance creation.
-    assert!(PIPE_SDDL.contains("0x12008b;;;AU"));
+    use std::os::windows::io::AsRawHandle;
+    // The descriptor makes SYSTEM the owner and grants users no instance
+    // creation; the host can read the owner.
+    assert!(PIPE_SDDL.starts_with("O:SYD:P"));
+    assert!(PIPE_SDDL.contains("(A;;0x12008b;;;AU)"));
     assert_eq!(PIPE_ACCESS & 0x4, 0, "FILE_CREATE_PIPE_INSTANCE");
+    assert_ne!(PIPE_ACCESS & 0x2_0000, 0, "READ_CONTROL, to read the owner");
+
+    // A pipe owned by anyone but SYSTEM is refused by hosts: here, one
+    // this (non-SYSTEM) test creates with its own default owner.
+    let name = format!(r"\\.\pipe\samara-browser-test-{}", std::process::id());
+    let other = create_pipe_as(&name, "D:P(A;;GA;;;WD)", true).unwrap();
+    let c = open_client(&name);
+    assert_eq!(owned_by_system(c.as_raw_handle()), is_system());
+    drop((c, other));
+
+    if is_system() {
+        // The service: its pipe is SYSTEM's, and only one may hold it.
+        let first = create_pipe(true).unwrap();
+        assert!(create_pipe(true).is_err());
+        let c = open_client(PIPE);
+        assert!(owned_by_system(c.as_raw_handle()));
+        drop((c, first));
+    } else {
+        // Anyone else can't make SYSTEM the owner of a pipe they create.
+        let e = create_pipe_as(&name, PIPE_SDDL, true).unwrap_err();
+        assert!(format!("{e:#}").contains("creating the pipe"), "{e:#}");
+        // A second first instance of a name is refused.
+        let first = create_pipe_as(&name, "D:P(A;;GA;;;WD)", true).unwrap();
+        assert!(create_pipe_as(&name, "D:P(A;;GA;;;WD)", true).is_err());
+        drop(first);
+    }
 }
