@@ -1330,7 +1330,8 @@ surveillance store.
     watching loop, at most 8 at once: an open a user's file holds up (an
     oplock, kept as long as its owner likes) holds up no other job, and no
     other channel. Its shadow file (`<n>.SHD`) is opened the same way, with
-    the job or once it is written, held with it, and read when the job is
+    the job or once it is written (also when that is while the job is
+    being opened), held with it, and read when the job is
     scanned (as it is then, even if deleted), at most
     64 KiB: a signature, then 64-bit offsets each checked against the file
     to UTF-16 strings read up to their end or 400 units, and only the
