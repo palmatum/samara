@@ -827,6 +827,7 @@ async fn spool_files_that_overflow_are_not_held_for_good() {
 /// it (an oplock, broken only when its owner lets go): while it does, other
 /// jobs are still held, and reported. Windows only (CI).
 #[cfg(windows)]
+#[allow(unsafe_code)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_held_up_by_an_oplock_holds_up_no_other_job() {
     use super::print::tests::shadow;
