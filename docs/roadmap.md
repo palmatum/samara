@@ -130,6 +130,10 @@ rest.
   - Later: browsing activity beyond DLP (sites visited, when, from which
     device), for investigations.
 - [ ] **Email attachments and printing** as DLP channels.
+  - [x] PDF text, which print jobs on macOS are, and which closes a blind
+    spot for every channel (r2#4).
+  - [ ] Encrypted PDFs that open without a password (an empty user
+    password), and the LZW and ASCII85 filters.
 - [ ] **Warn:** tell the user at the moment of the action, with a reason.
 - [ ] **Block:** stop the action, per policy and per channel.
 - [ ] **App blocking:** a per-organization list of apps that must not run,
