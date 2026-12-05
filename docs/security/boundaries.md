@@ -1258,8 +1258,8 @@ surveillance store.
   (`samara-agent/src/dlp`). It watches removable drives only while a policy
   rule covers `usb`, and cloud-sync folders in people's homes only while one
   covers `cloud_sync` (a home or folder that is a link is skipped), and
-  on macOS the CUPS spool (`/var/spool/cups`) only while one covers
-  `print`. It
+  the print spool (CUPS's `/var/spool/cups` on macOS, the spooler's
+  `PRINTERS` folder on Windows) only while one covers `print`. It
   reads a file only if it is a regular file inside the watched folder,
   reached without following a link: the path is never resolved as a whole.
   It is walked one name at a time from an anchor no user can replace (the
@@ -1316,6 +1316,19 @@ surveillance store.
     authenticate, so is the user name): evidence, not proof. Documents
     are scanned after 40 quiet seconds, since CUPS writes attributes
     lazily; it keeps documents for a day by default.
+  - The Windows spool folder is SYSTEM's and administrators', but users
+    may create files in it (they need to, to print), so nothing there is
+    taken to be the spooler's: only `[FP]<n>.SPL` files directly in it are
+    scanned, opened with the same walk and checks, and refused if they
+    have a second name (a hard link to a file the user can't read). A
+    spool file is opened as soon as it is written and held (at most 256
+    at once) until it is scanned, so the spooler's delete after printing
+    doesn't lose it; holding it doesn't stop the spooler writing or
+    deleting it. Its shadow file (`<n>.SHD`) is read the same way, at most
+    64 KiB: a signature, then 64-bit offsets each checked against the file
+    to UTF-16 strings read up to their end or 400 units, and only the
+    user, title and printer kept, each cut to 200 characters and made
+    safe to show. A user can write either file: evidence, not proof.
   - Residual: the agent can't tell who wrote the file, files missed in a
     gap aren't scanned later, and a determined local admin can stop the
     agent (B6). With `PreserveJobFiles No`, a job that prints within 40

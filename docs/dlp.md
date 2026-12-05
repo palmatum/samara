@@ -5,8 +5,7 @@ agent hands it a file's bytes and gets back one finding per classifier
 that matched. This page covers what it finds, what it reports, the
 policy that says what to look for, and how findings are kept on the
 server, and how the agent watches the channels data leaves by: removable
-drives, cloud-sync folders, the browser and printing on macOS now, then
-printing on Windows and email.
+drives, cloud-sync folders, the browser and printing now, then email.
 
 Try it on a file with the agent's developer command:
 
@@ -335,6 +334,23 @@ above. PDFs are read as text (see [Documents](#documents)).
 - CUPS keeps spooled documents for a day after printing by default
   (`PreserveJobFiles`), so the 40 seconds lose nothing.
 
+On **Windows**, the spooler keeps each job in its folder
+(`%SystemRoot%\System32\spool\PRINTERS`) as `<n>.SPL` or `FP<n>.SPL`:
+what the printer driver was given. That's an EMF spool file for most
+printers, an XPS zip for newer drivers (both read as text, see
+[Documents](#documents)), or the printer's own language, scanned as it
+is. The job's details are in the shadow file beside it (`<n>.SHD`).
+
+- The finding names the job from its shadow file: its title, as the
+  program gave it (Word's is `Microsoft Word - name.docx`), the printer
+  and the user. Each is cut to 200 characters and made safe to show.
+- The spooler deletes a job once it has printed, often within a second.
+  So the agent opens a spool file as soon as it is written and scans it
+  through that handle once it has been quiet for 2 seconds, which keeps
+  it readable after the delete. The shadow file is read then too.
+- Users can create files in the spool folder. A spool file with a second
+  name (a link to another file) isn't read.
+
 ## Blind spots
 
 - **Removable drives:**
@@ -376,7 +392,6 @@ above. PDFs are read as text (see [Documents](#documents)).
   - A user can send the agent content that never went near a browser, a
     false finding in their own name.
 - **Printing:**
-  - Windows isn't watched yet.
   - If CUPS is set not to keep job files (`PreserveJobFiles No`), a job
     that finishes printing within 40 seconds is deleted before it is
     scanned.
@@ -387,6 +402,16 @@ above. PDFs are read as text (see [Documents](#documents)).
   - The job's title and user are what the printing program and CUPS
     recorded. On a queue that doesn't authenticate, a program can claim
     another user name.
+  - Windows: users can create files in the spool folder, so a spool or
+    shadow file there may not be the spooler's. Its finding, title and
+    user are evidence, not proof.
+  - Windows: a job printed with "Print directly to the printer" set, a
+    printer with its own spool folder, and more than 256 jobs written at
+    once aren't all seen. A job whose shadow file can't be read is
+    reported as "a job printed to a printer".
+  - Windows: text a driver draws as glyph indices (some PostScript
+    drivers, and browsers) isn't read from EMF, and a printer's own
+    language (PCL, PostScript) is scanned as raw bytes.
 
 - Images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and other
   archive formats (7z, rar, tar, gzip) are scanned as raw bytes. Their

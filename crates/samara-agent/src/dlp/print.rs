@@ -15,6 +15,18 @@
 //! The attributes are what the printing program sent (the user name is the
 //! one CUPS authenticated, or the one the program claimed where the queue
 //! doesn't ask): evidence, not proof (B6).
+//!
+//! On Windows, the spooler keeps each job in its spool folder
+//! ([`windows_spool`]) as `<n>.SPL` (or `FP<n>.SPL`, from its pool of
+//! files), what the driver was given (EMF, an XPS zip, or the printer's
+//! own language), with the job's details in `<n>.SHD` beside it. It
+//! deletes both once the job has printed, so a spool file is opened as
+//! soon as it is written and scanned through that handle, which keeps the
+//! data readable after the delete. Users can create files in that folder,
+//! so neither file is trusted to be the spooler's (their details are
+//! evidence, not proof), and a file with a second name is refused.
+
+use std::fs::File;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -32,6 +44,145 @@ pub const SPOOL: &str = "/var/spool/cups";
 pub const MAX_CONTROL: u64 = 64 << 10;
 /// Characters kept of each attribute.
 pub const MAX_FIELD: usize = 200;
+/// A Windows shadow file's first four bytes (Windows 7 and later).
+pub const SHADOW_SIGNATURE: u32 = 0x5123;
+
+/// Which spool a print folder is, and so which files in it are jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Spool {
+    /// Not a spool.
+    #[default]
+    None,
+    /// CUPS (macOS): `d<job>-<doc>`, named from `c<job>`.
+    Cups,
+    /// The Windows spooler: `[FP]<n>.SPL`, named from `<n>.SHD`, held open
+    /// from the first write.
+    Windows,
+}
+
+impl Spool {
+    /// For a job's data in a spool at `root`, where its details are;
+    /// `None` for anything else.
+    pub fn job_file(self, root: &Path, path: &Path) -> Option<PathBuf> {
+        match self {
+            Spool::None => None,
+            Spool::Cups => document(root, path),
+            Spool::Windows => spool_file(root, path),
+        }
+    }
+
+    /// The job's details, from `details` (see [`Spool::job_file`]).
+    pub fn job(self, place: super::Place, details: &Path) -> Option<Job> {
+        let b = read_small(place, details)?;
+        match self {
+            Spool::None => None,
+            Spool::Cups => Some(parse_control(&b)),
+            Spool::Windows => Some(parse_shadow(&b)),
+        }
+    }
+}
+
+/// The Windows spool folder.
+#[cfg(windows)]
+pub fn windows_spool() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(root)
+        .join("System32")
+        .join("spool")
+        .join("PRINTERS")
+}
+
+/// For a Windows spool file (`<n>.SPL` or `FP<n>.SPL`, directly in
+/// `root`), where its shadow file is.
+pub fn spool_file(root: &Path, path: &Path) -> Option<PathBuf> {
+    if path.parent() != Some(root) {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    if !ext.eq_ignore_ascii_case("spl") {
+        return None;
+    }
+    let n = match stem.get(..2) {
+        Some(p) if p.eq_ignore_ascii_case("fp") => &stem[2..],
+        _ => stem,
+    };
+    let digits = (1..=10).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit());
+    digits.then(|| root.join(format!("{stem}.SHD")))
+}
+
+/// A Windows shadow file's details of its job: a header of offsets into
+/// the file (64-bit since Windows 7) at the strings, UTF-16 and
+/// NUL-terminated. Each offset and string is checked against the file;
+/// a missing or bad one is left empty.
+pub fn parse_shadow(b: &[u8]) -> Job {
+    let u32_at = |i: usize| {
+        b.get(i..i + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if u32_at(0) != Some(SHADOW_SIGNATURE) {
+        return Job::default();
+    }
+    let string = |field: usize| -> String {
+        let Some(off) = b
+            .get(field..field + 8)
+            .map(|s| u64::from_le_bytes(s.try_into().unwrap_or_default()))
+            .and_then(|o| usize::try_from(o).ok())
+            .filter(|&o| o != 0)
+        else {
+            return String::new();
+        };
+        let units: Vec<u16> = b
+            .get(off..)
+            .unwrap_or_default()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&u| u != 0)
+            // More than is kept, so a cut one still says so.
+            .take(MAX_FIELD * 2)
+            .collect();
+        display_safe(&String::from_utf16_lossy(&units), MAX_FIELD)
+    };
+    Job {
+        user: string(0x18),
+        name: string(0x28),
+        printer: string(0x38),
+        ..Job::default()
+    }
+}
+
+/// Up to [`MAX_CONTROL`] bytes of a job's details, opened as documents are.
+fn read_small(place: super::Place, path: &Path) -> Option<Vec<u8>> {
+    let (file, _) = super::open_inside(place, path).ok()?;
+    let mut b = vec![];
+    file.take(MAX_CONTROL).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+
+/// Whether `file` has one name only: a second could be a link to someone
+/// else's file, made where users can create files.
+pub fn single_name(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|m| m.nlink() == 1)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is open while `file` lives; `info` is a live
+        // value of the type the call fills in.
+        #[allow(unsafe_code)]
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        ok != 0 && info.nNumberOfLinks == 1
+    }
+}
 
 /// For a spooled document (`d<job>-<doc>`, directly in `root`), where the
 /// job's attributes are; `None` for anything else in the spool.
@@ -143,16 +294,6 @@ pub fn parse_control(b: &[u8]) -> Job {
     job
 }
 
-/// The attributes of the job a spooled document belongs to, read from
-/// `control` as documents are (without following links, within the
-/// spool), if they are there yet.
-pub fn job(place: super::Place, control: &Path) -> Option<Job> {
-    let (file, _) = super::open_inside(place, control).ok()?;
-    let mut b = vec![];
-    file.take(MAX_CONTROL).read_to_end(&mut b).ok()?;
-    Some(parse_control(&b))
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -179,6 +320,108 @@ pub(crate) mod tests {
         }
         b.push(0x03);
         b
+    }
+
+    /// A Windows shadow file naming `user`, `title` and `printer`, laid out
+    /// as the spooler does: a header of 64-bit offsets, then the strings.
+    pub(crate) fn shadow(user: &str, title: &str, printer: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 0xE0];
+        b[0..4].copy_from_slice(&SHADOW_SIGNATURE.to_le_bytes());
+        b[4..8].copy_from_slice(&0xE0u32.to_le_bytes());
+        b[0x0C..0x10].copy_from_slice(&7u32.to_le_bytes());
+        for (field, s) in [(0x18, user), (0x20, user), (0x28, title), (0x38, printer)] {
+            let off = b.len() as u64;
+            b[field..field + 8].copy_from_slice(&off.to_le_bytes());
+            b.extend(s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+        b
+    }
+
+    #[test]
+    fn only_windows_spool_files_are_jobs() {
+        let root = Path::new("/spool");
+        let f = |n: &str| spool_file(root, &root.join(n));
+        assert_eq!(f("00012.SPL"), Some(root.join("00012.SHD")));
+        assert_eq!(f("FP00001.SPL"), Some(root.join("FP00001.SHD")));
+        assert_eq!(f("fp7.spl"), Some(root.join("fp7.SHD")));
+        for other in [
+            "00012.SHD",
+            "00012",
+            ".SPL",
+            "FP.SPL",
+            "x1.SPL",
+            "FPx.SPL",
+            "00012.SPL.tmp",
+            "12345678901.SPL",
+            "\u{e9}1.SPL",
+        ] {
+            assert_eq!(f(other), None, "{other}");
+        }
+        assert_eq!(spool_file(root, &root.join("sub").join("00012.SPL")), None);
+    }
+
+    #[test]
+    fn a_windows_job_is_named_from_its_shadow_file() {
+        let b = shadow("alice", "Microsoft Word - Payroll.docx", "Office Laser");
+        let job = parse_shadow(&b);
+        assert_eq!(
+            job,
+            Job {
+                name: "Microsoft Word - Payroll.docx".into(),
+                user: "alice".into(),
+                printer: "Office Laser".into(),
+                ..Job::default()
+            }
+        );
+        assert_eq!(
+            job.describe(),
+            "\"Microsoft Word - Payroll.docx\" printed to Office Laser"
+        );
+        // Not a shadow file, or one from before Windows 7: nothing.
+        let mut old = b.clone();
+        old[0..4].copy_from_slice(&0x4968u32.to_le_bytes());
+        assert_eq!(parse_shadow(&old), Job::default());
+        assert_eq!(parse_shadow(b""), Job::default());
+    }
+
+    #[test]
+    fn hostile_shadow_files_are_made_safe_and_bounded() {
+        let long = "A".repeat(5000);
+        let b = shadow("bob\u{1b}[2J", &long, "Q\u{202e}gpj.exe");
+        let job = parse_shadow(&b);
+        assert_eq!(job.user, "bob\u{FFFD}[2J");
+        assert_eq!(job.name.chars().count(), MAX_FIELD);
+        assert_eq!(job.printer, "Q\u{FFFD}gpj.exe");
+        // Offsets past the end, at the very end, huge, or into the middle
+        // of a string; strings with no end, or bad UTF-16.
+        let mut lying = shadow("alice", "title", "printer");
+        let len = lying.len() as u64;
+        lying[0x18..0x20].copy_from_slice(&len.to_le_bytes());
+        lying[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
+        lying[0x38..0x40].copy_from_slice(&(len - 1).to_le_bytes());
+        assert_eq!(parse_shadow(&lying), Job::default());
+        let mut open = shadow("", "", "");
+        let end = open.len() as u64;
+        open[0x28..0x30].copy_from_slice(&end.to_le_bytes());
+        open.extend("no end".encode_utf16().flat_map(u16::to_le_bytes));
+        // And an odd byte at the end.
+        open.push(0x41);
+        assert_eq!(parse_shadow(&open).name, "no end");
+        let mut bad = shadow("", "", "");
+        let end = bad.len() as u64;
+        bad[0x28..0x30].copy_from_slice(&end.to_le_bytes());
+        bad.extend([0x00, 0xD8, 0x41, 0x00, 0, 0]);
+        assert_eq!(parse_shadow(&bad).name, "\u{FFFD}A");
+        // A zero offset is no string, not the file's start.
+        let mut none = shadow("alice", "title", "printer");
+        none[0x18..0x20].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(parse_shadow(&none).user, "");
+        assert_eq!(parse_shadow(&none).name, "title");
+        // Cut anywhere: no panic.
+        let whole = shadow("alice", "title", "printer");
+        for n in 0..whole.len() {
+            let _ = parse_shadow(&whole[..n]);
+        }
     }
 
     #[test]

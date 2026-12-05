@@ -31,6 +31,7 @@ use samara_proto::v1::{Action, DlpViolation, Event, Severity, event};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
+use super::print::Spool;
 use super::{Scanner, volumes};
 use crate::collectors::EventSink;
 
@@ -55,6 +56,8 @@ pub struct Root {
     pub channel: &'static str,
     /// How long a file there must go unwritten before it is scanned.
     pub quiet: Duration,
+    /// If it is a print spool, which (and so which files are jobs).
+    pub spool: Spool,
 }
 
 impl Root {
@@ -65,6 +68,7 @@ impl Root {
             path,
             channel,
             quiet: QUIET,
+            spool: Spool::None,
         }
     }
 }
@@ -109,6 +113,7 @@ impl Discover for CloudSync {
                     anchor: homes.clone(),
                     channel: super::CLOUD_SYNC,
                     quiet: QUIET,
+                    spool: Spool::None,
                 })
                 .collect()
         })
@@ -131,8 +136,8 @@ impl Discover for Removable {
     }
 }
 
-/// The print spool, as the print channel: CUPS on macOS (see
-/// [`super::print`]).
+/// The print spool, as the print channel: CUPS on macOS, the spooler's
+/// folder on Windows (see [`super::print`]).
 #[derive(Default)]
 pub struct Print;
 
@@ -144,6 +149,17 @@ impl Discover for Print {
             if tokio::fs::metadata(&spool).await.is_ok_and(|m| m.is_dir()) {
                 return vec![Root {
                     quiet: super::print::QUIET,
+                    spool: Spool::Cups,
+                    ..Root::at(spool, super::PRINT)
+                }];
+            }
+        }
+        #[cfg(windows)]
+        {
+            let spool = super::print::windows_spool();
+            if tokio::fs::metadata(&spool).await.is_ok_and(|m| m.is_dir()) {
+                return vec![Root {
+                    spool: Spool::Windows,
                     ..Root::at(spool, super::PRINT)
                 }];
             }
@@ -156,8 +172,8 @@ impl Discover for Print {
 /// metadata files that hold no document text. In the print spool, all but
 /// the spooled documents.
 fn ignored(root: &Root, path: &Path) -> bool {
-    if root.channel == super::PRINT {
-        return super::print::document(&root.path, path).is_none();
+    if root.spool != Spool::None {
+        return root.spool.job_file(&root.path, path).is_none();
     }
     let root = &root.path;
     let Ok(rel) = path.strip_prefix(root) else {
@@ -213,6 +229,7 @@ pub(super) async fn run_with(
     let worker = tokio::spawn(scan(sink.clone(), scanner.clone(), jobs_rx));
     let mut watchers: HashMap<PathBuf, Watched> = HashMap::new();
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+    let mut held: HashMap<PathBuf, Held> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut next_discover = Instant::now();
@@ -220,9 +237,23 @@ pub(super) async fn run_with(
         tokio::select! {
             p = written.recv() => {
                 let Some(p) = p else { break };
-                let owner = owner(&watchers, &p).map(|w| w.missed.clone());
+                let root = owner(&watchers, &p).map(|w| w.root.clone());
+                let missed = owner(&watchers, &p).map(|w| w.missed.clone());
+                // A Windows print job is opened at once: it may be gone by
+                // the time it is quiet.
+                if let Some(root) = root
+                    && root.spool == Spool::Windows
+                    && !held.contains_key(&p)
+                    && held.len() < MAX_HELD
+                    && !ignored(&root, &p)
+                {
+                    let at = p.clone();
+                    if let Ok(Some(h)) = tokio::task::spawn_blocking(move || hold(&root, &at)).await {
+                        held.insert(p.clone(), h);
+                    }
+                }
                 if !queue_file(&mut pending, p, Instant::now(), max_pending)
-                    && let Some(missed) = owner
+                    && let Some(missed) = missed
                 {
                     missed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -281,18 +312,26 @@ pub(super) async fn run_with(
                 for path in due {
                     let Some(root) = owner(&watchers, &path).map(|w| w.root.clone()) else {
                         pending.remove(&path);
+                        held.remove(&path);
                         continue;
                     };
                     if ignored(&root, &path) {
                         pending.remove(&path);
+                        held.remove(&path);
                         continue;
                     }
-                    match jobs.try_send(Job { root, path: path.clone() }) {
+                    let h = held.remove(&path);
+                    match jobs.try_send(Job { root, path: path.clone(), held: h }) {
                         Ok(()) => {
                             pending.remove(&path);
                         }
                         // The worker is busy: the rest wait for the next tick.
-                        Err(mpsc::error::TrySendError::Full(_)) => break,
+                        Err(mpsc::error::TrySendError::Full(job)) => {
+                            if let Some(h) = job.held {
+                                held.insert(path, h);
+                            }
+                            break;
+                        }
                         Err(mpsc::error::TrySendError::Closed(_)) => return,
                     }
                 }
@@ -331,6 +370,36 @@ fn wanted(found: Vec<Root>, scanner: &Scanner) -> Vec<Root> {
 struct Job {
     root: Root,
     path: PathBuf,
+    /// Opened when first written (a Windows print job, which the spooler
+    /// deletes once printed).
+    held: Option<Held>,
+}
+
+/// A spool file opened when first written, and its job's details if they
+/// could be read then.
+struct Held {
+    file: std::fs::File,
+    job: Option<super::print::Job>,
+}
+
+/// Spool files held open at once, at most.
+const MAX_HELD: usize = 256;
+
+/// Open a spool file as soon as it is written (see [`Held`]).
+fn hold(root: &Root, path: &Path) -> Option<Held> {
+    let place = super::Place {
+        anchor: &root.anchor,
+        root: &root.path,
+    };
+    let (file, _) = super::open_inside(place, path).ok()?;
+    if !super::print::single_name(&file) {
+        return None;
+    }
+    let job = root
+        .spool
+        .job_file(&root.path, path)
+        .and_then(|d| root.spool.job(place, &d));
+    Some(Held { file, job })
 }
 
 /// Reports of the files written to watched folders and not scanned since
@@ -376,18 +445,35 @@ async fn scan(
     mut jobs: mpsc::Receiver<Job>,
 ) {
     let mut seen: HashMap<PathBuf, (u64, Option<SystemTime>)> = HashMap::new();
-    while let Some(Job { root, path }) = jobs.recv().await {
+    while let Some(Job { root, path, held }) = jobs.recv().await {
         let channel = root.channel;
         let p = path.clone();
-        // Opened without following links (`open_inside`); what's opened is
+        // Opened without following links (`open_inside`), or held open
+        // since it was written (opened the same way); what's opened is
         // what's checked and scanned.
         let job_root = root.clone();
+        let (held_file, mut held_job) = match held {
+            Some(Held { file, job }) => (Some(file), job),
+            None => (None, None),
+        };
         let opened = tokio::task::spawn_blocking(move || {
-            let place = super::Place {
-                anchor: &root.anchor,
-                root: &root.path,
+            let (file, size) = match held_file {
+                Some(f) => {
+                    let size = f.metadata().map_err(|_| super::Skip::Unreadable)?.len();
+                    (f, size)
+                }
+                None => {
+                    let place = super::Place {
+                        anchor: &root.anchor,
+                        root: &root.path,
+                    };
+                    let (f, size) = super::open_inside(place, &p)?;
+                    if root.spool != Spool::None && !super::print::single_name(&f) {
+                        return Err(super::Skip::Outside);
+                    }
+                    (f, size)
+                }
             };
-            let (file, size) = super::open_inside(place, &p)?;
             let modified = file.metadata().ok().and_then(|m| m.modified().ok());
             Ok::<_, super::Skip>((file, size, modified))
         })
@@ -407,16 +493,19 @@ async fn scan(
         let root = job_root;
         let found = tokio::task::spawn_blocking(move || {
             let mut found = super::scan_open(&current, file, size, &path, channel)?;
-            // A print job is named from its attributes, not its spool file.
-            if channel == super::PRINT
-                && !found.is_empty()
-                && let Some(control) = super::print::document(&root.path, &path)
+            // A print job is named from its details, not its spool file:
+            // read when it was held, or now.
+            if !found.is_empty()
+                && let Some(details) = root.spool.job_file(&root.path, &path)
             {
                 let place = super::Place {
                     anchor: &root.anchor,
                     root: &root.path,
                 };
-                let job = super::print::job(place, &control).unwrap_or_default();
+                if held_job.is_none() {
+                    held_job = root.spool.job(place, &details);
+                }
+                let job = held_job.unwrap_or_default();
                 for v in &mut found {
                     v.resource = job.describe();
                     v.process = Some(samara_proto::v1::ProcessInfo {
@@ -681,7 +770,10 @@ mod tests {
         }
         // In the print spool, only documents are scanned: not the jobs'
         // attributes, nor what is in its folders.
-        let spool = &Root::at("/var/spool/cups".into(), super::super::PRINT);
+        let spool = &Root {
+            spool: Spool::Cups,
+            ..Root::at("/var/spool/cups".into(), super::super::PRINT)
+        };
         assert!(!ignored(spool, Path::new("/var/spool/cups/d00001-001")));
         for p in [
             "/var/spool/cups/c00001",
@@ -689,6 +781,22 @@ mod tests {
             "/var/spool/cups/cache/job.cache",
         ] {
             assert!(ignored(spool, Path::new(p)), "{p}");
+        }
+        // In the Windows spooler's folder, only spool files.
+        let win = &Root {
+            spool: Spool::Windows,
+            ..Root::at("/spool".into(), super::super::PRINT)
+        };
+        for p in ["/spool/00012.SPL", "/spool/FP00001.SPL", "/spool/fp1.spl"] {
+            assert!(!ignored(win, Path::new(p)), "{p}");
+        }
+        for p in [
+            "/spool/00012.SHD",
+            "/spool/x.SPL",
+            "/spool/tmp/00012.SPL",
+            "/spool/FP.SPL",
+        ] {
+            assert!(ignored(win, Path::new(p)), "{p}");
         }
     }
 }

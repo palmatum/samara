@@ -8,6 +8,7 @@ use std::time::Duration;
 use samara_proto::v1::{Action, DlpClassifier, DlpRule, DlpViolation, Policy, event};
 use tokio::sync::watch;
 
+use super::print::Spool;
 use super::watch::{Discover, Root};
 use super::*;
 
@@ -506,6 +507,7 @@ async fn files_saved_to_a_sync_folder_are_reported_as_cloud_sync() {
         anchor: homes.clone(),
         channel: CLOUD_SYNC,
         quiet: super::watch::QUIET,
+        spool: Spool::None,
     }]);
     let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -577,6 +579,7 @@ async fn spooled_print_jobs_are_reported_named_from_their_attributes() {
         // Longer than other folders' (`watch::QUIET`), since CUPS writes
         // the attributes late.
         quiet: Duration::from_secs(6),
+        spool: Spool::Cups,
         ..Root::at(spool.clone(), PRINT)
     }]);
     let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
@@ -634,14 +637,26 @@ async fn the_print_spool_is_watched_only_where_there_is_one() {
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].channel, PRINT);
         assert_eq!(roots[0].quiet, super::print::QUIET);
+        assert_eq!(roots[0].spool, Spool::Cups);
         return;
     }
-    assert!(roots.is_empty());
+    #[cfg(windows)]
+    {
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, super::print::windows_spool());
+        assert_eq!(roots[0].spool, Spool::Windows);
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        assert!(roots.is_empty());
+    }
 }
 
 #[test]
 fn only_the_first_64_kib_of_a_job_s_attributes_are_read() {
-    use super::print::{MAX_CONTROL, job, tests::control};
+    use super::print::{MAX_CONTROL, tests::control};
+    let job = |place, path: &Path| Spool::Cups.job(place, path);
     let spool = canon(&tmp("spool-big"));
     let place = super::Place {
         anchor: &spool,
@@ -671,4 +686,146 @@ fn only_the_first_64_kib_of_a_job_s_attributes_are_read() {
     assert_eq!(job(place, &spool.join("c2")).unwrap().name, "");
     assert!(job(place, &spool.join("c3")).is_none());
     std::fs::remove_dir_all(&spool).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn windows_print_jobs_are_held_from_the_first_write_and_named_from_their_shadow() {
+    use super::print::tests::shadow;
+    let spool = canon(&tmp("winspool"));
+    let elsewhere = canon(&tmp("winspool-other"));
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let (fixed, _) = Fixed::new(vec![Root {
+        quiet: Duration::from_secs(4),
+        spool: Spool::Windows,
+        ..Root::at(spool.clone(), PRINT)
+    }]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    // The shadow file holds SSNs too, in the title: it isn't scanned.
+    let title = format!("Payroll {two}");
+    std::fs::write(spool.join("FP00003.SHD"), shadow("alice", &title, "Office")).unwrap();
+    std::fs::write(spool.join("FP00003.SPL"), &two).unwrap();
+    // Printed and deleted well before it is quiet: still scanned, through
+    // the handle opened when it was written, and named from what the
+    // shadow said then.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::remove_file(spool.join("FP00003.SPL")).unwrap();
+    std::fs::remove_file(spool.join("FP00003.SHD")).unwrap();
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("a finding for the deleted job");
+    assert_eq!(v.channel, "print");
+    let named = format!("\"Payroll {}\u{FFFD}{}\" printed to Office", ssn(1), ssn(2));
+    assert_eq!(v.resource, named);
+    assert_eq!(v.process.unwrap().user, "alice");
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(6))
+            .await
+            .is_none()
+    );
+    // A second name for a file elsewhere (a user's link to a file they
+    // can't read) isn't read, nor is anything but a spool file.
+    std::fs::write(elsewhere.join("secret.txt"), &two).unwrap();
+    std::fs::hard_link(elsewhere.join("secret.txt"), spool.join("00004.SPL")).unwrap();
+    std::fs::write(spool.join("00005.TMP"), &two).unwrap();
+    std::fs::write(spool.join("00005.SHD"), &two).unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(10))
+            .await
+            .is_none()
+    );
+    // A job with no shadow file still counts.
+    std::fs::write(spool.join("00006.spl"), &two).unwrap();
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("a finding for a job with no shadow file");
+    assert_eq!(v.resource, "a job printed to a printer");
+    task.abort();
+    std::fs::remove_dir_all(&spool).unwrap();
+    std::fs::remove_dir_all(&elsewhere).unwrap();
+}
+
+/// The Windows spooler itself, end to end: a printer is added (printing to
+/// a file), a job printed through it, and the spooler deletes the job once
+/// printed. Only where `SAMARA_PRINT_TEST=1` (CI's disposable Windows
+/// runners, which are elevated): it adds a printer to the machine.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_printed_through_the_windows_spooler_is_reported() {
+    if std::env::var("SAMARA_PRINT_TEST").as_deref() != Ok("1") {
+        return;
+    }
+    const PRINTER: &str = "SamaraPrintTest";
+    let out = canon(&tmp("printed")).join("out.prn");
+    let ps = |script: &str| {
+        let s = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .unwrap();
+        assert!(
+            s.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&s.stderr)
+        );
+    };
+    struct Remove(String);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &self.0])
+                .output();
+        }
+    }
+    ps(&format!(
+        "Add-PrinterDriver -Name 'Generic / Text Only'; Add-PrinterPort -Name '{}'; \
+         Add-Printer -Name {PRINTER} -DriverName 'Generic / Text Only' -PortName '{}'",
+        out.display(),
+        out.display()
+    ));
+    let _remove = Remove(format!(
+        "Remove-Printer -Name {PRINTER}; Remove-PrinterPort -Name '{}'",
+        out.display()
+    ));
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let mut roots = super::watch::Print.roots().await;
+    assert_eq!(roots.len(), 1);
+    let (fixed, _) = Fixed::new(vec![roots.remove(0)]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    ps(&format!(
+        "'{} printed' , '{} too' | Out-Printer -Name {PRINTER}",
+        ssn(1),
+        ssn(2)
+    ));
+    let v = next_finding(&mut rx, Duration::from_secs(60))
+        .await
+        .expect("a finding for the printed job");
+    task.abort();
+    assert_eq!(v.channel, "print");
+    assert!(
+        v.resource.ends_with(&format!("printed to {PRINTER}")),
+        "{}",
+        v.resource
+    );
+    assert!(v.resource.starts_with('"'), "{}", v.resource);
+    assert!(!v.process.unwrap().user.is_empty());
+    // It printed, and the spooler deleted it: what was scanned was held.
+    assert!(out.exists());
+    let left: Vec<_> = std::fs::read_dir(super::print::windows_spool())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".SPL"))
+        .collect();
+    eprintln!("spool files left: {}", left.len());
 }

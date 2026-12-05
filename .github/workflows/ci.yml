@@ -61,6 +61,8 @@ jobs:
         env:
           # Hosted Windows runners are elevated: exercise the real ETW sensor.
           SAMARA_NATIVE_SENSOR_TEST: ${{ matrix.os == 'windows-latest' && '1' || '' }}
+          # And the real spooler: a printer is added to the disposable runner.
+          SAMARA_PRINT_TEST: ${{ matrix.os == 'windows-latest' && '1' || '' }}
 
   deny:
     runs-on: ubuntu-latest
