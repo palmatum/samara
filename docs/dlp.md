@@ -190,6 +190,10 @@ Before scanning, `extract::text` turns a file into text:
   Objects packed in object streams are read; a damaged or cut-off file
   gives up what it has. Cross-reference tables are left out (their offsets
   can look like card numbers).
+- **Windows metafiles and print spool files** (EMF, and the EMF spool
+  files the Windows spooler keeps of a job): the text each page draws as
+  characters, a page at a time, with words and lines told apart by where
+  each run is drawn. XPS jobs are zips, read as above, pages included.
 - **UTF-16 text** with a byte-order mark, converted.
 - Anything else is scanned as it is.
 
@@ -392,6 +396,9 @@ above. PDFs are read as text (see [Documents](#documents)).
   ToUnicode map, and text drawn as images or outlines, can't be read.
   Pages come in page order, but text within a page in the order it is
   drawn, which is usually, not always, reading order.
+- EMF: text drawn as glyph indices (as browsers print), in EMF+ records
+  or as outlines isn't read. Single-byte text is read as Latin-1, whatever
+  the code page.
 - Password-protected Office files and encrypted zip entries can't be read.
   They are counted as skipped, so a policy can treat them as unscannable.
 - A value split by formatting inside a Word run is joined. A value split
