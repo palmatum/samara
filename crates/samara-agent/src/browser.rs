@@ -14,6 +14,7 @@
 //! the rules that apply while the device isn't compliant. See
 //! docs/browser.md and boundary B6 in docs/security/boundaries.md.
 
+pub mod inbox;
 pub mod manage;
 
 use std::io::{Read, Write};
@@ -34,8 +35,9 @@ pub const MAX_MESSAGE: usize = 500;
 const MAX_NAME: usize = 100;
 const MAX_ID: usize = 64;
 
-/// Largest request the host reads. The extension's are a few bytes.
-pub const MAX_REQUEST: u32 = 4096;
+/// Largest request the host reads: an upload or paste of up to
+/// [`inbox::MAX_DATA`] bytes, in base64, and its details.
+pub const MAX_REQUEST: u32 = (inbox::MAX_DATA as u32 / 3 + 1) * 4 + 16 * 1024;
 /// Largest reply the host writes. The browser refuses more than 1 MiB from
 /// a host; rules are sent in pages under this.
 pub const MAX_REPLY: usize = 512 * 1024;
@@ -48,6 +50,10 @@ pub struct BrowserRules {
     pub policy_version: u64,
     #[serde(default)]
     pub url_rules: Vec<UrlRule>,
+    /// The browser DLP channels a rule looks at ([`inbox::CHANNELS`]): the
+    /// extension sends content only for these.
+    #[serde(default)]
+    pub dlp_channels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,9 +114,16 @@ impl BrowserRules {
             })
             .take(MAX_URL_RULES)
             .collect();
+        let covered = crate::dlp::Scanner::new(p);
+        let dlp_channels = inbox::CHANNELS
+            .iter()
+            .filter(|c| covered.covers(c))
+            .map(|c| c.to_string())
+            .collect();
         Self {
             policy_version: p.version,
             url_rules,
+            dlp_channels,
         }
     }
 }
@@ -126,6 +139,17 @@ enum Request {
         #[serde(default)]
         from: usize,
     },
+    /// Content uploaded or pasted, for the service to scan.
+    Scan {
+        channel: String,
+        url: String,
+        #[serde(default)]
+        name: String,
+        /// Size of the whole; `data` may be the first part.
+        size: u64,
+        /// Base64.
+        data: String,
+    },
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -138,6 +162,11 @@ enum Reply {
         url_rules: Vec<UrlRule>,
         /// Where the next page starts, if there is one.
         next: Option<usize>,
+    },
+    /// Whether the service took it: `taken`, `not_covered` or
+    /// `unavailable`. Never whether anything matched.
+    Scan {
+        scan: &'static str,
     },
     Error {
         error: String,
@@ -157,6 +186,8 @@ pub struct DeviceState {
     /// The policy the rules file is from, so the extension knows when to
     /// fetch the rules again.
     pub policy_version: u64,
+    /// The DLP channels to send content for.
+    pub dlp_channels: Vec<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -172,6 +203,7 @@ pub fn device_state(store: &Store, owner: u32, now: i64) -> DeviceState {
         reason: Some(reason),
         failing: vec![],
         policy_version: 0,
+        dlp_channels: vec![],
     };
     match store.check_display_source(owner) {
         Ok(true) => {}
@@ -188,10 +220,10 @@ pub fn device_state(store: &Store, owner: u32, now: i64) -> DeviceState {
             store.enrollment()?,
             store.status()?,
             crate::status::readout(store, now)?,
-            store.browser_rules()?.unwrap_or_default().policy_version,
+            store.browser_rules()?.unwrap_or_default(),
         ))
     };
-    let (enrollment, status, readout, policy_version) = match read() {
+    let (enrollment, status, readout, rules) = match read() {
         Ok(r) => r,
         Err(e) => {
             return not(display_safe(
@@ -231,7 +263,12 @@ pub fn device_state(store: &Store, owner: u32, now: i64) -> DeviceState {
         compliant: reason.is_none(),
         reason,
         failing,
-        policy_version,
+        policy_version: rules.policy_version,
+        dlp_channels: rules
+            .dlp_channels
+            .into_iter()
+            .filter(|c| inbox::CHANNELS.contains(&c.as_str()))
+            .collect(),
     }
 }
 
@@ -271,6 +308,51 @@ fn rules_page(store: &Store, owner: u32, from: usize) -> Reply {
     }
 }
 
+/// Hand content to the service, if its files are its own.
+#[allow(clippy::too_many_arguments)]
+fn scan(
+    store: &Store,
+    owner: u32,
+    submit: &impl Fn(&[u8]) -> Result<inbox::Answer>,
+    channel: String,
+    url: String,
+    name: String,
+    size: u64,
+    data: &str,
+) -> Reply {
+    use base64::Engine as _;
+    let refused = |why: &str| Reply::Error { error: why.into() };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return refused("data isn't base64");
+    };
+    let len = bytes.len() as u64;
+    let h = inbox::Header {
+        channel,
+        url,
+        name,
+        size: size.max(len),
+        len,
+    };
+    if let Err(why) = inbox::check(&h) {
+        return refused(&why);
+    }
+    let Ok(msg) = inbox::encode(&h, &bytes) else {
+        return refused("over the size limit");
+    };
+    if !matches!(store.check_display_source(owner), Ok(true)) {
+        return Reply::Scan {
+            scan: "unavailable",
+        };
+    }
+    Reply::Scan {
+        scan: match submit(&msg) {
+            Ok(inbox::Answer::Taken) => "taken",
+            Ok(inbox::Answer::NotCovered) => "not_covered",
+            Ok(inbox::Answer::Refused) | Err(_) => "unavailable",
+        },
+    }
+}
+
 /// Answer the extension's requests until the browser closes the pipe.
 ///
 /// Native messaging: each message is a 32-bit length in the machine's byte
@@ -281,6 +363,7 @@ pub fn serve(
     store: &Store,
     owner: u32,
     now: impl Fn() -> i64,
+    submit: impl Fn(&[u8]) -> Result<inbox::Answer>,
     mut input: impl Read,
     mut output: impl Write,
 ) -> Result<()> {
@@ -302,6 +385,13 @@ pub fn serve(
         let reply = match serde_json::from_slice::<Request>(&body) {
             Ok(Request::State {}) => Reply::State(device_state(store, owner, now())),
             Ok(Request::Rules { from }) => rules_page(store, owner, from),
+            Ok(Request::Scan {
+                channel,
+                url,
+                name,
+                size,
+                data,
+            }) => scan(store, owner, &submit, channel, url, name, size, &data),
             Err(_) => Reply::Error {
                 error: "unknown request".into(),
             },

@@ -826,6 +826,53 @@ alters its state, or silences it.
   browser. A registry query that fails counts as empty, so what the agent
   wrote is then forgotten rather than removed: policy is left in place,
   never deleted on a guess.
+- **The browser DLP endpoint takes input from any local user**
+  (`browser/inbox.rs`). The extension hands uploads and pastes to the
+  host, which passes them to the service to scan (the policy's own
+  classifiers are secret, so the user-run host never sees the scanner).
+  On macOS the endpoint is `browser.sock` in the root-owned data
+  directory, mode `0666`; the service binds only after checking that the
+  directory is root's and not group- or world-writable, replaces only an
+  old socket there, and refuses to start if anything else holds the
+  name. On Windows it is
+  `\\.\pipe\samara-browser`, created by the service as the first
+  instance, refusing remote clients, owned by SYSTEM, with a DACL that
+  gives users read and write but not `FILE_CREATE_PIPE_INSTANCE`, so no
+  user can serve an instance to other users' hosts. **The host checks
+  the endpoint before sending anything:** on macOS a socket owned by
+  root, in the directory `check_display_source` already vouched for; on
+  Windows a pipe whose owner is SYSTEM (a user can't make SYSTEM the
+  owner of a pipe they create), opened at identification level so a
+  squatter can't act as the user; when every instance is busy it waits
+  for one, up to 30 seconds, then answers "unavailable". Everything is
+  bounded before it is
+  read: a 4 KiB header (channel, URL up to 2,048 bytes, file name up to
+  255), at most 16 MiB of content, a declared
+  length checked before anything is allocated, 30 seconds per message,
+  four connections at once (more wait, on Windows, or are closed), one
+  message per connection. A malformed message is refused and the
+  connection closed. **The answer is no oracle:** one byte (taken, not
+  covered, refused) sent and the connection closed before the scan, the
+  same whatever matches, so a user can't probe a secret classifier
+  through it, nor time it: scanning runs off the connection in a single
+  worker with a queue of two, and findings go to the DLP lane without
+  waiting; when the lane is full they are dropped, with a warning,
+  rather than holding anything up. A finding names the user the OS reports for the connection (the
+  socket's peer uid; on Windows the client process's user, looked up by
+  the SYSTEM service), not a name in the message, and only the page's
+  origin, never its path or query (which can hold tokens). Content is
+  scanned with the same extraction limits as files (B8).
+  Residual (spoofing, out of scope for now): a user can submit content
+  that never went near a browser, or omit what did, so findings are as
+  good as the extension; a false finding is in their own name. On
+  Windows the client is identified by process id, which a process that
+  exits right after sending could in theory have reused. The host waits
+  up to 30 seconds for the answer on macOS; on Windows its pipe read has
+  no timeout (the server is SYSTEM's, already trusted). A connection
+  whose job is waiting for the queue keeps its slot, so a user flooding
+  the endpoint sees it busy for as long as scans take; scan time follows
+  the content's size and type far more than what matched, and is shared
+  by every user, so this is a coarse signal at best.
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
   `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
   driver, no entitlement, no `unsafe` in the sensors (ETW goes through

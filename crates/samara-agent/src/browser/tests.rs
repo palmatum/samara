@@ -129,6 +129,7 @@ fn compliant_only_when_enrolled_in_sync_and_the_server_says_so() {
             reason: None,
             failing: vec![],
             policy_version: 7,
+            dlp_channels: vec![],
         }
     );
     // The same verdict, but the agent hasn't synced for a while.
@@ -381,7 +382,7 @@ fn the_host_speaks_native_messaging_and_stops_at_bad_framing() {
         input.extend(frame(body));
     }
     let mut out = Vec::new();
-    serve(&s, me(), || NOW, &input[..], &mut out).unwrap();
+    serve(&s, me(), || NOW, no_submit, &input[..], &mut out).unwrap();
     let r = replies(&out);
     assert_eq!(r.len(), 6);
     assert_eq!(r[0]["type"], "state");
@@ -400,18 +401,168 @@ fn the_host_speaks_native_messaging_and_stops_at_bad_framing() {
     input.extend((MAX_REQUEST + 1).to_ne_bytes());
     input.extend(vec![b' '; MAX_REQUEST as usize + 1]);
     let mut out = Vec::new();
-    assert!(serve(&s, me(), || NOW, &input[..], &mut out).is_err());
+    assert!(serve(&s, me(), || NOW, no_submit, &input[..], &mut out).is_err());
     assert_eq!(replies(&out).len(), 1);
     // The largest allowed request is read.
     let mut big = br#"{"type":"state"}"#.to_vec();
     big.resize(MAX_REQUEST as usize, b' ');
     let mut out = Vec::new();
-    serve(&s, me(), || NOW, &frame(&big)[..], &mut out).unwrap();
+    serve(&s, me(), || NOW, no_submit, &frame(&big)[..], &mut out).unwrap();
     assert_eq!(replies(&out)[0]["type"], "state");
     // A message cut off part way.
     let mut cut = frame(br#"{"type":"state"}"#);
     cut.truncate(cut.len() - 2);
-    assert!(serve(&s, me(), || NOW, &cut[..], &mut Vec::new()).is_err());
+    assert!(serve(&s, me(), || NOW, no_submit, &cut[..], &mut Vec::new()).is_err());
     // A closed pipe before anything: a clean end.
-    serve(&s, me(), || NOW, &[][..], &mut Vec::new()).unwrap();
+    serve(&s, me(), || NOW, no_submit, &[][..], &mut Vec::new()).unwrap();
+}
+
+fn no_submit(_: &[u8]) -> Result<inbox::Answer> {
+    anyhow::bail!("no service")
+}
+
+#[test]
+fn the_host_hands_content_to_the_service_and_says_only_whether_it_was_taken() {
+    use base64::Engine as _;
+    let (dir, s) = store("scan");
+    enrolled(&s, "compliant", &[]);
+    let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+    let req = |channel: &str, name: &str, size: u64, data: &str| {
+        frame(
+            serde_json::json!({"type": "scan", "channel": channel, "url": "https://x.example/p?q",
+                               "name": name, "size": size, "data": data})
+            .to_string()
+            .as_bytes(),
+        )
+    };
+    let sent = std::cell::RefCell::new(Vec::new());
+    let submit = |m: &[u8]| {
+        sent.borrow_mut().push(m.to_vec());
+        Ok(inbox::Answer::Taken)
+    };
+    let mut input = req(inbox::PASTE, "", 0, &b64(b"hello"));
+    input.extend(req(inbox::UPLOAD, "a.csv", 1 << 30, &b64(b"x,y")));
+    // Refused before anything is sent.
+    input.extend(req("usb", "", 0, &b64(b"x")));
+    input.extend(req(inbox::PASTE, "", 0, "not base64!"));
+    input.extend(req(inbox::PASTE, "named", 0, &b64(b"x")));
+    let mut out = Vec::new();
+    serve(&s, me(), || NOW, submit, &input[..], &mut out).unwrap();
+    let r = replies(&out);
+    assert_eq!(r[0], serde_json::json!({"type": "scan", "scan": "taken"}));
+    assert_eq!(r[1]["scan"], "taken");
+    for e in &r[2..] {
+        assert_eq!(e["type"], "error", "{e}");
+    }
+    let sent = sent.into_inner();
+    assert_eq!(sent.len(), 2);
+    // What reaches the service is a well-formed message, with the size
+    // never below what was sent.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (h, d) = rt
+        .block_on(inbox::read_message(&mut &sent[0][..]))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (h.channel.as_str(), h.size, d.as_slice()),
+        (inbox::PASTE, 5, &b"hello"[..])
+    );
+    let (h, _) = rt
+        .block_on(inbox::read_message(&mut &sent[1][..]))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!((h.name.as_str(), h.size, h.len), ("a.csv", 1 << 30, 3));
+
+    // The service's answers pass through; failures say only "unavailable".
+    for (answer, said) in [
+        (Ok(inbox::Answer::NotCovered), "not_covered"),
+        (Ok(inbox::Answer::Refused), "unavailable"),
+        (Err(()), "unavailable"),
+    ] {
+        let submit = |_: &[u8]| answer.map_err(|()| anyhow::anyhow!("down"));
+        let mut out = Vec::new();
+        serve(
+            &s,
+            me(),
+            || NOW,
+            submit,
+            &req(inbox::PASTE, "", 0, &b64(b"x"))[..],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(replies(&out)[0]["scan"], said);
+    }
+
+    // Files that aren't the service's (on Unix, owned by someone else),
+    // or no service at all: nothing is sent.
+    let gone = Store::new(dir.0.join("missing"));
+    let mut cases = vec![(&gone, me())];
+    if cfg!(unix) {
+        cases.push((&s, me() + 1));
+    }
+    for (store, owner) in cases {
+        let called = std::cell::Cell::new(false);
+        let submit = |_: &[u8]| {
+            called.set(true);
+            Ok(inbox::Answer::Taken)
+        };
+        let mut out = Vec::new();
+        serve(
+            store,
+            owner,
+            || NOW,
+            submit,
+            &req(inbox::PASTE, "", 0, &b64(b"x"))[..],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(replies(&out)[0]["scan"], "unavailable");
+        assert!(!called.get());
+    }
+}
+
+#[test]
+fn the_extension_learns_which_dlp_channels_to_send() {
+    use samara_proto::v1::DlpRule;
+    let (_d, s) = store("channels");
+    enrolled(&s, "compliant", &[]);
+    let with = |channels: &[&str]| Policy {
+        dlp_rules: vec![DlpRule {
+            id: "r".into(),
+            detectors: vec!["us_ssn".into()],
+            channels: channels.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        }],
+        ..policy(vec![])
+    };
+    let channels = |p: &Policy| {
+        s.save_browser_rules(&BrowserRules::from_policy(p)).unwrap();
+        device_state(&s, me(), NOW).dlp_channels
+    };
+    assert!(
+        channels(&policy(vec![])).is_empty(),
+        "no rule, nothing sent"
+    );
+    assert_eq!(channels(&with(&["usb"])), Vec::<String>::new());
+    assert_eq!(channels(&with(&[inbox::PASTE])), vec![inbox::PASTE]);
+    assert_eq!(
+        channels(&with(&[])),
+        vec![inbox::UPLOAD, inbox::PASTE],
+        "a rule on every channel"
+    );
+    // A channel the extension doesn't know, from a tampered file, isn't
+    // passed on.
+    s.save_browser_rules(&BrowserRules {
+        dlp_channels: vec!["keylogger".into(), inbox::UPLOAD.into()],
+        ..BrowserRules::from_policy(&policy(vec![]))
+    })
+    .unwrap();
+    assert_eq!(
+        device_state(&s, me(), NOW).dlp_channels,
+        vec![inbox::UPLOAD]
+    );
 }

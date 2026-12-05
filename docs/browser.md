@@ -209,6 +209,43 @@ loads the extension into headless Chrome with a stand-in host and checks
 the blocking, the compliance changes, failing closed, frames, and that the
 agent's strings stay text. Both run in CI.
 
+## DLP: uploads and pastes
+
+The browser's DLP channels are `browser_upload` (a file chosen in a file
+input or dropped on a page) and `browser_paste` (text pasted into a page).
+They are set in the organization's DLP rules like any other channel (see
+[dlp.md](dlp.md)). The agent's side is done; the extension's content
+script, which captures the content, is next.
+
+- The device state the host reports lists the channels a rule covers
+  (`dlp_channels`). The extension sends content only for those, so with
+  no rule nothing leaves the page.
+- The extension sends `{"type": "scan", "channel", "url", "name", "size",
+  "data"}` (`data` in base64, at most 16 MiB; `size` is the whole file's,
+  if only part is sent). The host doesn't scan it: the policy can hold the
+  organization's own classifiers, which no user may read. It hands the
+  content to the agent service over a local endpoint, and answers
+  `{"type": "scan", "scan": "taken"}`, `"not_covered"` (no rule covers the
+  channel any more) or `"unavailable"` (the service couldn't be reached,
+  or isn't the service).
+- The answer is the same whatever the content matches, and is given
+  before the scan, so it can't be used to probe the classifiers.
+- The endpoint is a socket (`browser.sock`) in the service's data
+  directory on macOS, and the named pipe `\\.\pipe\samara-browser` on
+  Windows. Any local user can write to it, so the service bounds
+  everything (16 MiB of content, 4 KiB of header, URLs of 2,048 bytes and
+  names of 255, 30 seconds per message, four connections at once) and
+  refuses a malformed message by closing the connection. Before sending
+  anything, the host checks the endpoint is the service's: on macOS a
+  socket owned by root in the directory it already checks; on Windows a
+  pipe owned by SYSTEM, opened so the server can identify the user but
+  not act as them.
+- A finding names the user the operating system says connected, and only
+  the page's origin (`https://example.com`), never its path or query. An
+  upload's finding gives the file name and size. Uploads are read as
+  documents (Office files and zips, see [dlp.md](dlp.md#documents));
+  pastes as text. Findings are audited; warning and blocking come later.
+
 ## Managed browsers
 
 In the **Browser** tab, an admin can have agents manage Chrome, Edge or
@@ -285,5 +322,5 @@ managed preferences) with `plutil`, which keeps any other keys in them.
 ## Still to come
 - Closing open pages when a rule comes into force, reporting rules the
   browser refuses, and the release key.
-- DLP for uploads and pastes, starting with audit (channels
-  `browser_upload` and `browser_paste`, see [dlp.md](dlp.md)).
+- DLP for uploads and pastes: the extension's content script that
+  captures them (the agent's side is done, [above](#dlp-uploads-and-pastes)).

@@ -270,6 +270,16 @@ What the agent reads, and how much:
   Full Disk Access, granted by an MDM privacy profile, to read them;
   without it those files are unreadable and nothing is reported.
 
+## In the browser: uploads and pastes
+
+Channels `browser_upload` and `browser_paste`: what the browser extension
+sees chosen for upload or pasted into a page in Chrome or Edge. The
+extension hands it to the agent, which scans it like a file: uploads as
+documents (above), pastes as text, at most 16 MiB of either (beyond that
+the finding says `truncated`). The finding names the signed-in user and
+the page's origin, never its full address; an upload's names the file.
+How it gets there, and what the extension sends: [browser.md](browser.md#dlp-uploads-and-pastes).
+
 ## Blind spots
 
 - **Removable drives:**
@@ -295,6 +305,13 @@ What the agent reads, and how much:
     moved out of the home directory, or other providers' folders.
   - A user can make their sync folder a link to elsewhere; it is then
     skipped, not followed.
+- **Browser:**
+  - Only Chrome and Edge with the extension. Other browsers, other apps,
+    and the browser's own sync aren't seen, nor is what a page sends by
+    script without a file input, a drop or a paste (typed text, a form
+    filled in by script).
+  - A user can send the agent content that never went near a browser, a
+    false finding in their own name.
 
 - PDFs, images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and
   other archive formats (7z, rar, tar, gzip) are scanned as raw bytes.
