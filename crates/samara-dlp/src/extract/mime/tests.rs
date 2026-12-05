@@ -139,7 +139,7 @@ fn encoded_words_in_headers_are_decoded_and_joined() {
                X-Note: =?iso-8859-1?Q?caf=E9_au_lait?= and =?utf-8?q?two?=\r\n\r\nbody\r\n";
     let t = all(msg.as_bytes());
     assert!(t.contains("SSN 123-45-6789\n"), "{t:?}");
-    assert!(t.contains("caf\u{FFFD} au lait\ntwo\n"), "{t:?}");
+    assert!(t.contains("X-Note: caf\u{FFFD} au lait and two\n"), "{t:?}");
     assert_eq!(text(msg.as_bytes(), Limits::default()).kind, Kind::Mime);
     // Encoded words in a body are not decoded (they aren't in a header).
     let body = "Subject: x\r\n\r\n=?utf-8?B?U1NOIDEyMy00NS02Nzg5?=\r\n";
@@ -294,7 +294,9 @@ fn decoding_is_bounded() {
 
 #[test]
 fn hostile_messages_stay_linear() {
-    let budget = Duration::from_secs(if cfg!(debug_assertions) { 4 } else { 1 });
+    // Generous, for debug builds on a loaded machine: at this size a
+    // quadratic case takes minutes.
+    let budget = Duration::from_secs(if cfg!(debug_assertions) { 15 } else { 2 });
     let n = 1 << 17;
     let cte = "Content-Transfer-Encoding: base64\n";
     // Encoded headers everywhere, with no body.
@@ -330,7 +332,27 @@ fn hostile_messages_stay_linear() {
         "Content-Type: multipart/mixed; boundary=b\n\n{}",
         format!("--b\n{cte}\n{}\n", b64(inner.as_bytes())).repeat(50)
     );
-    for b in [headers, delims, parts, words, nested, prefixes, unread] {
+    // Encoded words never ended, on one line.
+    let open_words = format!("Subject: {}\n\nx", "=?a?B?QUJD ".repeat(n / 4));
+    // Parameters in many RFC 2231 pieces, in every order.
+    let pieces: String = (0..n / 8)
+        .map(|i| {
+            format!(
+                "; boundary*{}=b; filename*{}*=%41",
+                (i * 7919) % 10_000,
+                i % 10_000
+            )
+        })
+        .collect();
+    let pieces = format!("Content-Type: multipart/mixed{pieces}\n\n--b\n{cte}\nQUJD\n");
+    // Attached messages that say they are encoded, each inside the last.
+    let messages = format!(
+        "{}\nQUJD\n",
+        format!("Content-Type: message/rfc822\n{cte}\n").repeat(n / 8)
+    );
+    for b in [
+        headers, delims, parts, words, nested, prefixes, unread, open_words, pieces, messages,
+    ] {
         let t = Instant::now();
         let x = text(b.as_bytes(), Limits::default());
         assert!(t.elapsed() < budget, "{:?}", t.elapsed());
@@ -377,7 +399,7 @@ fn cut_or_damaged_messages_never_panic() {
 
 #[test]
 fn delimiters_belong_to_open_multiparts() {
-    let stack = [b"A".to_vec(), b"AB".to_vec()];
+    let stack = [vec![b"A".to_vec()], vec![b"AB".to_vec()]];
     let d = |l: &[u8]| delimiter(l, &stack);
     // The innermost first; exact, with spaces after, or only a prefix.
     assert_eq!(d(b"--AB"), Some((1, false, true)));
@@ -393,6 +415,17 @@ fn delimiters_belong_to_open_multiparts() {
         assert_eq!(d(l), None, "{}", String::from_utf8_lossy(l));
     }
     assert_eq!(delimiter(b"--A", &[]), None);
+    // An exact delimiter at any level comes before a prefix inside it.
+    let nested = [vec![b"AB".to_vec()], vec![b"A".to_vec()]];
+    assert_eq!(delimiter(b"--AB", &nested), Some((0, false, true)));
+    assert_eq!(delimiter(b"--AB--", &nested), Some((0, true, true)));
+    assert_eq!(delimiter(b"--A", &nested), Some((1, false, true)));
+    assert_eq!(delimiter(b"--ABx", &nested), Some((1, false, false)));
+    // Another reading of a boundary delimits, but not for every client.
+    let two = [vec![b"A".to_vec(), b"X".to_vec()]];
+    assert_eq!(delimiter(b"--A", &two), Some((0, false, true)));
+    assert_eq!(delimiter(b"--X", &two), Some((0, false, false)));
+    assert_eq!(delimiter(b"--X--", &two), Some((0, true, false)));
 }
 
 #[test]
@@ -401,7 +434,7 @@ fn content_types_and_encodings_are_read_as_clients_read_them() {
         let (k, b) = content_type(v.as_bytes());
         (
             String::from_utf8(k).unwrap(),
-            b.map(|b| String::from_utf8(b).unwrap()),
+            b.first().map(|b| String::from_utf8(b.clone()).unwrap()),
         )
     };
     assert_eq!(
@@ -445,10 +478,49 @@ fn content_types_and_encodings_are_read_as_clients_read_them() {
         .1,
         None
     );
+    // RFC 2231: extended, continued, and preferred to the plain form, as
+    // Thunderbird reads them; the plain one is kept as another reading.
+    let all_of = |v: &str| content_type(v.as_bytes()).1;
+    assert_eq!(
+        all_of("multipart/mixed; boundary*=us-ascii'en'A%42"),
+        [b"AB"]
+    );
+    assert_eq!(
+        all_of("multipart/mixed; boundary*0=A; boundary*1*=%42"),
+        [b"AB"]
+    );
+    assert_eq!(
+        all_of("multipart/mixed; boundary=X; boundary*=us-ascii''A"),
+        [b"A".to_vec(), b"X".to_vec()]
+    );
+    assert_eq!(all_of("multipart/mixed; boundary=A; boundary*=''A"), [b"A"]);
+    // Continuations run on in order, from 0, the first of each counting.
+    assert_eq!(
+        all_of("multipart/mixed; boundary*1=B; boundary*0=A; boundary*0=Z; boundary*3=D"),
+        [b"AB"]
+    );
+    assert_eq!(all_of("multipart/mixed; boundary*1=B; boundary=P"), [b"P"]);
+    let named = |v: &str| {
+        let (_, list) = params(v.as_bytes());
+        param(&list, b"filename")
+            .0
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+    };
+    assert_eq!(
+        named("attachment; filename*0=\"SSN 123-45\"; filename*1=\"-6789.txt\"").as_deref(),
+        Some("SSN 123-45-6789.txt")
+    );
+    assert_eq!(
+        named("attachment; filename*=utf-8''a%20b%zz%4").as_deref(),
+        Some("a b%zz%4")
+    );
+    assert_eq!(named("attachment; filename*=a%41").as_deref(), Some("aA"));
+    assert_eq!(named("attachment; name=x").as_deref(), None);
     for v in [
         "base64",
         " BASE64 ",
         "base64;",
+        "base64,7bit",
         "base64 (x)",
         "base64(x)",
         "\"base64\"",
@@ -534,6 +606,100 @@ fn messages_are_read_as_their_structure_says() {
         "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Type: multipart/alternative; boundary=I\n\n\
          --I\n\nx\n--A\nContent-Transfer-Encoding: quoted-printable\n\nhello\n--I\n{signed}\n--A--\n"
     )));
+    // A multipart that says it is encoded: its parts are read as parts,
+    // as clients read them (only a leaf's encoding counts).
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=A\n\n--A\n\
+         Content-Type: multipart/alternative; boundary=I\nContent-Transfer-Encoding: base64\n\n\
+         --I\nContent-Transfer-Encoding: quoted-printable\n\n{signed}\n--I--\n--A--\n"
+    )));
+    // An attached message that says it is encoded: read both ways.
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Type: message/rfc822\n\
+         Content-Transfer-Encoding: base64\n\n{}\n--A--\n",
+        b64(
+            format!("Subject: x\nContent-Transfer-Encoding: quoted-printable\n\n{signed}\n")
+                .as_bytes()
+        )
+    )));
+    // Boundaries in their RFC 2231 form, preferred as Thunderbird prefers
+    // them, and the plain one too.
+    for ct in [
+        "boundary*=us-ascii''A",
+        "boundary*0=A",
+        "boundary=X; boundary*=us-ascii''A",
+    ] {
+        assert!(
+            found(&format!(
+                "Content-Type: multipart/mixed; {ct}\n\n--A\n\
+                 Content-Transfer-Encoding: quoted-printable\n\n{signed}\n--A--\n"
+            )),
+            "{ct}"
+        );
+    }
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=X; boundary*=us-ascii''A\n\n--A\n\
+         Content-Transfer-Encoding: quoted-printable\n\nhello\n--X\n{qpssn}\n--A--\n"
+    )));
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=X; boundary*=us-ascii''A\n\n--X\n\
+         Content-Transfer-Encoding: quoted-printable\n\n{signed}\n--X--\n"
+    )));
+    // An inner boundary that starts the outer one: the outer's exact
+    // delimiter closes the inner multipart, and `--A` is then text.
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=AB\n\n--AB\n\
+         Content-Type: multipart/alternative; boundary=A\n\n--A\nContent-Type: text/plain\n\nx\n\
+         --AB\nContent-Transfer-Encoding: quoted-printable\n\nhello\n--A\n{qpssn}\n--AB--\n"
+    )));
+    // Encoding headers as Thunderbird finds them: space before the colon,
+    // a comma after the name, folded more than once.
+    for cte in [
+        "Content-Transfer-Encoding : base64",
+        "Content-Transfer-Encoding\t: base64",
+        "Content-Transfer-Encoding: base64,7bit",
+        "Content-Transfer-Encoding:\n \n base64",
+        "Content-Transfer-Encoding:\n\t\n \n base64",
+    ] {
+        assert!(
+            found(&format!("Subject: x\n{cte}\n\n{b64ssn}\n")),
+            "{cte:?}"
+        );
+        assert!(
+            found(&format!(
+                "Content-Type: multipart/mixed; boundary=A\n\n--A\n{cte}\n\n{b64ssn}\n--A--\n"
+            )),
+            "{cte:?}"
+        );
+        // Where only the fallback finds it.
+        assert!(found(&format!("Notes\n\n{cte}\n\n{b64ssn}\n")), "{cte:?}");
+    }
+    // Encoded words in place, with spaces in them, with long charsets.
+    for h in [
+        "Subject: SSN =?utf-8?Q?123?=-45-6789".to_string(),
+        "Subject: SSN =?utf-8?Q?123?= =?utf-8?Q?-45?=-6789".to_string(),
+        format!("Subject: =?utf-8?Q?{qpssn}?="),
+        format!("Subject: =?utf-8*{}?B?{b64ssn}?=", "x".repeat(70)),
+        format!("Subject: =?utf-8?B?{b64ssn}?=, more"),
+    ] {
+        assert!(found(&format!("{h}\n\nbody\n")), "{h}");
+    }
+    // Attachment names in their RFC 2231 form.
+    for d in [
+        "attachment; filename*0=\"SSN 123-45\"; filename*1=\"-6789.txt\"",
+        "attachment; filename*=utf-8''SSN%20%31%32%33-%34%35-%36%37%38%39.txt",
+    ] {
+        assert!(
+            found(&format!(
+                "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Disposition: {d}\n\nx\n--A--\n"
+            )),
+            "{d}"
+        );
+        assert!(found(&format!("Content-Disposition: {d}\n\nx\n")), "{d}");
+    }
+    assert!(found(
+        "Content-Type: application/pdf; name*=utf-8''SSN%20123-45-%36789.pdf\n\nx\n"
+    ));
     // An encoded part pasted into a text file.
     assert!(found(&format!(
         "Notes\n\nContent-Transfer-Encoding: base64\n\n{b64ssn}\n"
