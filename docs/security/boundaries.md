@@ -843,7 +843,7 @@ alters its state, or silences it.
   owner of a pipe they create), opened at identification level so a
   squatter can't act as the user. Everything is bounded before it is
   read: a 4 KiB header (channel, URL up to 2,048 bytes, file name up to
-  255, no control characters), at most 16 MiB of content, a declared
+  255), at most 16 MiB of content, a declared
   length checked before anything is allocated, 30 seconds per message,
   four connections at once (more are closed). A malformed message is
   refused and the connection closed. **The answer is no oracle:** one
