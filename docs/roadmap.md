@@ -10,6 +10,10 @@ Items marked **needs you** need something only the maintainers can provide,
 such as Apple or Microsoft sign-off or signing certificates. Work goes on
 around them, in order, and they stay listed until they are done.
 
+PR numbers up to #35 are from the repository before 2026-12-05, when it
+was recreated to remove data from its history; those PRs are gone. Later
+items cite the new repository's PRs as `r2#N`.
+
 ## Shipped
 
 **Foundation**
@@ -83,7 +87,7 @@ rest.
       scans it (channels `browser_upload`, `browser_paste`) and reports
       the user and the page's origin; the device state tells the
       extension which channels to send, see
-      [browser.md](browser.md#dlp-uploads-and-pastes) (#33).
+      [browser.md](browser.md#dlp-uploads-and-pastes) (r2#1).
     - [ ] The extension's content script: pastes, file inputs and drops,
       tested in headless Chrome.
   - URL blocking, by exact URL or domain, and by regular expression.

@@ -97,6 +97,106 @@ fn findings_name_the_user_and_only_the_origin() {
     assert!(findings(&s, &h, b"hello", "alice").is_empty());
 }
 
+fn zip(entries: &[(&str, &[u8], zip::CompressionMethod)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for &(name, data, method) in entries {
+        w.start_file(
+            name,
+            zip::write::SimpleFileOptions::default().compression_method(method),
+        )
+        .unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+#[test]
+fn uploads_are_read_as_documents() {
+    // An SSN inside a compressed zip entry is only seen once extracted.
+    let s = scanner(&[]);
+    let text = ssn();
+    let doc = zip(&[(
+        "notes.txt",
+        text.as_bytes(),
+        zip::CompressionMethod::Deflated,
+    )]);
+    assert!(!doc.windows(text.len()).any(|w| w == text.as_bytes()));
+    let h = header(UPLOAD, "https://x.example/", "notes.zip", &doc);
+    let e = findings(&s, &h, &doc, "alice");
+    assert_eq!(e.len(), 1, "found inside the archive");
+    let v = violation(&e[0]);
+    assert!(!v.truncated);
+    assert_eq!(v.skipped, 0);
+    // An entry that can't be read is counted, and one cut off by the
+    // extraction limits marks the finding truncated.
+    let mut doc = zip(&[
+        (
+            "notes.txt",
+            text.as_bytes(),
+            zip::CompressionMethod::Deflated,
+        ),
+        (
+            "big.txt",
+            &vec![b'a'; 33 << 20],
+            zip::CompressionMethod::Deflated,
+        ),
+    ]);
+    // Make the second entry's method one nothing reads (99), in both its
+    // local header and the central directory.
+    let mut seen = 0;
+    for sig in [&b"PK\x03\x04"[..], &b"PK\x01\x02"[..]] {
+        let at: Vec<usize> = doc
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == sig)
+            .map(|(i, _)| i)
+            .collect();
+        let off = if sig[2] == 3 { 8 } else { 10 };
+        doc[at[1] + off] = 99;
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+    let h = header(UPLOAD, "https://x.example/", "notes.zip", &doc);
+    let e = findings(&s, &h, &doc, "alice");
+    assert_eq!(e.len(), 1);
+    assert_eq!(violation(&e[0]).skipped, 1);
+    let big = zip(&[
+        (
+            "notes.txt",
+            text.as_bytes(),
+            zip::CompressionMethod::Deflated,
+        ),
+        (
+            "big.txt",
+            &vec![b'a'; 33 << 20],
+            zip::CompressionMethod::Deflated,
+        ),
+    ]);
+    let h = header(UPLOAD, "https://x.example/", "notes.zip", &big);
+    let e = findings(&s, &h, &big, "alice");
+    assert_eq!(e.len(), 1);
+    assert!(violation(&e[0]).truncated, "cut off by the text limit");
+    // A paste is text: the same archive pasted isn't opened.
+    let doc = zip(&[(
+        "notes.txt",
+        text.as_bytes(),
+        zip::CompressionMethod::Deflated,
+    )]);
+    let h = header(PASTE, "https://x.example/", "", &doc);
+    assert!(findings(&s, &h, &doc, "alice").is_empty());
+}
+
+#[test]
+fn answers_read_back_as_sent() {
+    for a in [Answer::Taken, Answer::NotCovered, Answer::Refused] {
+        assert_eq!(Answer::from_byte(a as u8), Some(a));
+    }
+    for b in [0, 4, 255] {
+        assert_eq!(Answer::from_byte(b), None);
+    }
+}
+
 #[test]
 fn origins_never_carry_more_than_scheme_and_host() {
     assert_eq!(
@@ -172,10 +272,21 @@ async fn messages_round_trip_and_limits_hold() {
     assert!(read_message(&mut r).await.unwrap().unwrap().is_ok());
     assert!(read_message(&mut r).await.unwrap().is_none());
 
-    // A header over the limit isn't read.
-    let mut big = ((MAX_HEADER + 1) as u32).to_le_bytes().to_vec();
-    big.extend(vec![b' '; MAX_HEADER + 1]);
+    // A header over the limit isn't read, even a well-formed one.
+    let mut long = h.clone();
+    let base = serde_json::to_vec(&long).unwrap().len();
+    long.url.push_str(&"a".repeat(MAX_HEADER + 1 - base));
+    let j = serde_json::to_vec(&long).unwrap();
+    assert_eq!(j.len(), MAX_HEADER + 1);
+    let mut big = (j.len() as u32).to_le_bytes().to_vec();
+    big.extend(j);
+    big.extend_from_slice(b"abc");
     assert!(matches!(read(&big).await, Some(Err(Bad::Frame(_)))));
+    // Nor is more content than the limit, by the sender either.
+    let over = vec![0; MAX_DATA + 1];
+    assert!(encode(&header(UPLOAD, "", "", &over), &over).is_err());
+    let full = vec![0; MAX_DATA];
+    assert!(encode(&header(UPLOAD, "", "", &full), &full).is_ok());
     // Content over the limit isn't read either.
     let over = Header {
         len: MAX_DATA as u64 + 1,
@@ -395,9 +506,10 @@ async fn a_slow_sender_is_dropped() {
     let (mut client, server) = tokio::io::duplex(1024);
     let task = tokio::spawn(serve_connection(server, "alice".into(), rx, jobs));
     // Half a length, then nothing.
+    let start = tokio::time::Instant::now();
     client.write_all(&[1, 0]).await.unwrap();
-    tokio::time::advance(DEADLINE + Duration::from_secs(1)).await;
     task.await.unwrap();
+    assert!(start.elapsed() <= DEADLINE + Duration::from_secs(1));
     let mut rest = vec![];
     client.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty());
@@ -506,20 +618,46 @@ async fn the_socket_serves_every_user_and_hosts_check_its_owner() {
 
     // A host refuses a socket that isn't the service's account's.
     let p = path.clone();
-    let wrong = tokio::task::spawn_blocking(move || submit_socket(&p, me + 1, b""))
+    let m2 = msg.clone();
+    let wrong = tokio::task::spawn_blocking(move || submit_socket(&p, me + 1, &m2))
         .await
         .unwrap();
-    assert!(wrong.is_err());
+    assert!(
+        wrong.is_err(),
+        "the service's socket, but not the owner asked for"
+    );
     // Or something that isn't a socket, or a link to the real one.
     let file = dir.join("file");
     std::fs::write(&file, "").unwrap();
     assert!(submit_socket(&file, me, b"").is_err());
     let link = dir.join("link");
     std::os::unix::fs::symlink(&path, &link).unwrap();
-    let wrong = tokio::task::spawn_blocking(move || submit_socket(&link, me, &msg))
+    let m2 = msg.clone();
+    let wrong = tokio::task::spawn_blocking(move || submit_socket(&link, me, &m2))
         .await
         .unwrap();
     assert!(wrong.is_err());
+
+    // A socket that never answers doesn't hold the host up. (On a thread
+    // of its own, so a host that waits forever fails rather than hangs.)
+    let silent = dir.join("silent");
+    let listener = std::os::unix::net::UnixListener::bind(&silent).unwrap();
+    let held = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
+    let (done, finished) = std::sync::mpsc::channel();
+    let m2 = msg.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(submit_socket_within(
+            &silent,
+            me,
+            &m2,
+            Duration::from_millis(300),
+        ));
+    });
+    let r = finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the host waited on a silent socket");
+    assert!(r.is_err());
+    drop(held.join());
 
     // Restarted: the old socket is replaced.
     let (sink, _q) = crate::collectors::queue(16);

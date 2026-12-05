@@ -831,8 +831,10 @@ alters its state, or silences it.
   host, which passes them to the service to scan (the policy's own
   classifiers are secret, so the user-run host never sees the scanner).
   On macOS the endpoint is `browser.sock` in the root-owned data
-  directory, mode `0666`; the service replaces only an old socket there
-  and refuses to start if anything else holds the name. On Windows it is
+  directory, mode `0666`; the service binds only after checking that the
+  directory is root's and not group- or world-writable, replaces only an
+  old socket there, and refuses to start if anything else holds the
+  name. On Windows it is
   `\\.\pipe\samara-browser`, created by the service as the first
   instance, refusing remote clients, owned by SYSTEM, with a DACL that
   gives users read and write but not `FILE_CREATE_PIPE_INSTANCE`, so no
@@ -845,11 +847,15 @@ alters its state, or silences it.
   read: a 4 KiB header (channel, URL up to 2,048 bytes, file name up to
   255), at most 16 MiB of content, a declared
   length checked before anything is allocated, 30 seconds per message,
-  four connections at once (more are closed). A malformed message is
-  refused and the connection closed. **The answer is no oracle:** one
-  byte (taken, not covered, refused) sent before the scan and the same
-  whatever matches, so a user can't probe a secret classifier through
-  it. A finding names the user the OS reports for the connection (the
+  four connections at once (more wait, on Windows, or are closed), one
+  message per connection. A malformed message is refused and the
+  connection closed. **The answer is no oracle:** one byte (taken, not
+  covered, refused) sent and the connection closed before the scan, the
+  same whatever matches, so a user can't probe a secret classifier
+  through it, nor time it: scanning runs off the connection in a single
+  worker with a queue of two, and findings go to the DLP lane without
+  waiting; when the lane is full they are dropped, with a warning,
+  rather than holding anything up. A finding names the user the OS reports for the connection (the
   socket's peer uid; on Windows the client process's user, looked up by
   the SYSTEM service), not a name in the message, and only the page's
   origin, never its path or query (which can hold tokens). Content is
@@ -860,7 +866,11 @@ alters its state, or silences it.
   Windows the client is identified by process id, which a process that
   exits right after sending could in theory have reused. The host waits
   up to 30 seconds for the answer on macOS; on Windows its pipe read has
-  no timeout (the server is SYSTEM's, already trusted).
+  no timeout (the server is SYSTEM's, already trusted). A connection
+  whose job is waiting for the queue keeps its slot, so a user flooding
+  the endpoint sees it busy for as long as scans take; scan time follows
+  the content's size and type far more than what matched, and is shared
+  by every user, so this is a coarse signal at best.
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
   `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
   driver, no entitlement, no `unsafe` in the sensors (ETW goes through

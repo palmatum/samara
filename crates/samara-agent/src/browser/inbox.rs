@@ -382,6 +382,16 @@ pub async fn run_socket(
 /// directory (`Store::check_display_source`).
 #[cfg(unix)]
 pub fn submit_socket(path: &std::path::Path, owner: u32, msg: &[u8]) -> Result<Answer> {
+    submit_socket_within(path, owner, msg, DEADLINE)
+}
+
+#[cfg(unix)]
+fn submit_socket_within(
+    path: &std::path::Path,
+    owner: u32,
+    msg: &[u8],
+    wait: Duration,
+) -> Result<Answer> {
     use std::io::{Read, Write};
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let m = std::fs::symlink_metadata(path).context("the agent isn't listening")?;
@@ -391,8 +401,8 @@ pub fn submit_socket(path: &std::path::Path, owner: u32, msg: &[u8]) -> Result<A
         path.display()
     );
     let mut s = std::os::unix::net::UnixStream::connect(path).context("connecting to the agent")?;
-    s.set_write_timeout(Some(DEADLINE))?;
-    s.set_read_timeout(Some(DEADLINE))?;
+    s.set_write_timeout(Some(wait))?;
+    s.set_read_timeout(Some(wait))?;
     s.write_all(msg)?;
     let mut b = [0u8; 1];
     s.read_exact(&mut b).context("reading the agent's answer")?;
