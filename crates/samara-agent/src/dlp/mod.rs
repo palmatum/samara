@@ -14,6 +14,7 @@
 //! alerts (docs/dlp.md).
 
 pub mod cloud;
+pub mod print;
 pub mod volumes;
 pub mod watch;
 
@@ -30,6 +31,7 @@ pub const MAX_READ: u64 = 64 << 20;
 /// Channel names, as in the policy (docs/dlp.md).
 pub const USB: &str = "usb";
 pub const CLOUD_SYNC: &str = "cloud_sync";
+pub const PRINT: &str = "print";
 
 /// The organization's DLP policy, ready to scan with.
 #[derive(Debug, Default)]

@@ -505,6 +505,7 @@ async fn files_saved_to_a_sync_folder_are_reported_as_cloud_sync() {
         path: folder.clone(),
         anchor: homes.clone(),
         channel: CLOUD_SYNC,
+        quiet: super::watch::QUIET,
     }]);
     let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -558,4 +559,74 @@ fn a_second_name_for_someone_else_s_file_is_refused() {
     );
     assert!(checked(&open("single.txt"), Some(foreign)).is_ok());
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spooled_print_jobs_are_reported_named_from_their_attributes() {
+    use super::print::tests::control;
+    let spool = canon(&tmp("spool"));
+    // Made before watching starts, so the watch on it is in place.
+    std::fs::create_dir_all(spool.join("tmp")).unwrap();
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let (fixed, _) = Fixed::new(vec![Root {
+        quiet: Duration::from_secs(1),
+        ..Root::at(spool.clone(), PRINT)
+    }]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    // The job's attributes hold SSNs too, in its title: they aren't a
+    // document, and aren't scanned. Nor is what the filters leave in tmp.
+    let title = format!("Payroll {two}");
+    std::fs::write(
+        spool.join("c00007"),
+        control(&[
+            (0x45, "printer-uri", b"ipp://localhost/printers/Office"),
+            (0x42, "job-originating-user-name", b"alice"),
+            (0x42, "job-name", title.as_bytes()),
+        ]),
+    )
+    .unwrap();
+    std::fs::write(spool.join("tmp").join("d00007-001"), &two).unwrap();
+    std::fs::write(spool.join("d00007-001"), &two).unwrap();
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("a finding for the spooled document");
+    assert_eq!(v.channel, "print");
+    assert_eq!(rules_of(std::slice::from_ref(&v)), ["ssn"]);
+    let named = format!("\"Payroll {}\u{FFFD}{}\" printed to Office", ssn(1), ssn(2));
+    assert_eq!(v.resource, named);
+    assert_eq!(v.process.unwrap().user, "alice");
+    assert_eq!(v.size, two.len() as u64);
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(5))
+            .await
+            .is_none()
+    );
+    // A job whose attributes aren't written yet still counts.
+    std::fs::write(spool.join("d00008-001"), &two).unwrap();
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("a finding for a job with no attributes");
+    assert_eq!(v.resource, "a job printed to a printer");
+    task.abort();
+    std::fs::remove_dir_all(&spool).unwrap();
+}
+
+#[tokio::test]
+async fn the_print_spool_is_watched_only_where_there_is_one() {
+    let roots = super::watch::Print.roots().await;
+    #[cfg(target_os = "macos")]
+    if Path::new(super::print::SPOOL).is_dir() {
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].channel, PRINT);
+        assert_eq!(roots[0].quiet, super::print::QUIET);
+        return;
+    }
+    assert!(roots.is_empty());
 }
