@@ -474,7 +474,7 @@ fn open_shadow(
             anchor: &root.anchor,
             root: &root.path,
         };
-        let f = super::open_inside(place, &shadow).ok().map(|(f, _)| f);
+        let f = open_shadow_file(place, &shadow);
         eprintln!(
             "DIAG {} open_shadow {shadow:?} for {job:?}: {} (plain open: {:?}, len {:?})",
             diag_ms(),
@@ -504,8 +504,7 @@ fn hold(root: &Root, path: &Path) -> Option<Held> {
     let shadow = root
         .spool
         .job_file(&root.path, path)
-        .and_then(|d| super::open_inside(place, &d).ok())
-        .map(|(f, _)| f);
+        .and_then(|d| open_shadow_file(place, &d));
     let want = root.spool.job_file(&root.path, path);
     eprintln!(
         "DIAG {} hold {path:?}: shadow {} (want {want:?}, plain open: {:?}, len {:?}); dir: {:?}",
@@ -522,6 +521,36 @@ fn hold(root: &Root, path: &Path) -> Option<Held> {
             .collect::<Vec<_>>())
     );
     Some(Held { file, shadow })
+}
+
+/// How long a shadow file the spooler has open (it shares it with no
+/// reader while writing it) is waited for, at most, and how often it is
+/// tried.
+const SHADOW_WAIT: Duration = Duration::from_secs(2);
+const SHADOW_RETRY: Duration = Duration::from_millis(10);
+
+/// Open a job's shadow file: if it is there but can't be opened yet (the
+/// spooler is writing it), tried again until it can, it is gone, or
+/// [`SHADOW_WAIT`] has passed.
+fn open_shadow_file(place: super::Place, path: &Path) -> Option<std::fs::File> {
+    let start = Instant::now();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        if let Ok((f, _)) = super::open_inside(place, path) {
+            eprintln!("DIAG {} shadow opened after {tries} tries", diag_ms());
+            return Some(f);
+        }
+        if std::fs::symlink_metadata(path).is_err() || start.elapsed() >= SHADOW_WAIT {
+            eprintln!(
+                "DIAG {} shadow given up after {tries} tries ({:?})",
+                diag_ms(),
+                std::fs::symlink_metadata(path).map(|m| m.len())
+            );
+            return None;
+        }
+        std::thread::sleep(SHADOW_RETRY);
+    }
 }
 
 fn diag_ms() -> u128 {
