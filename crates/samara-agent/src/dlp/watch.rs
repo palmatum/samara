@@ -266,6 +266,8 @@ pub(super) async fn run_with(
                     let opened = opened.clone();
                     tokio::task::spawn_blocking(move || {
                         let h = hold(&root, &p);
+                        #[cfg(test)]
+                        tests::hold_delay(&root.path);
                         let _ = opened.blocking_send((p, h));
                     });
                 } else if let Some(root) = root
@@ -279,15 +281,7 @@ pub(super) async fn run_with(
                 {
                     // The shadow file of a job held before it was there.
                     holding.insert(p.clone());
-                    let shadowed = shadowed.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let place = super::Place {
-                            anchor: &root.anchor,
-                            root: &root.path,
-                        };
-                        let f = super::open_inside(place, &p).ok().map(|(f, _)| f);
-                        let _ = shadowed.blocking_send((job, p, f));
-                    });
+                    open_shadow(root, job, p, shadowed.clone());
                 }
             }
             Some((job, p, f)) = shadows.recv() => {
@@ -304,7 +298,24 @@ pub(super) async fn run_with(
                 if let Some(h) = h
                     && pending.contains_key(&p)
                 {
-                    held.insert(p, h);
+                    // Its shadow file, if written since the hold looked
+                    // for it but before the hold was kept here (so not
+                    // matched to it when written): opened now.
+                    let late = if h.shadow.is_none() && holding.len() < MAX_HOLDING {
+                        owner(&watchers, &p).and_then(|w| {
+                            let want = w.root.spool.job_file(&w.root.path, &p);
+                            let shadow = pending.keys().find(|q| same_name(want.clone(), q))?;
+                            Some((w.root.clone(), shadow.clone()))
+                        })
+                    } else {
+                        None
+                    };
+                    held.insert(p.clone(), h);
+                    if let Some((root, shadow)) = late
+                        && holding.insert(shadow.clone())
+                    {
+                        open_shadow(root, p, shadow, shadowed.clone());
+                    }
                 }
             }
             changed = scanner.changed() => {
@@ -443,6 +454,24 @@ fn same_name(a: Option<PathBuf>, b: &Path) -> bool {
                 .zip(b.file_name())
                 .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
     })
+}
+
+/// Open `shadow`, the shadow file of `job` (held), off the watch loop, and
+/// send it back to be kept with the job.
+fn open_shadow(
+    root: Root,
+    job: PathBuf,
+    shadow: PathBuf,
+    shadowed: mpsc::Sender<(PathBuf, PathBuf, Option<std::fs::File>)>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let place = super::Place {
+            anchor: &root.anchor,
+            root: &root.path,
+        };
+        let f = super::open_inside(place, &shadow).ok().map(|(f, _)| f);
+        let _ = shadowed.blocking_send((job, shadow, f));
+    });
 }
 
 /// Spool files held open at once, at most.
@@ -655,8 +684,22 @@ fn pass_on(res: notify::Result<notify::Event>, tx: &mpsc::Sender<PathBuf>, misse
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// How long holds in a spool wait before they are kept, for tests that
+    /// need a file written in between: (the spool, the wait).
+    pub(in super::super) static HOLD_DELAY: std::sync::Mutex<Option<(PathBuf, Duration)>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn hold_delay(spool: &Path) {
+        let delay = HOLD_DELAY.lock().unwrap().clone();
+        if let Some((s, d)) = delay
+            && s == spool
+        {
+            std::thread::sleep(d);
+        }
+    }
 
     #[test]
     fn what_the_watcher_cannot_pass_on_is_counted() {

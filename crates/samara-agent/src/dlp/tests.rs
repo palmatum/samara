@@ -782,6 +782,45 @@ async fn windows_print_jobs_are_held_from_the_first_write_and_named_from_their_s
     std::fs::remove_dir_all(&elsewhere).unwrap();
 }
 
+/// A shadow file written while its job is being held (after the hold
+/// looked for it, before the hold was kept) still names the job, though
+/// both are gone by the time it is scanned. The hold is made to take long
+/// enough to write it in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shadow_written_while_its_job_is_being_held_still_names_it() {
+    use super::print::tests::shadow;
+    let spool = canon(&tmp("winspool-race"));
+    *super::watch::tests::HOLD_DELAY.lock().unwrap() =
+        Some((spool.clone(), Duration::from_millis(1000)));
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let (fixed, _) = Fixed::new(vec![Root {
+        quiet: Duration::from_secs(4),
+        spool: Spool::Windows,
+        ..Root::at(spool.clone(), PRINT)
+    }]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    std::fs::write(spool.join("00011.SPL"), &two).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    std::fs::write(spool.join("00011.SHD"), shadow("alice", "Racing", "Office")).unwrap();
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    std::fs::remove_file(spool.join("00011.SPL")).unwrap();
+    std::fs::remove_file(spool.join("00011.SHD")).unwrap();
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("a finding for the job");
+    assert_eq!(v.resource, "\"Racing\" printed to Office");
+    assert_eq!(v.process.unwrap().user, "alice");
+    task.abort();
+    std::fs::remove_dir_all(&spool).unwrap();
+}
+
 /// Spool files written while too many files already wait aren't held open
 /// either: held for nothing, they'd fill the files held for good, and no
 /// job would be held again.
