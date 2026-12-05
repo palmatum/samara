@@ -778,9 +778,11 @@ async fn the_pipe_takes_users_and_only_its_server_answers() {
         // Anyone else can't make SYSTEM the owner of a pipe they create.
         let e = create_pipe_as(&name, PIPE_SDDL, true).unwrap_err();
         assert!(format!("{e:#}").contains("creating the pipe"), "{e:#}");
-        // A second first instance of a name is refused.
-        let first = create_pipe_as(&name, "D:P(A;;GA;;;WD)", true).unwrap();
-        assert!(create_pipe_as(&name, "D:P(A;;GA;;;WD)", true).is_err());
+        // A second first instance of a name is refused. (A fresh name: the
+        // instances above may not be gone yet.)
+        let fresh = format!("{name}-first");
+        let first = create_pipe_as(&fresh, "D:P(A;;GA;;;WD)", true).unwrap();
+        assert!(create_pipe_as(&fresh, "D:P(A;;GA;;;WD)", true).is_err());
         drop(first);
     }
 }
