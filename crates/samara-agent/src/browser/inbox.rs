@@ -608,16 +608,47 @@ pub fn submit_pipe(msg: &[u8]) -> Result<Answer> {
 
 #[cfg(windows)]
 fn submit_pipe_at(name: &str, msg: &[u8]) -> Result<Answer> {
+    submit_pipe_within(name, msg, DEADLINE)
+}
+
+/// Like [`submit_pipe_at`], waiting up to `wait` for a free instance when
+/// all are busy (the service is between connections, or serving others).
+#[cfg(windows)]
+fn submit_pipe_within(name: &str, msg: &[u8], wait: Duration) -> Result<Answer> {
     use std::io::{Read, Write};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
     const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
     const SECURITY_IDENTIFICATION: u32 = 1 << 16;
-    let mut f = std::fs::OpenOptions::new()
-        .access_mode(PIPE_ACCESS)
-        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
-        .open(name)
-        .context("the agent isn't listening")?;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let until = std::time::Instant::now() + wait;
+    let mut f = loop {
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(PIPE_ACCESS)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(name);
+        match opened {
+            Ok(f) => break f,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(e).context("the agent is busy");
+                }
+                // Returns when an instance is free, or at the timeout (then
+                // the next open says busy again and the deadline decides).
+                let ms = left.as_millis().clamp(1, u32::MAX as u128) as u32;
+                // SAFETY: `wide` is a NUL-terminated UTF-16 string that
+                // outlives the call.
+                #[allow(unsafe_code)]
+                unsafe {
+                    WaitNamedPipeW(wide.as_ptr(), ms)
+                };
+            }
+            Err(e) => return Err(e).context("the agent isn't listening"),
+        }
+    };
     anyhow::ensure!(
         owned_by_system(f.as_raw_handle()),
         "the pipe isn't the agent's"

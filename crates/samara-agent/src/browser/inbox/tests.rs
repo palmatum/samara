@@ -743,11 +743,26 @@ async fn the_pipe_takes_users_and_only_its_server_answers() {
     let c = open_client(&name);
     assert_eq!(owned_by_system(c.as_raw_handle()), is_system());
     drop(c);
+    // That instance is used up (its server never took the next client):
+    // a host waits for another, and gives up at its deadline.
+    let start = std::time::Instant::now();
+    let e = submit_pipe_within(&name, b"x", Duration::from_millis(300)).unwrap_err();
+    assert!(format!("{e:#}").contains("busy"), "{e:#}");
+    assert!(start.elapsed() >= Duration::from_millis(250));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // An instance that frees up while it waits is the one it opens.
+    let n2 = name.clone();
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        create_pipe_as(&n2, "D:P(A;;GA;;;WD)", false).unwrap()
+    });
+    let r = submit_pipe_within(&name, b"x", Duration::from_secs(10));
+    let second = later.join().unwrap();
     if !is_system() {
-        let e = submit_pipe_at(&name, b"x").unwrap_err();
+        let e = r.unwrap_err();
         assert!(format!("{e:#}").contains("isn't the agent's"), "{e:#}");
     }
-    drop(other);
+    drop((second, other));
 
     if is_system() {
         // The service: its pipe is SYSTEM's, and only one may hold it.

@@ -424,7 +424,7 @@ fn no_submit(_: &[u8]) -> Result<inbox::Answer> {
 #[test]
 fn the_host_hands_content_to_the_service_and_says_only_whether_it_was_taken() {
     use base64::Engine as _;
-    let (_d, s) = store("scan");
+    let (dir, s) = store("scan");
     enrolled(&s, "compliant", &[]);
     let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
     let req = |channel: &str, name: &str, size: u64, data: &str| {
@@ -497,24 +497,32 @@ fn the_host_hands_content_to_the_service_and_says_only_whether_it_was_taken() {
         assert_eq!(replies(&out)[0]["scan"], said);
     }
 
-    // Files that aren't the service's: nothing is sent.
-    let called = std::cell::Cell::new(false);
-    let submit = |_: &[u8]| {
-        called.set(true);
-        Ok(inbox::Answer::Taken)
-    };
-    let mut out = Vec::new();
-    serve(
-        &s,
-        me() + 1,
-        || NOW,
-        submit,
-        &req(inbox::PASTE, "", 0, &b64(b"x"))[..],
-        &mut out,
-    )
-    .unwrap();
-    assert_eq!(replies(&out)[0]["scan"], "unavailable");
-    assert!(!called.get());
+    // Files that aren't the service's (on Unix, owned by someone else),
+    // or no service at all: nothing is sent.
+    let gone = Store::new(dir.0.join("missing"));
+    let mut cases = vec![(&gone, me())];
+    if cfg!(unix) {
+        cases.push((&s, me() + 1));
+    }
+    for (store, owner) in cases {
+        let called = std::cell::Cell::new(false);
+        let submit = |_: &[u8]| {
+            called.set(true);
+            Ok(inbox::Answer::Taken)
+        };
+        let mut out = Vec::new();
+        serve(
+            store,
+            owner,
+            || NOW,
+            submit,
+            &req(inbox::PASTE, "", 0, &b64(b"x"))[..],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(replies(&out)[0]["scan"], "unavailable");
+        assert!(!called.get());
+    }
 }
 
 #[test]
