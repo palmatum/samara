@@ -731,6 +731,19 @@ alters its state, or silences it.
   up to 4 MiB (`MAX_BROWSER_FILE`); every other state file stays at 1 MiB.
   A last sync more than a minute in the future (the clock went back) isn't
   "in sync".
+- **The browser extension enforces the URL rules in the browser itself**
+  (`extension/`). It talks only to the native host, never to pages or the
+  network. The rules become `declarativeNetRequest` redirects to its block
+  page for whole pages and frames, so the browser refuses a blocked page
+  before any request goes out. Domain and prefix rules are translated to
+  expressions that also match a user name, a trailing dot and an explicit
+  default port. A rule the browser can't take as written falls back to
+  blocking more (the whole host), or is reported if it can't be enforced
+  (a regex over the browser's limit). An unknown condition applies always.
+  The extension fails closed: an unreachable host or a malformed answer
+  means "not compliant", and the last rules received stay in force. The
+  block page sets every string from the agent as text, under a CSP that
+  allows only the extension's own scripts and styles.
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
   `etw.rs`, `eslogger.rs`, `wintext.rs`). They are user mode only: no
   driver, no entitlement, no `unsafe` in the sensors (ETW goes through
@@ -851,7 +864,10 @@ alters its state, or silences it.
   the next posture report is judged, about one posture interval. On Windows
   the files aren't owner-checked yet (below), so any user can fake them.
   Access to a sensitive app should also be gated where the app is: the
-  identity provider asking the server (planned).
+  identity provider asking the server (planned). Until the agent
+  force-installs it, a user can also turn the extension off. A
+  compliance change takes up to about 30 seconds to reach the browser,
+  and pages already open stay open.
 - **Windows: the tray needs users to read the display files.** When the
   SYSTEM/Administrators-only DACL above is added, grant Users read on
   `enrollment.toml`, `status.toml`, `posture.toml` and `browser.toml`

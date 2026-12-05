@@ -91,7 +91,13 @@ rest.
     Follow-ups: register it machine-wide for Chrome and Edge with the
     policy that ignores per-user hosts; on Windows, owner-check the files
     and find the data directory without `%ProgramData%` (B6).
-  - A block page that says why in both cases: the rule's name, and for a
+  - [x] The extension (Manifest V3): the rules become the browser's own
+    blocking rules, matching every URL form a prefix could miss; failing
+    closed when the agent can't be reached; tested in headless Chrome, see
+    [browser.md](browser.md) (#31). Follow-ups: close open pages when a
+    rule comes into force, report rules the browser refuses, the release
+    key and publishing (**needs you**).
+  - [x] A block page that says why in both cases (#31): the rule's name, and for a
     compliance block, which checks are failing and how to fix them.
   - A **Browser** tab in the console to configure all of this per
     organization: DLP channels, URL rules and the compliance condition

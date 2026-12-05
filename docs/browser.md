@@ -110,17 +110,60 @@ never as HTML. When a page of rules carries a different `policy_version`
 from the first, it starts again from 0. A rule condition the agent doesn't
 know (from a newer server) blocks always.
 
-Still to come in this part: registering the host with Chrome and Edge for
-the whole machine, and the browser policy that ignores per-user hosts, so a
-user can't put a host of their own in its place.
+## The extension
+
+The extension is in [`extension/`](../extension) (Manifest V3, Chrome 120
+and later, Edge). Its service worker asks the host for the device's state
+every 30 seconds and when the browser starts, fetches the rules when their
+policy version changes, and replaces the browser's blocking rules
+(`declarativeNetRequest` dynamic rules). The browser itself then refuses
+the page, before any request is sent, and opens the block page instead.
+Frames from a blocked site are blocked inside the page.
+
+- A **domain** or **prefix** rule becomes a regular expression over the
+  whole URL that also matches a user name in the address, the host with a
+  trailing dot, and an explicit default port (`extension/rules.js`).
+  Matching ignores case.
+- A **regex** rule is passed on as written. The browser checks each
+  expression (`isRegexSupported`); it has a memory limit per expression.
+  If it refuses a prefix's expression, the rule falls back to blocking the
+  whole host wherever the path appears in the URL, which blocks more,
+  never less. A domain's falls back to the browser's domain match, without
+  the trailing-dot form. A refused regex rule can't be enforced. Each
+  problem is logged in the service worker's console and kept in the
+  extension's storage (`problems`). Reporting them to the server is still
+  to come.
+- **Failing closed:** if the host can't be started, exits, or answers with
+  anything but a well-formed state, the device counts as not compliant.
+  The last rules received stay in force: they are kept in the extension's
+  storage, and the browser keeps its rules across restarts.
+- The **block page** shows the rule's name and message, and for a
+  compliance block, the reason and each failing check with how to fix it.
+  All of it is set as text, never as markup. A page can frame the block
+  page (it must be loadable in frames to replace a blocked frame), but
+  can't read it.
+- A change in compliance reaches the browser within about 30 seconds.
+  Pages already open stay open.
+
+The extension's ID comes from the public key in its manifest
+(`obefcpabjbpggpgcdomaniopjclhlppj`). That key is a development key; the
+release key, and publishing the extension, are still to come.
+
+Tests: `node --test extension/test/*.test.mjs` checks the translation
+against URLs in every form. `node scripts/extension-browser-test.mjs`
+loads the extension into headless Chrome with a stand-in host and checks
+the blocking, the compliance changes, failing closed, frames, and that the
+agent's strings stay text. Both run in CI.
 
 ## Still to come
 
-- The extension itself: blocking, the block page, and asking the agent.
 - Registering the host (machine-wide, for Chrome and Edge) and the policy
-  that ignores per-user hosts.
+  that ignores per-user hosts, so a user can't put a host of their own in
+  its place.
 - Installation that can't be removed: the agent force-installs the
   extension through browser policy and puts the policy back if it is
   changed.
+- Closing open pages when a rule comes into force, reporting rules the
+  browser refuses, and the release key.
 - DLP for uploads and pastes, starting with audit (channels
   `browser_upload` and `browser_paste`, see [dlp.md](dlp.md)).
