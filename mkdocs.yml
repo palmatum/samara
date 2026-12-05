@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The documentation site, published to GitHub Pages by
+# .github/workflows/docs.yml. The pages are the files in docs/, the same
+# ones GitHub shows: edit them there, never in a copy.
+#
+#   python3 -m venv .venv && .venv/bin/pip install --require-hashes -r scripts/docs/requirements.txt
+#   .venv/bin/mkdocs serve      # preview at http://127.0.0.1:8000/
+#   .venv/bin/mkdocs build --strict
+site_name: Samara documentation
+site_description: >-
+  Open-source endpoint EDR and DLP for Windows and macOS, with a
+  self-hosted backend: what it does, its limits, setting it up and running it.
+site_url: https://palmatum.github.io/samara/
+repo_url: https://github.com/palmatum/samara
+repo_name: palmatum/samara
+edit_uri: edit/main/docs/
+copyright: >-
+  Samara is licensed under AGPL-3.0-or-later.
+  Based on Samara (https://github.com/palmatum/samara).
+
+docs_dir: docs
+site_dir: site
+strict: true
+
+# Broken links and anchors fail the build (with --strict).
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+hooks:
+  - scripts/docs/hooks.py
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.highlight
+    - content.code.copy
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: { icon: material/weather-night, name: Dark mode }
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: { icon: material/weather-sunny, name: Light mode }
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+      # GitHub's heading anchors, so links work on GitHub and on the site.
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds: { case: lower }
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+nav:
+  - Home: index.md
+  - For CISOs: ciso.md
+  - Set up:
+      - Installation and setup: install.md
+      - The endpoint agent: agent.md
+      - Device posture and compliance: posture.md
+      - SOC 2 and HIPAA baselines: baselines.md
+      - Data loss prevention: dlp.md
+      - Browser extension: browser.md
+      - Sign-ins: sign-ins.md
+  - Operate:
+      - Operations and maintenance: operations.md
+      - Alerts: alerts.md
+      - Troubleshooting and FAQ: troubleshooting.md
+  - Security:
+      - Overview: security/README.md
+      - Threat model: security/threat-model.md
+      - Trust boundaries: security/boundaries.md
+      - PKI and rotation: security/pki.md
+      - Security review process: security/review-process.md
+  - Project:
+      - Architecture: architecture.md
+      - Roadmap: roadmap.md

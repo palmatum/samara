@@ -9,3 +9,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # The documentation site's tools (pinned with hashes by pip-compile).
+  - package-ecosystem: pip
+    directory: /scripts/docs
+    schedule:
+      interval: weekly

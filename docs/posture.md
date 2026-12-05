@@ -242,7 +242,9 @@ When a required check fails, the server opens an alert of kind
   doesn't resolve it. Admin tokens are not yet per-person, so there is no
   "who".
 
-Alerts are not delivered anywhere yet (no email or webhook); poll the API.
+Alerts are sent to the webhook, Slack and Splunk destinations configured
+in `samara-server.toml` ([notifications](alerts.md#notifications)). There
+is no email destination yet.
 
 ## Admin API
 
@@ -341,6 +343,7 @@ The agent is privileged, so running OS tools is attack surface
 - `stale` is computed when a device is evaluated (on report, on policy
   change, or when an admin reads it); no alert is raised for a device that
   goes silent.
-- Alerts are not delivered by email or webhook yet.
+- Alerts are not delivered by email yet (webhooks, Slack and Splunk are,
+  see [notifications](alerts.md#notifications)).
 - The server keeps the last posture of a revoked agent for the record; it
   is no longer updated and its alerts are resolved.

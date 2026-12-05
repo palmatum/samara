@@ -46,9 +46,26 @@ Copilot, Codex, etc.). They are in addition to
 1. Include tests. Boundary changes need adversarial tests that **fail when
    the control is removed**. Verify this by temporarily disabling the check
    and running the suite.
-2. Update `docs/security/boundaries.md` (controls / code / tests / gaps)
-   whenever a boundary's behaviour changes, and `threat-model.md` when
-   assets or adversaries change.
+2. **Update all the documentation the change affects, in the same PR.**
+   Search for every page, comment and example that describes the
+   behaviour you changed, and make it true again. That means:
+   - the user-facing docs in `docs/` (`agent.md`, `posture.md`, `dlp.md`,
+     `browser.md`, `sign-ins.md`, `baselines.md`, `architecture.md`);
+   - the admin guides on the documentation site (`docs/index.md`,
+     `ciso.md`, `install.md`, `operations.md`, `alerts.md`,
+     `troubleshooting.md`), and `nav` in `mkdocs.yml` for a new page;
+   - the security docs: `docs/security/boundaries.md` (controls / code /
+     tests / gaps) whenever a boundary's behaviour changes,
+     `threat-model.md` when assets or adversaries change, and `pki.md`
+     for certificates and keys;
+   - `docs/roadmap.md` (item 5);
+   - `README.md`, `samara-server.example.toml`, and the code comments and
+     READMEs next to the code whose behaviour changed.
+
+   A doc left wrong is a bug in the change. If a change affects no
+   documentation, say why in the PR. When you touch `docs/` or
+   `mkdocs.yml`, build the site with `mkdocs build --strict` (see
+   `mkdocs.yml`), which fails on broken links.
 3. Pass `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`,
    and `cargo test --workspace`.
 4. **Get a security review before it is proposed.** Run a security review of
