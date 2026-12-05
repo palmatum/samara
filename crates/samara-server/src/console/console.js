@@ -1470,7 +1470,7 @@
   const URL_HINT = {
     domain: "A host name such as emr.example.com. Its subdomains are blocked too.",
     prefix: "An address such as https://example.com/admin. Anything starting with it is blocked.",
-    regex: "An RE2 regular expression, matched against the whole address.",
+    regex: "An RE2 regular expression, matched against the whole address as written: it must allow for a user name, a trailing dot or encoded characters itself. Prefer a domain or prefix rule, which do.",
   };
   let urlRules = null; // the rules being edited
   let urlLoads = 0;

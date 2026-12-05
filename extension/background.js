@@ -9,7 +9,7 @@
 // stay in force: they're kept in the extension's storage, and the
 // browser keeps its blocking rules across restarts.
 
-import { toBrowserRules } from "./rules.js";
+import { install, origins, toBrowserRules } from "./rules.js";
 
 export const HOST = "samara.browser_host";
 /** How often the agent is asked again, in minutes (the browser's minimum is 0.5). */
@@ -53,6 +53,9 @@ async function fetchRules() {
     for (let page = 0; page < MAX_PAGES; page++) {
       const r = await ask({ type: "rules", from });
       if (!r || r.type !== "rules" || !Array.isArray(r.url_rules)) return null;
+      // Version 0 is an agent with no rules yet (just installed, or its
+      // files are gone): never put that in place of rules received.
+      if (!Number.isSafeInteger(r.policy_version) || r.policy_version < 1) return null;
       if (version === null) version = r.policy_version;
       // The rules changed while being read: start again.
       if (r.policy_version !== version) {
@@ -92,8 +95,9 @@ export function refresh() {
 
 async function update() {
   const state = await deviceState();
-  let { rules } = await chrome.storage.local.get("rules");
-  if (state.policy_version !== null && (!rules || rules.policy_version !== state.policy_version)) {
+  let { rules, applied } = await chrome.storage.local.get(["rules", "applied"]);
+  if (state.policy_version !== null && state.policy_version > 0 &&
+      (!rules || rules.policy_version !== state.policy_version)) {
     const fresh = await fetchRules();
     if (fresh) {
       rules = fresh;
@@ -104,15 +108,24 @@ async function update() {
     const r = await chrome.declarativeNetRequest.isRegexSupported({ regex, isCaseSensitive: false });
     return r.isSupported;
   };
-  const { rules: wanted, problems } = await toBrowserRules(rules ? rules.url_rules : [], state.compliant, supported);
+  const ours = rules ? rules.url_rules : [];
+  const { rules: wanted, groups, problems } = await toBrowserRules(ours, state.compliant, supported);
+  problems.push(...await install(chrome.declarativeNetRequest, wanted, groups));
   for (const p of problems) console.warn("Samara URL rule " + p.id + ": " + p.problem);
-  const current = await chrome.declarativeNetRequest.getDynamicRules();
-  await chrome.declarativeNetRequest.updateDynamicRules({
-    removeRuleIds: current.map((r) => r.id),
-    addRules: wanted,
-  });
+  // A blocked site's service worker could still serve its pages from its
+  // cache: remove the ones of sites whose rules have just come into force.
+  const now = groups.map((g) => g.id);
+  const before = new Set(Array.isArray(applied) ? applied : []);
+  const newly = ours.filter((r) => now.includes(r.id) && !before.has(r.id)).flatMap(origins);
+  if (newly.length) {
+    try {
+      await chrome.browsingData.remove({ origins: newly }, { serviceWorkers: true, cacheStorage: true });
+    } catch (e) {
+      console.warn("Samara: couldn't remove service workers of blocked sites: " + e.message);
+    }
+  }
   // For the block page.
-  await chrome.storage.local.set({ state, problems, checked_ms: Date.now() });
+  await chrome.storage.local.set({ state, problems, applied: now, checked_ms: Date.now() });
 }
 
 chrome.runtime.onInstalled.addListener(() => {

@@ -90,6 +90,8 @@ jobs:
           wait "$fixture" || status=$?
           exit "$status"
       - name: Extension rule translation
+        if: ${{ !cancelled() }}
         run: node --test extension/test/*.test.mjs
       - name: Extension in headless Chrome
+        if: ${{ !cancelled() }}
         run: node scripts/extension-browser-test.mjs

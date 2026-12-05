@@ -118,13 +118,27 @@ every 30 seconds and when the browser starts, fetches the rules when their
 policy version changes, and replaces the browser's blocking rules
 (`declarativeNetRequest` dynamic rules). The browser itself then refuses
 the page, before any request is sent, and opens the block page instead.
-Frames from a blocked site are blocked inside the page.
+Frames from a blocked site are blocked inside the page. Every other
+request to it is refused outright: API calls, sockets and beacons from
+any page, objects and embeds, images and scripts. So another site's page
+can't send data to a blocked one, and a blocked site's service worker
+can't fetch its data. When a rule comes into force, the service workers
+and caches of the origins it names are removed too, so the site's pages
+can't be served from a worker either.
 
 - A **domain** or **prefix** rule becomes a regular expression over the
   whole URL that also matches a user name in the address, the host with a
   trailing dot, and an explicit default port (`extension/rules.js`).
-  Matching ignores case.
-- A **regex** rule is passed on as written. The browser checks each
+  Matching ignores case. A prefix's path also matches the forms servers
+  read the same way: any letter, digit or `-._~` percent-encoded
+  (`/%61dmin` is `/admin`) and runs of slashes (`//admin`). The browser
+  already folds dot segments and backslashes before matching.
+- A **regex** rule is passed on as written, and matched against the URL
+  as the browser has it. It must allow for a user name, a trailing dot or
+  encoded characters itself, so a domain or prefix rule is the better
+  choice for a site. Only ASCII is allowed: the browser refuses anything
+  else, and it could never match, since URLs reach it in punycode and
+  percent-encoded. The browser checks each
   expression (`isRegexSupported`); it has a memory limit per expression.
   If it refuses a prefix's expression, the rule falls back to blocking the
   whole host wherever the path appears in the URL, which blocks more,
@@ -136,14 +150,23 @@ Frames from a blocked site are blocked inside the page.
 - **Failing closed:** if the host can't be started, exits, or answers with
   anything but a well-formed state, the device counts as not compliant.
   The last rules received stay in force: they are kept in the extension's
-  storage, and the browser keeps its rules across restarts.
+  storage, and the browser keeps its rules across restarts. An agent with
+  no rules yet (policy version 0) never replaces them. If the browser
+  refuses the rules as a set, they are added one at a time, so one it
+  can't take doesn't hold back the others.
 - The **block page** shows the rule's name and message, and for a
   compliance block, the reason and each failing check with how to fix it.
-  All of it is set as text, never as markup. A page can frame the block
-  page (it must be loadable in frames to replace a blocked frame), but
-  can't read it.
+  All of it is set as text, never as markup. The block page must be
+  loadable in frames to replace a blocked frame. Its address changes with
+  each browser session (`use_dynamic_url`), so a page can't use it to
+  learn that the extension is there.
 - A change in compliance reaches the browser within about 30 seconds.
   Pages already open stay open.
+- **Not covered yet:** incognito windows (a force-installed extension
+  isn't allowed in them, and policy can't change that), guest mode, and
+  other browsers (Firefox, Safari, Brave). Installation through policy
+  will turn incognito and guest mode off; until then, and in browsers
+  without the extension, nothing is blocked.
 
 The extension's ID comes from the public key in its manifest
 (`obefcpabjbpggpgcdomaniopjclhlppj`). That key is a development key; the
@@ -161,8 +184,10 @@ agent's strings stay text. Both run in CI.
   that ignores per-user hosts, so a user can't put a host of their own in
   its place.
 - Installation that can't be removed: the agent force-installs the
-  extension through browser policy and puts the policy back if it is
-  changed.
+  extension through browser policy for every profile, and puts the policy
+  back if it is changed. The same policy turns off incognito
+  (`IncognitoModeAvailability`, Edge `InPrivateModeAvailability`) and
+  guest mode (`BrowserGuestModeEnabled`).
 - Closing open pages when a rule comes into force, reporting rules the
   browser refuses, and the release key.
 - DLP for uploads and pastes, starting with audit (channels

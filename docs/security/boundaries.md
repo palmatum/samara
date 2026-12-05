@@ -735,13 +735,21 @@ alters its state, or silences it.
   (`extension/`). It talks only to the native host, never to pages or the
   network. The rules become `declarativeNetRequest` redirects to its block
   page for whole pages and frames, so the browser refuses a blocked page
-  before any request goes out. Domain and prefix rules are translated to
-  expressions that also match a user name, a trailing dot and an explicit
-  default port. A rule the browser can't take as written falls back to
+  before any request goes out. Every other request type to the site
+  (fetch, XHR, sockets, beacons, objects, embeds, subresources) is
+  blocked. A blocked site's service workers and caches are removed when
+  its rule comes into force, so a worker can't serve its pages. Domain and
+  prefix rules are translated to expressions that also match a user name,
+  a trailing dot and an explicit default port. Prefix paths also match
+  percent-encoded unreserved characters and repeated slashes. The server
+  refuses non-ASCII regular expressions; the extension drops any that
+  still arrive. If the browser refuses the whole rule set, the rules are
+  added one at a time. A rule the browser can't take as written falls back to
   blocking more (the whole host), or is reported if it can't be enforced
   (a regex over the browser's limit). An unknown condition applies always.
   The extension fails closed: an unreachable host or a malformed answer
-  means "not compliant", and the last rules received stay in force. The
+  means "not compliant", and the last rules received stay in force. An
+  agent reporting policy version 0 never replaces them. The
   block page sets every string from the agent as text, under a CSP that
   allows only the extension's own scripts and styles.
 - **Native process sensors are untrusted input** (`collectors/sensor.rs`,
@@ -865,7 +873,12 @@ alters its state, or silences it.
   the files aren't owner-checked yet (below), so any user can fake them.
   Access to a sensitive app should also be gated where the app is: the
   identity provider asking the server (planned). Until the agent
-  force-installs it, a user can also turn the extension off. A
+  force-installs it, a user can also turn the extension off. Incognito
+  and guest windows aren't covered (a force-installed extension can't be
+  allowed in incognito), so the force-install policy must also turn them
+  off. Other browsers aren't covered at all. A regex rule matches the
+  URL only as written; the docs and console steer admins to domain and
+  prefix rules, which allow for the other forms. A
   compliance change takes up to about 30 seconds to reach the browser,
   and pages already open stay open.
 - **Windows: the tray needs users to read the display files.** When the

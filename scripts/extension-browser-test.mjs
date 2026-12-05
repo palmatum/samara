@@ -26,12 +26,28 @@ const key = JSON.parse(readFileSync(join(extDir, "manifest.json"), "utf8")).key;
 const extId = [...createHash("sha256").update(Buffer.from(key, "base64")).digest("hex").slice(0, 32)]
   .map((c) => String.fromCharCode(97 + parseInt(c, 16))).join("");
 
-// A page for every host; /frame holds a frame from a blocked site.
+// A page for every host; /frame holds a frame from a blocked site, and
+// /object an object. Every request is noted, to show what got through.
+const hits = [];
 const server = createServer((req, res) => {
   const host = (req.headers.host || "").split(":")[0];
+  hits.push({ host, url: req.url });
   res.setHeader("content-type", "text/html");
   if (req.url === "/frame") {
     res.end(`<title>framer</title><iframe src="http://paste.example.test:${port}/in-frame"></iframe>`);
+  } else if (req.url === "/object") {
+    res.end(`<title>objects</title><object data="http://paste.example.test:${port}/in-object"></object>` +
+      `<embed type="text/html" src="http://paste.example.test:${port}/in-embed">`);
+  } else if (req.url === "/sw.js") {
+    // A service worker that serves every page from itself.
+    res.setHeader("content-type", "text/javascript");
+    res.end(`self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil(clients.claim()));
+self.addEventListener("fetch", (e) => {
+  if (e.request.mode === "navigate") e.respondWith(new Response("<title>from the worker</title>", { headers: { "content-type": "text/html" } }));
+});`);
+  } else if (req.url === "/sw-page") {
+    res.end(`<title>app</title><script>navigator.serviceWorker.register("/sw.js")</script>`);
   } else {
     res.end(`<title>real page</title><p>real page on ${host}</p>`);
   }
@@ -53,6 +69,11 @@ const rules = {
     { id: "emr", name: "EMR on compliant devices only", match: "prefix", pattern: `http://emr.example.test:${port}/`,
       when: "not_compliant", message: "The EMR opens only on a compliant device." },
     { id: "admin", name: "Admin pages", match: "regex", pattern: "^http://[a-z]+\\.regex\\.test:[0-9]+/admin", when: "always", message: "" },
+    { id: "path", name: "Admin path", match: "prefix", pattern: `http://site.test:${port}/admin`, when: "always", message: "" },
+    { id: "app", name: "An app with a service worker", match: "prefix", pattern: `http://localhost:${port}/`,
+      when: "not_compliant", message: "" },
+    // The browser refuses characters other than ASCII in an expression.
+    { id: "idn", name: "Not ASCII", match: "regex", pattern: "^http://bücher\\.test/", when: "always", message: "" },
     // Over the browser's memory limit for one expression.
     { id: "huge", name: "Too big", match: "regex", pattern: "(abcdefghij){1,1000}(klmnopqrst){1,1000}", when: "always", message: "" },
   ],
@@ -62,7 +83,7 @@ const noncompliant = {
   type: "state", compliant: false, reason: "This device doesn't meet the organization's requirements.",
   failing: [{ title: "Disk encryption " + payload, detail: "Turn on FileVault." }], policy_version: 3,
 };
-const answer = (state, mode = "ok") => writeFileSync(answers, JSON.stringify({ mode, state, rules }));
+const answer = (state, mode = "ok", r = rules) => writeFileSync(answers, JSON.stringify({ mode, state, rules: r }));
 answer(compliant);
 writeFileSync(hostScript, `#!${process.execPath}
 import { readFileSync } from "node:fs";
@@ -185,9 +206,10 @@ try {
   };
   const blockedBy = (href, rule) => href === `chrome-extension://${extId}/blocked.html?rule=${rule}`;
 
-  check(await refresh() === 2, "compliant: two rules in force (not the EMR's, and one the browser refuses)");
+  // Two browser rules for each of ours: one for pages, one for the rest.
+  check(await refresh() === 6, "compliant: three rules in force (not the compliance ones, nor the two the browser can't take)");
   const { problems } = await evaluate(sw, "chrome.storage.local.get('problems')");
-  check(problems.length === 1 && problems[0].id === "huge", "the expression the browser refuses is reported");
+  check(JSON.stringify(problems.map((p) => p.id).sort()) === '["huge","idn"]', "the expressions the browser can't take are reported");
 
   for (const host of ["paste.example.test", "www.paste.example.test", "paste.example.test.", "user:pw@paste.example.test"]) {
     check(blockedBy(await open(`http://${host}:${port}/x`), "paste"), `domain rule blocks http://${host}`);
@@ -197,6 +219,25 @@ try {
   }
   check(blockedBy(await open(`http://www.regex.test:${port}/admin/x`), "admin"), "regex rule blocks");
   check(!(await open(`http://www.regex.test:${port}/public`)).startsWith("chrome-extension:"), "regex rule leaves other paths alone");
+
+  for (const path of ["/admin", "/admin/x", "/%61dmin", "/%41DMIN", "//admin", "/./admin", "/x/../admin"]) {
+    check(blockedBy(await open(`http://site.test:${port}${path}`), "path"), `prefix rule blocks the path ${path}`);
+  }
+  check(!(await open(`http://site.test:${port}/public`)).startsWith("chrome-extension:"), "prefix rule leaves other paths alone");
+
+  // Requests other than pages to a blocked site are refused: API calls,
+  // beacons and sockets from another site's page, objects and embeds.
+  await open(`http://ok.test:${port}/`);
+  await evaluate(page, `Promise.allSettled([
+    fetch("http://paste.example.test:${port}/api-fetch", { mode: "no-cors", method: "POST", body: "secret" }),
+    new Promise((r) => { const x = new XMLHttpRequest(); x.onloadend = r; x.open("GET", "http://paste.example.test:${port}/api-xhr"); x.send(); }),
+    Promise.resolve(navigator.sendBeacon("http://paste.example.test:${port}/api-beacon", "secret")),
+    new Promise((r) => { const w = new WebSocket("ws://paste.example.test:${port}/api-ws"); w.onerror = w.onclose = r; }),
+  ]).then(() => new Promise((r) => setTimeout(r, 500)))`);
+  await open(`http://ok.test:${port}/object`);
+  await sleep(500);
+  const leaked = hits.filter((h) => h.host === "paste.example.test" || h.host.endsWith(".paste.example.test"));
+  check(leaked.length === 0, "nothing reaches a blocked site (" + leaked.map((h) => h.host + h.url).join(", ") + ")");
 
   // The block page: the organization's strings, as text.
   await open(`http://paste.example.test:${port}/`);
@@ -217,12 +258,19 @@ try {
   }
   check(framed, "a frame from a blocked site is blocked");
 
+  // An app whose service worker serves its pages, installed while the
+  // device is compliant.
+  await open(`http://localhost:${port}/sw-page`);
+  await evaluate(page, "navigator.serviceWorker.ready.then(() => new Promise((r) => setTimeout(r, 300)))");
+  check((await open(`http://localhost:${port}/other`)) === `http://localhost:${port}/other` &&
+    await evaluate(page, "document.title") === "from the worker", "the app's worker serves its pages");
+
   const emr = `http://emr.example.test:${port}/chart`;
   check(!(await open(emr)).startsWith("chrome-extension:"), "the EMR opens while the device is compliant");
   check(!(await open(`http://emr.example.test.:${port}/`)).startsWith("chrome-extension:"), "...in every form");
 
   answer(noncompliant);
-  check(await refresh() === 3, "not compliant: the EMR's rule comes into force");
+  check(await refresh() === 10, "not compliant: the compliance rules come into force");
   check(blockedBy(await open(emr), "emr"), "the EMR is blocked while the device isn't compliant");
   check(blockedBy(await open(`http://u@emr.example.test.:${port}/`), "emr"), "...with a user name and a trailing dot too");
   const why = await evaluate(page, "document.body.innerText");
@@ -230,19 +278,26 @@ try {
     "the block page says why and how to fix it");
   check(why.includes("Disk encryption " + payload) && await evaluate(page, "window.__xss") === undefined,
     "check titles are text too");
+  // The app's worker was removed when its rule came into force.
+  check(blockedBy(await open(`http://localhost:${port}/other`), "app"), "a blocked app's service worker can't serve its pages");
 
   answer(compliant);
-  check(await refresh() === 2, "compliant again: the EMR's rule is lifted");
+  check(await refresh() === 6, "compliant again: the compliance rules are lifted");
   check(!(await open(emr)).startsWith("chrome-extension:"), "...and the page loads");
 
   // Fails closed: an agent that can't be reached, or gives a bad answer.
   for (const mode of ["exit", "garbage"]) {
     answer(compliant, mode);
-    check(await refresh() === 3, `an agent that answers "${mode}" counts as not compliant, and the last rules stay`);
+    check(await refresh() === 10, `an agent that answers "${mode}" counts as not compliant, and the last rules stay`);
     check(blockedBy(await open(emr), "emr"), `...so the EMR is blocked (${mode})`);
   }
   const reason = await evaluate(page, "document.body.innerText");
   check(reason.includes("doesn't understand"), "the block page says the agent's answer wasn't understood");
+
+  // An agent that has no rules yet (version 0) doesn't wipe the ones received.
+  answer({ ...noncompliant, policy_version: 0 }, "ok", { policy_version: 0, url_rules: [] });
+  check(await refresh() === 10, "an agent with no rules yet leaves the last rules in force");
+  check(blockedBy(await open(`http://paste.example.test:${port}/`), "paste"), "...so blocked sites stay blocked");
 } catch (e) {
   failures.push(String(e && e.stack || e));
   console.log("FAIL " + e);

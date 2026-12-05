@@ -106,7 +106,8 @@ rest.
     extension through browser policy (`ExtensionInstallForcelist` on
     Windows, managed preferences on macOS). It puts the policy back if it is
     changed or removed, and reports it as a posture check and an alert when
-    it does.
+    it does. The same policy turns off incognito and guest mode, which the
+    extension can't cover (#31 review).
   - Later: browsing activity beyond DLP (sites visited, when, from which
     device), for investigations.
 - [ ] **Email attachments and printing** as DLP channels.

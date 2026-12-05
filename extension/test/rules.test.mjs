@@ -8,7 +8,7 @@
 // (scripts/extension-browser-test.mjs) checks the real thing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { domainRegex, prefixRegex, toBrowserRules, applies, blockPath } from "../rules.js";
+import { domainRegex, prefixRegex, toBrowserRules, applies, blockPath, origins, install } from "../rules.js";
 
 const matches = (re, url) => new RegExp(re, "i").test(url);
 const all = async () => true;
@@ -75,6 +75,17 @@ test("a prefix rule covers the URL's other forms, and nothing beside it", () => 
   assert.ok(matches(path, "https://emr.example.com/admin?x=1&y"));
   assert.ok(matches(path, "https://u@emr.example.com.:443/admin?x=1"));
   assert.ok(!matches(path, "https://emr.example.com/admin?x=2"));
+  // Forms servers read as the same path: encoded characters, extra slashes.
+  for (const url of [
+    "https://emr.example.com/%61dmin?x=1",
+    "https://emr.example.com/%61%64%6D%49N?x=1",
+    "https://emr.example.com//admin?x=1",
+    "https://emr.example.com///admin?%78=%31",
+  ]) assert.ok(matches(path, url), url);
+  assert.ok(!matches(path, "https://emr.example.com/%62dmin?x=1"));
+  const dashes = prefixRegex("https://a.example/a-b_c~d.e/f");
+  assert.ok(matches(dashes, "https://a.example/a%2db%5fc%7ed%2ee//f/g"));
+  assert.ok(!matches(dashes, "https://a.example/a%2fb_c~d.e/f"));
   assert.ok(!matches(path, "https://emr.example.com/adminx?x=1".replace("x?", "?y")));
   assert.ok(!matches(path, "https://emr.example.com/"));
   // Regex characters in the path are literal.
@@ -110,16 +121,28 @@ test("compliance rules apply unless the device is known compliant", async () => 
   assert.ok(applies(rules[2], true), "an unknown condition applies always");
 
   const ok = await toBrowserRules(rules, true, all);
-  assert.deepEqual(ok.rules.map((r) => r.action.redirect.extensionPath), [
+  assert.deepEqual(ok.groups.map((g) => g.id), ["paste", "future"]);
+  assert.deepEqual(ok.rules.filter((r) => r.action.type === "redirect").map((r) => r.action.redirect.extensionPath), [
     "/blocked.html?rule=paste", "/blocked.html?rule=future"]);
   const not = await toBrowserRules(rules, false, all);
-  assert.equal(not.rules.length, 3);
-  assert.deepEqual(not.rules.map((r) => r.id), [1, 2, 3], "ids are 1..n");
-  for (const r of not.rules) {
-    assert.equal(r.action.type, "redirect");
-    assert.deepEqual(r.condition.resourceTypes, ["main_frame", "sub_frame"]);
-    assert.equal(r.condition.isUrlFilterCaseSensitive, false);
-    assert.ok(r.condition.regexFilter);
+  assert.equal(not.groups.length, 3);
+  assert.equal(not.rules.length, 6);
+  assert.deepEqual(not.rules.map((r) => r.id), [1, 2, 3, 4, 5, 6], "ids are 1..n");
+  for (const g of not.groups) {
+    const [page, rest] = g.rules;
+    // Pages and frames go to the block page...
+    assert.equal(page.action.type, "redirect");
+    assert.deepEqual(page.condition.resourceTypes, ["main_frame", "sub_frame"]);
+    assert.equal(page.condition.excludedResourceTypes, undefined);
+    // ...and every other request to the site is refused.
+    assert.equal(rest.action.type, "block");
+    assert.deepEqual(rest.condition.excludedResourceTypes, ["main_frame", "sub_frame"]);
+    assert.equal(rest.condition.resourceTypes, undefined);
+    for (const r of g.rules) {
+      assert.equal(r.condition.isUrlFilterCaseSensitive, false);
+      assert.ok(r.condition.regexFilter);
+    }
+    assert.equal(page.condition.regexFilter, rest.condition.regexFilter);
   }
   assert.deepEqual(not.problems, []);
 });
@@ -139,13 +162,69 @@ test("what the browser refuses falls back to blocking more, or is reported", asy
     rule("bad", "prefix", "javascript:alert(1)"),
     rule("k", "glob", "*"),
   ], true, none);
-  assert.deepEqual(rules.map((r) => r.condition.requestDomains), [["paste.example"], ["emr.example.com"], ["emr.example.com"]]);
-  assert.equal(rules[1].condition.urlFilter, "/admin");
-  assert.equal(rules[2].condition.urlFilter, undefined, "the whole host");
+  assert.deepEqual(rules.map((r) => r.condition.requestDomains),
+    [["paste.example"], ["paste.example"], ["emr.example.com"], ["emr.example.com"], ["emr.example.com"], ["emr.example.com"]]);
+  assert.equal(rules[2].condition.urlFilter, "/admin");
+  assert.equal(rules[3].condition.urlFilter, "/admin");
+  assert.equal(rules[4].condition.urlFilter, undefined, "the whole host");
   for (const r of rules) assert.equal(r.condition.regexFilter, undefined);
   assert.deepEqual(problems.map((p) => p.id), ["d", "p", "root", "r", "bad", "k"]);
 });
 
 test("rule ids reach the block page intact", () => {
   assert.equal(blockPath({ id: "a&b=c#d" }), "/blocked.html?rule=a%26b%3Dc%23d");
+});
+
+test("what the browser can't take never reaches it, and a throw is a refusal", async () => {
+  const seen = [];
+  const { groups, problems } = await toBrowserRules([
+    rule("idn", "regex", "^https://bücher\\.example/"),
+    rule("ok", "regex", "^https://a\\.example/"),
+    rule("boom", "regex", "^https://b\\.example/"),
+  ], true, async (re) => {
+    seen.push(re);
+    if (re.includes("b\\.example")) throw new Error("no");
+    return true;
+  });
+  assert.deepEqual(groups.map((g) => g.id), ["ok"]);
+  assert.deepEqual(problems.map((p) => p.id), ["idn", "boom"]);
+  assert.match(problems[0].problem, /ASCII/);
+  assert.ok(!seen.some((re) => /[^\x00-\x7f]/.test(re)));
+  // A thrown check on a prefix falls back to blocking more.
+  const p = await toBrowserRules([rule("p", "prefix", "https://emr.example.com/x")], true, async () => {
+    throw new Error("no");
+  });
+  assert.deepEqual(p.groups[0].rules[0].condition.requestDomains, ["emr.example.com"]);
+});
+
+test("the origins whose service workers are removed when a rule comes into force", () => {
+  assert.deepEqual(origins(rule("d", "domain", "Paste.Example.")), ["https://paste.example", "http://paste.example"]);
+  assert.deepEqual(origins(rule("p", "prefix", "https://emr.example.com:8443/app")), ["https://emr.example.com:8443"]);
+  assert.deepEqual(origins(rule("r", "regex", "^https://x/")), []);
+  assert.deepEqual(origins(rule("bad", "prefix", "nope")), []);
+});
+
+test("one rule the browser refuses doesn't hold back the others", async () => {
+  const { rules, groups } = await toBrowserRules([
+    rule("a", "domain", "a.example"),
+    rule("bad", "domain", "bad.example"),
+    rule("emr", "prefix", "https://emr.example.com/", "not_compliant"),
+  ], false, all);
+  let installed = [{ id: 99 }];
+  const dnr = {
+    getDynamicRules: async () => installed,
+    updateDynamicRules: async ({ removeRuleIds = [], addRules = [] }) => {
+      if (addRules.some((r) => r.condition.regexFilter.includes("bad"))) throw new Error("refused");
+      installed = installed.filter((r) => !removeRuleIds.includes(r.id)).concat(addRules);
+    },
+  };
+  const problems = await install(dnr, rules, groups);
+  assert.deepEqual(problems.map((p) => p.id), ["bad"]);
+  assert.deepEqual(installed.map((r) => r.id), [1, 2, 5, 6], "the old rules gone, every other rule in");
+  // When the set is taken whole, it replaces what was there.
+  const fine = { ...dnr, updateDynamicRules: async ({ removeRuleIds = [], addRules = [] }) => {
+    installed = installed.filter((r) => !removeRuleIds.includes(r.id)).concat(addRules);
+  } };
+  assert.deepEqual(await install(fine, rules.slice(0, 2), groups.slice(0, 1)), []);
+  assert.deepEqual(installed.map((r) => r.id), [1, 2]);
 });
