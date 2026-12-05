@@ -8,6 +8,8 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# Inflating PDF streams; already in the tree through zip.
+flate2 = "1.1.11"
 quick-xml = "0.42.0"
 regex = "1.13.2"
 samara-common.workspace = true

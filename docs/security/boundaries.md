@@ -1214,6 +1214,31 @@ surveillance store.
   are read too, and malformed XML is scanned raw from where parsing failed.
   Anything a limit stops, including an archive nested too deep, is flagged
   `truncated`. Blind spots are listed in docs/dlp.md.
+  **PDFs** (`extract/pdf.rs`) are parsed without the cross-reference table:
+  objects are found by scanning, everywhere but inside stream data, so an
+  unclosed string can't hide the rest of the file, and the parsing work is
+  capped at four times the file's size plus 1 MiB (an object stream's at
+  twice its own), counting whitespace, comments and stream data scanned
+  past an object, so no layout makes it quadratic. At most 200,000 objects
+  and 1,000,000 values are kept, nested at most 32 deep (a content
+  stream's operands at most 65,536 values each); streams inflate
+  (`FlateDecode` only) within the archive limits above, uncompressed ones
+  count against them as well on every read, and a page's joined content
+  is at most `max_part`; a ToUnicode map holds at most 65,536 codes and a
+  range that would exceed it is dropped. A file can name one object any
+  number of times, so whatever is done again per use (a stream read, a
+  dictionary looked through, a CMap range, a run of glyph widths) comes
+  out of one budget of 2^22 steps per file, and page resources, their font
+  and XObject names, and the resources a page tree node passes down are
+  resolved once and kept (font and form lookups are hash lookups, and a
+  form is tried once whatever it turns out to be);
+  page trees are walked with an explicit stack and a visited set,
+  `/Parent` chains at most 64 links, form XObjects once each and 8 deep;
+  embedded files count as an archive level. Inline image data is skipped.
+  Encrypted files are counted as skipped, not decrypted. No PDF code runs
+  and nothing is fetched: actions, JavaScript and external references are
+  never followed. A fixed-seed mutation test checks mangled files never
+  panic.
 - The DLP engine has no I/O and is platform-independent, which makes it easy
   to test and fuzz.
 - **The agent reads users' files with its privileges only where it must**

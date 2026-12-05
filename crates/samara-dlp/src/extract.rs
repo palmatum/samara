@@ -16,12 +16,15 @@
 //! methods, and entries whose data overlaps another's are skipped and
 //! counted. XML is read as a stream: no tree, no DTD, and no entity
 //! expansion beyond the five predefined ones and character references.
-//! Whatever a limit stops from being read is flagged `truncated`.
+//! PDFs are read by `extract/pdf.rs`, within the same limits and its own (see
+//! there). Whatever a limit stops from being read is flagged `truncated`.
 
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
 
 use quick_xml::events::{BytesStart, Event};
+
+mod pdf;
 
 /// Bounds on extraction.
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +64,8 @@ pub enum Kind {
     Office,
     /// A zip archive: its entries' text.
     Zip,
+    /// A PDF: its pages' text, other strings and embedded files.
+    Pdf,
 }
 
 /// Text to scan, and how complete it is.
@@ -124,6 +129,14 @@ impl Extractor {
     }
 
     fn any(&mut self, bytes: &[u8], depth: u32) -> Kind {
+        if pdf::is_pdf(bytes) && self.pdf(bytes, depth) {
+            // A file that is also a zip: its entries too.
+            if zip_entries(bytes).is_some() && depth < MAX_DEPTH {
+                self.push(b"\n");
+                let _ = self.zip(bytes, depth);
+            }
+            return Kind::Pdf;
+        }
         if let Some(entries) = zip_entries(bytes) {
             if depth >= MAX_DEPTH {
                 // Not opened: say so.
