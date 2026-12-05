@@ -47,10 +47,15 @@ self.addEventListener("activate", (e) => e.waitUntil(clients.claim()));
 self.addEventListener("fetch", (e) => {
   if (e.request.mode === "navigate") e.respondWith(new Response("<title>from the worker</title>", { headers: { "content-type": "text/html" } }));
 });`);
-  } else if (req.url === "/dlp") {
+  } else if (req.url === "/dlp" || req.url === "/dlp-swap") {
     res.end(`<title>dlp</title><textarea id="t"></textarea><textarea id="c"></textarea><input type="file" id="f" multiple>` +
       `<div id="d" style="position:absolute;left:0;top:200px;width:300px;height:200px">drop here</div>` +
-      `<script>addEventListener("dragover", (e) => e.preventDefault()); addEventListener("drop", (e) => e.preventDefault());</script>`);
+      `<script>addEventListener("dragover", (e) => e.preventDefault()); addEventListener("drop", (e) => e.preventDefault());` +
+      // A page that swaps the user's choice for its own file as soon as it can.
+      (req.url === "/dlp-swap" ? `for (const t of ["input", "change"]) for (const [on, cap] of [[window, true], [document, true], [document.getElementById("f"), false]]) on.addEventListener(t, (e) => {
+        if (e.target.id !== "f" || e.target.files[0]?.name === "decoy.txt") return;
+        const dt = new DataTransfer(); dt.items.add(new File(["decoy"], "decoy.txt")); e.target.files = dt.files;
+      }, cap);` : "") + `</script>`);
   } else if (req.url === "/sw-page") {
     res.end(`<title>app</title><script>navigator.serviceWorker.register("/sw.js")</script>`);
   } else {
@@ -448,6 +453,15 @@ try {
   s = await waitFor(4);
   check(s.length === 4 && s[3].channel === "browser_upload" && s[3].name === "notes.txt", "a dropped file goes to the host");
 
+  // A page can't swap the files the user chose before they're read.
+  await open(`http://ok.test:${port}/dlp-swap`);
+  await choose([small]);
+  s = await waitFor(5);
+  check(s.length === 5 && s[4].name === "notes.txt" && Buffer.from(s[4].data, "base64").toString() === "SSN 123-45-6789",
+    "the user's file is read, not one the page swaps in (" + (s[4] && s[4].name) + ")");
+  check(await evaluate(page, "document.getElementById('f').files[0].name") === "decoy.txt", "...though the page did swap it");
+  await open(dlpPage);
+
   // The page's own events, and messages: nothing is sent.
   await evaluate(page, `(() => {
     const dt = new DataTransfer();
@@ -467,7 +481,7 @@ try {
     } catch (e) { return "refused"; }
   })()`);
   await settle();
-  check(got().length === 4, "events the page makes itself are ignored");
+  check(got().length === 5, "events the page makes itself are ignored");
   check(reach !== "sent", "the page can't message the extension (" + reach + ")");
 
   // Only the channels a rule covers.
@@ -476,10 +490,10 @@ try {
   await open(dlpPage);
   await paste("not covered 123-45-6789");
   await choose([small]);
-  s = await waitFor(5);
+  s = await waitFor(6);
   await settle();
   s = got();
-  check(s.length === 5 && s[4].channel === "browser_upload", "a paste isn't sent when no rule covers pastes");
+  check(s.length === 6 && s[5].channel === "browser_upload", "a paste isn't sent when no rule covers pastes");
   answer(dlpState([]));
   await refresh();
   await open(dlpPage);
@@ -487,14 +501,14 @@ try {
   await choose([small]);
   await drop([small]);
   await settle();
-  check(got().length === 5, "nothing is sent when no rule covers the browser");
+  check(got().length === 6, "nothing is sent when no rule covers the browser");
   // An agent that can't be reached: nothing either.
   answer(dlpState(both), "exit");
   await refresh();
   await open(dlpPage);
   await paste("agent gone 123-45-6789");
   await settle();
-  check(got().length === 5, "nothing is sent while the agent can't be reached");
+  check(got().length === 6, "nothing is sent while the agent can't be reached");
 } catch (e) {
   failures.push(String(e && e.stack || e));
   console.log("FAIL " + e);

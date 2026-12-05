@@ -94,9 +94,11 @@
     if (e.isTrusted && e.dataTransfer) uploads(e.dataTransfer.files);
   }, true);
 
-  // A file input's choice. (Inputs inside a shadow root don't send this
-  // out of it: see docs/browser.md.)
-  addEventListener("change", (e) => {
+  // A file input's choice, read on "input": it comes before "change", and
+  // this listener (on the window, capturing, added first) runs before any
+  // of the page's, so the page can't swap the files first. (Inputs inside a
+  // shadow root don't send it out of it: see docs/browser.md.)
+  addEventListener("input", (e) => {
     const t = e.target;
     if (e.isTrusted && t instanceof HTMLInputElement && t.type === "file") uploads(t.files);
   }, true);
