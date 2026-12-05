@@ -8,7 +8,7 @@ use std::io::{Cursor, Write};
 use super::*;
 use crate::extract::{Kind, Limits, MAX_DEPTH};
 
-fn find<'a>(f: &'a [Finding], id: &str) -> Option<&'a Finding> {
+pub(crate) fn find<'a>(f: &'a [Finding], id: &str) -> Option<&'a Finding> {
     f.iter().find(|x| x.detector == id)
 }
 
@@ -329,7 +329,7 @@ fn custom_classifiers_are_bounded() {
 
 // --- Extraction ---
 
-fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+pub(crate) fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
     let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for &(name, data, deflate) in entries {
         let method = if deflate {
@@ -347,18 +347,18 @@ fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
     w.finish().unwrap().into_inner()
 }
 
-fn docx(document: &str) -> Vec<u8> {
+pub(crate) fn docx(document: &str) -> Vec<u8> {
     zip(&[
         ("[Content_Types].xml", b"<Types/>", true),
         ("word/document.xml", document.as_bytes(), true),
     ])
 }
 
-fn para(text: &str) -> String {
+pub(crate) fn para(text: &str) -> String {
     format!(r#"<?xml version="1.0"?><w:document xmlns:w="w"><w:body>{text}</w:body></w:document>"#)
 }
 
-fn ssn_in(bytes: &[u8], limits: Limits) -> bool {
+pub(crate) fn ssn_in(bytes: &[u8], limits: Limits) -> bool {
     let x = extract::text(bytes, limits);
     find(&Engine::all().scan(&x.text), "us_ssn").is_some()
 }
