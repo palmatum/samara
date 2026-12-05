@@ -167,12 +167,18 @@ fn ignored(root: &Path, path: &Path) -> bool {
 
 /// Watch what `discover` finds while the policy covers it, and report what
 /// files written there contain. Returns when the agent shuts down.
-pub async fn run(
+pub async fn run(sink: EventSink, scanner: watch::Receiver<Arc<Scanner>>, discover: impl Discover) {
+    run_with(sink, scanner, discover, MAX_PENDING).await
+}
+
+/// [`run`], with at most `max_pending` files waiting (tests use fewer).
+pub(super) async fn run_with(
     sink: EventSink,
     mut scanner: watch::Receiver<Arc<Scanner>>,
     mut discover: impl Discover,
+    max_pending: usize,
 ) {
-    let (tx, mut written) = mpsc::channel::<PathBuf>(MAX_PENDING);
+    let (tx, mut written) = mpsc::channel::<PathBuf>(max_pending);
     let (jobs, jobs_rx) = mpsc::channel::<Job>(SCAN_QUEUE);
     let worker = tokio::spawn(scan(sink.clone(), scanner.clone(), jobs_rx));
     let mut watchers: HashMap<PathBuf, Watched> = HashMap::new();
@@ -185,7 +191,7 @@ pub async fn run(
             p = written.recv() => {
                 let Some(p) = p else { break };
                 let owner = owner(&watchers, &p).map(|w| w.missed.clone());
-                if !queue_file(&mut pending, p, Instant::now())
+                if !queue_file(&mut pending, p, Instant::now(), max_pending)
                     && let Some(missed) = owner
                 {
                     missed.fetch_add(1, Ordering::Relaxed);
@@ -384,8 +390,13 @@ async fn scan(
 
 /// Note that `path` was written at `now`; false if it can't wait (too
 /// many files are waiting already). A file already waiting waits longer.
-fn queue_file(pending: &mut HashMap<PathBuf, Instant>, path: PathBuf, now: Instant) -> bool {
-    if pending.len() >= MAX_PENDING && !pending.contains_key(&path) {
+fn queue_file(
+    pending: &mut HashMap<PathBuf, Instant>,
+    path: PathBuf,
+    now: Instant,
+    max: usize,
+) -> bool {
+    if pending.len() >= max && !pending.contains_key(&path) {
         return false;
     }
     pending.insert(path, now);
@@ -567,14 +578,25 @@ mod tests {
             assert!(queue_file(
                 &mut pending,
                 PathBuf::from(format!("/v/{i}")),
-                t0
+                t0,
+                MAX_PENDING
             ));
         }
-        assert!(!queue_file(&mut pending, PathBuf::from("/v/more"), t0));
+        assert!(!queue_file(
+            &mut pending,
+            PathBuf::from("/v/more"),
+            t0,
+            MAX_PENDING
+        ));
         assert_eq!(pending.len(), MAX_PENDING);
         // One already waiting is still noted, and waits from its last write.
         let t1 = t0 + Duration::from_secs(1);
-        assert!(queue_file(&mut pending, PathBuf::from("/v/7"), t1));
+        assert!(queue_file(
+            &mut pending,
+            PathBuf::from("/v/7"),
+            t1,
+            MAX_PENDING
+        ));
         assert_eq!(pending[Path::new("/v/7")], t1);
     }
 

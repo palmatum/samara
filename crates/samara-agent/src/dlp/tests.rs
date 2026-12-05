@@ -385,14 +385,20 @@ async fn files_written_too_fast_to_scan_are_reported_as_a_gap() {
     let root = canon(&tmp("flood"));
     let (sink, mut rx) = crate::collectors::queue(100);
     let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy())));
-    let task = tokio::spawn(super::watch::run(
+    // A small limit, so the flood overflows it however slowly this machine
+    // writes files: they are handed on only after QUIET, and many more than
+    // the limit are written in that time. (The real limit is checked in
+    // watch.rs.)
+    const LIMIT: usize = 20;
+    let task = tokio::spawn(super::watch::run_with(
         sink,
         scanner_rx,
         Fixed::new(vec![Root::at(root.clone(), USB)]).0,
+        LIMIT,
     ));
     tokio::time::sleep(Duration::from_secs(1)).await;
     // More files at once than wait to be scanned.
-    for i in 0..super::watch::MAX_PENDING + 500 {
+    for i in 0..LIMIT * 50 {
         std::fs::write(root.join(format!("f{i}")), b"x").unwrap();
     }
     let v = next_finding(&mut rx, Duration::from_secs(20))
