@@ -233,6 +233,13 @@ pub fn state_label(s: CheckState) -> &'static str {
     }
 }
 
+/// The checks of one report: the platform's, and browser management's.
+async fn collect_with(browser: &crate::browser::manage::Health) -> Vec<PostureCheck> {
+    let mut checks = collect().await;
+    checks.push(browser.check());
+    checks
+}
+
 /// Posture scheduler. `interval_secs` follows `Policy.posture_interval_secs`.
 /// `browser` adds the browser management check, and a change in it
 /// re-runs the checks at once.
@@ -244,8 +251,7 @@ pub async fn run(
 ) {
     let mut last_failing: Option<usize> = None;
     loop {
-        let mut checks = collect().await;
-        checks.push(browser.check());
+        let checks = collect_with(&browser).await;
         let ran_at = Instant::now();
         if let Err(e) = store.save_posture(&Snapshot::from_checks(&checks)) {
             warn!("could not write posture snapshot: {e:#}");
@@ -382,5 +388,17 @@ mod tests {
     #[tokio::test]
     async fn collect_always_returns_checks() {
         assert!(!collect().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_report_includes_browser_management() {
+        let checks = collect_with(&crate::browser::manage::Health::default()).await;
+        assert_eq!(
+            checks
+                .iter()
+                .filter(|c| c.id == crate::browser::manage::CHECK_ID)
+                .count(),
+            1
+        );
     }
 }

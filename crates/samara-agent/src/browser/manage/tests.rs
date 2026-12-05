@@ -19,6 +19,7 @@ struct Fake {
     log: Mutex<Vec<(Browser, Op)>>,
     reads: Mutex<Vec<Browser>>,
     records: Mutex<BTreeMap<&'static str, String>>,
+    saves: Mutex<usize>,
 }
 
 fn kind(op: &Op) -> &'static str {
@@ -91,6 +92,7 @@ impl Backend for Fake {
     async fn save(&self, r: Record, text: &str) -> Result<()> {
         anyhow::ensure!(!self.fail.lock().unwrap().contains("save"), "denied");
         self.records.lock().unwrap().insert(r.name(), text.into());
+        *self.saves.lock().unwrap() += 1;
         Ok(())
     }
 }
@@ -698,6 +700,17 @@ async fn a_restart_without_the_server_keeps_management() {
 }
 
 #[tokio::test]
+async fn records_are_written_only_when_they_change() {
+    let mut mgr = Manager::load(Fake::default()).await;
+    mgr.tick(Some(chrome_only()), Some(&host())).await.unwrap();
+    // The setting and what was written.
+    assert_eq!(*mgr.backend.saves.lock().unwrap(), 2);
+    mgr.tick(Some(chrome_only()), Some(&host())).await.unwrap();
+    mgr.tick(None, Some(&host())).await.unwrap();
+    assert_eq!(*mgr.backend.saves.lock().unwrap(), 2);
+}
+
+#[tokio::test]
 async fn a_record_that_cant_be_written_is_a_problem() {
     let mut mgr = Manager::load(Fake::default()).await;
     mgr.backend.fail("save");
@@ -765,7 +778,7 @@ async fn unreadable_or_garbled_records_count_as_missing() {
 
 #[test]
 fn reg_output_is_parsed() {
-    let out = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Google\\Chrome\r\n    IncognitoModeAvailability    REG_DWORD    0x1\r\n    Some Name    REG_SZ    a;b c\r\n    Empty    REG_SZ    \r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Google\\Chrome\\ExtensionInstallForcelist\r\n";
+    let out = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Google\\Chrome\r\n    IncognitoModeAvailability    REG_DWORD    0x1\r\n    Some Name    REG_SZ    a;b c\r\n    Empty    REG_SZ    \r\n\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Google\\Chrome\\ExtensionInstallForcelist\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Odd    REG_SZ    x\r\n";
     assert_eq!(
         parse_reg(out),
         vec![
@@ -800,6 +813,10 @@ fn plists_are_parsed() {
 	<array>
 		<string>a;https://x</string>
 		<string>b;https://y</string>
+	</array>
+	<key>ExtensionInstallBlocklist</key>
+	<array>
+		<string>*</string>
 	</array>
 	<key>IncognitoModeAvailability</key>
 	<integer>1</integer>
