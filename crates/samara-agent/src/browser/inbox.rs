@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The browser's DLP channels (`browser_upload`, `browser_paste`): what the
+//! extension sees uploaded or pasted reaches the service, which scans it
+//! against the organization's DLP policy and reports what matches.
+//!
+//! The extension hands the content to `samara-browser-host`, which runs as
+//! the signed-in user and forwards it here over a local endpoint: a Unix
+//! socket in the service's data directory on macOS, a named pipe on
+//! Windows. The scanning happens in the service, because the policy can
+//! hold secret classifiers that no user may read.
+//!
+//! The endpoint takes input from any local user (boundary B6):
+//!
+//! * every message is size-bounded ([`MAX_HEADER`], [`MAX_DATA`]), has a
+//!   deadline, and is validated before it is scanned; only
+//!   [`MAX_CONNECTIONS`] are served at once;
+//! * the answer never says whether anything matched, and is sent before
+//!   the scan: otherwise a user could probe a secret classifier;
+//! * findings name the user the operating system says connected, not one
+//!   the message claims, and the page's origin, never its path or query;
+//! * the host checks that the endpoint is the service's before sending
+//!   anything (root-owned socket; on Windows a pipe served by SYSTEM, opened
+//!   at identification level so the server can't act as the user).
+//!
+//! A user can still submit content that never went near a browser, which
+//! is a false finding in their own name (spoofing is out of scope for now,
+//! see docs/security/boundaries.md).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use samara_common::display_safe;
+use samara_proto::v1::{DlpViolation, Event, ProcessInfo, Severity, event};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
+use tracing::warn;
+
+use crate::collectors::EventSink;
+use crate::dlp::Scanner;
+
+pub const UPLOAD: &str = "browser_upload";
+pub const PASTE: &str = "browser_paste";
+/// The channels the extension reports, as in the policy (docs/dlp.md).
+pub const CHANNELS: [&str; 2] = [UPLOAD, PASTE];
+
+/// Largest content scanned from one upload or paste. The extension sends
+/// at most this much, and says how big the whole was.
+pub const MAX_DATA: usize = 16 << 20;
+/// Largest message header.
+pub const MAX_HEADER: usize = 4096;
+/// Longest page URL and file name taken.
+pub const MAX_URL: usize = 2048;
+pub const MAX_NAME: usize = 255;
+/// Connections served at once; more wait in the listener's backlog or are
+/// closed.
+pub const MAX_CONNECTIONS: usize = 4;
+/// Time for a whole message to arrive.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// The socket's name in the data directory (macOS).
+pub const SOCKET: &str = "browser.sock";
+/// The named pipe (Windows).
+pub const PIPE: &str = r"\\.\pipe\samara-browser";
+
+/// What was uploaded or pasted, ahead of its bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Header {
+    pub channel: String,
+    /// The page it went to.
+    pub url: String,
+    /// The file's name, for an upload.
+    #[serde(default)]
+    pub name: String,
+    /// Size of the whole, which may be more than was sent.
+    pub size: u64,
+    /// Bytes that follow.
+    pub len: u64,
+}
+
+/// The service's answer. It never says whether anything matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Answer {
+    /// Taken for scanning.
+    Taken = 1,
+    /// No DLP rule looks at this channel: nothing was kept.
+    NotCovered = 2,
+    /// Malformed or over a limit.
+    Refused = 3,
+}
+
+impl Answer {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Taken),
+            2 => Some(Self::NotCovered),
+            3 => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+
+/// A message: the header's length (32-bit, little-endian), the header as
+/// JSON, then the content.
+pub fn encode(h: &Header, data: &[u8]) -> Result<Vec<u8>> {
+    let header = serde_json::to_vec(h)?;
+    anyhow::ensure!(header.len() <= MAX_HEADER, "header over the size limit");
+    anyhow::ensure!(data.len() <= MAX_DATA, "content over the size limit");
+    anyhow::ensure!(h.len == data.len() as u64, "length doesn't match");
+    let mut out = Vec::with_capacity(4 + header.len() + data.len());
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+/// Why a message was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Bad {
+    /// Over a limit, or not a header: the stream can't be read further.
+    Frame(String),
+    /// Read in full but invalid.
+    Header(String),
+}
+
+/// The next message, or None at a clean end of the stream.
+pub async fn read_message<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> std::io::Result<Option<Result<(Header, Vec<u8>), Bad>>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(len) as usize;
+    if len > MAX_HEADER {
+        return Ok(Some(Err(Bad::Frame(format!(
+            "header of {len} bytes is over the limit"
+        )))));
+    }
+    let mut header = vec![0u8; len];
+    r.read_exact(&mut header).await?;
+    let h: Header = match serde_json::from_slice(&header) {
+        Ok(h) => h,
+        Err(_) => return Ok(Some(Err(Bad::Frame("not a header".into())))),
+    };
+    if h.len > MAX_DATA as u64 {
+        return Ok(Some(Err(Bad::Frame(format!(
+            "content of {} bytes is over the limit",
+            h.len
+        )))));
+    }
+    let mut data = vec![0u8; h.len as usize];
+    r.read_exact(&mut data).await?;
+    Ok(Some(check(&h).map(|()| (h, data)).map_err(Bad::Header)))
+}
+
+/// A header's fields are within bounds.
+pub fn check(h: &Header) -> Result<(), String> {
+    if !CHANNELS.contains(&h.channel.as_str()) {
+        return Err("unknown channel".into());
+    }
+    if h.url.len() > MAX_URL || h.name.len() > MAX_NAME {
+        return Err("URL or name too long".into());
+    }
+    if h.channel == PASTE && !h.name.is_empty() {
+        return Err("a paste has no file name".into());
+    }
+    if h.size < h.len {
+        return Err("size is less than what was sent".into());
+    }
+    Ok(())
+}
+
+/// The page's origin, which is all a finding says about where content
+/// went: a path or query can hold tokens.
+pub fn origin(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => {
+            u.origin().ascii_serialization()
+        }
+        _ => "a page".into(),
+    }
+}
+
+/// What a message's content matched, as events, attributed to `user`.
+pub fn findings(scanner: &Scanner, h: &Header, data: &[u8], user: &str) -> Vec<Event> {
+    let (text, cut, skipped) = if h.channel == UPLOAD {
+        let x = samara_dlp::extract::text(data, samara_dlp::extract::Limits::default());
+        (x.text, x.truncated, x.skipped)
+    } else {
+        (std::borrow::Cow::Borrowed(data), false, 0)
+    };
+    let to = origin(&h.url);
+    let resource = if h.channel == UPLOAD {
+        format!("{} uploaded to {to}", display_safe(&h.name, MAX_NAME))
+    } else {
+        format!("pasted into {to}")
+    };
+    scanner
+        .evaluate(&h.channel, &text)
+        .into_iter()
+        .map(|v| Event {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp_ms: samara_common::now_ms(),
+            severity: Severity::Info as i32,
+            kind: Some(event::Kind::DlpViolation(DlpViolation {
+                resource: resource.clone(),
+                size: h.size,
+                truncated: h.size > h.len || cut,
+                skipped,
+                process: Some(ProcessInfo {
+                    user: user.to_string(),
+                    ..Default::default()
+                }),
+                ..v
+            })),
+        })
+        .collect()
+}
+
+/// Serve one connection from `user` until it closes, errs, or sends
+/// something malformed.
+pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    user: String,
+    scanner: watch::Receiver<Arc<Scanner>>,
+    sink: EventSink,
+) {
+    loop {
+        let msg = match tokio::time::timeout(DEADLINE, read_message(&mut stream)).await {
+            Ok(Ok(Some(m))) => m,
+            // Closed, cut off, or too slow.
+            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return,
+        };
+        let (h, data) = match msg {
+            Ok(m) => m,
+            Err(Bad::Frame(why) | Bad::Header(why)) => {
+                warn!(user = %display_safe(&user, 64), "browser DLP message refused: {why}");
+                let _ = stream.write_all(&[Answer::Refused as u8]).await;
+                return;
+            }
+        };
+        let scanner = scanner.borrow().clone();
+        if !scanner.covers(&h.channel) {
+            if stream.write_all(&[Answer::NotCovered as u8]).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        // Answered before the scan, the same whatever it finds.
+        if stream.write_all(&[Answer::Taken as u8]).await.is_err() {
+            return;
+        }
+        let who = user.clone();
+        let found = tokio::task::spawn_blocking(move || findings(&scanner, &h, &data, &who))
+            .await
+            .unwrap_or_default();
+        for ev in found {
+            if sink.send(ev).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// A user's name from the system, or their id if it has none.
+fn user_name(uid: &sysinfo::Uid) -> String {
+    let users = sysinfo::Users::new_with_refreshed_list();
+    users
+        .get_user_by_id(uid)
+        .map(|u| u.name().to_string())
+        .unwrap_or_else(|| uid.to_string())
+}
+
+// ---------------------------------------------------------------------
+// macOS (and other Unix, for tests): a socket in the data directory.
+
+/// Listen on the socket at `path` (in a directory only root can write)
+/// and serve connections until the listener fails.
+#[cfg(unix)]
+pub async fn run_socket(
+    path: std::path::PathBuf,
+    sink: EventSink,
+    scanner: watch::Receiver<Arc<Scanner>>,
+) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    // A socket left from before is replaced; anything else is left alone.
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(&path)
+            .with_context(|| format!("removing the old {}", path.display()))?,
+        Ok(_) => anyhow::bail!("{} is there and isn't a socket", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
+    }
+    let listener = tokio::net::UnixListener::bind(&path)
+        .with_context(|| format!("listening on {}", path.display()))?;
+    // Every user's browser host connects.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (stream, _) = listener.accept().await.context("accepting")?;
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue; // Busy: closed.
+        };
+        let Ok(cred) = stream.peer_cred() else {
+            continue;
+        };
+        let user = match cred.uid().to_string().parse::<sysinfo::Uid>() {
+            Ok(uid) => user_name(&uid),
+            Err(_) => cred.uid().to_string(),
+        };
+        let (scanner, sink) = (scanner.clone(), sink.clone());
+        tokio::spawn(async move {
+            serve_connection(stream, user, scanner, sink).await;
+            drop(slot);
+        });
+    }
+}
+
+/// Send a message to the service's socket at `path`, if it is the
+/// service's: a socket owned by `owner` (root). The caller has checked the
+/// directory (`Store::check_display_source`).
+#[cfg(unix)]
+pub fn submit_socket(path: &std::path::Path, owner: u32, msg: &[u8]) -> Result<Answer> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let m = std::fs::symlink_metadata(path).context("the agent isn't listening")?;
+    anyhow::ensure!(
+        m.file_type().is_socket() && m.uid() == owner,
+        "{} isn't the agent's",
+        path.display()
+    );
+    let mut s = std::os::unix::net::UnixStream::connect(path).context("connecting to the agent")?;
+    s.set_write_timeout(Some(DEADLINE))?;
+    s.set_read_timeout(Some(DEADLINE))?;
+    s.write_all(msg)?;
+    let mut b = [0u8; 1];
+    s.read_exact(&mut b).context("reading the agent's answer")?;
+    Answer::from_byte(b[0]).context("an answer the host doesn't know")
+}
+
+// ---------------------------------------------------------------------
+// Windows: a named pipe any signed-in user can open, but only the service
+// can serve.
+
+/// Who may use the pipe: SYSTEM and administrators fully; authenticated
+/// users only read, write and attributes (0x12008b: FILE_GENERIC_READ |
+/// FILE_WRITE_DATA). Not FILE_APPEND_DATA, which for a pipe is
+/// FILE_CREATE_PIPE_INSTANCE: a user who could create an instance could
+/// answer other users' hosts.
+#[cfg(windows)]
+const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12008b;;;AU)";
+
+/// What the host asks for when it opens the pipe: FILE_READ_DATA |
+/// FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, within the DACL
+/// above.
+#[cfg(windows)]
+pub const PIPE_ACCESS: u32 = 0x0010_0083;
+
+#[cfg(windows)]
+fn create_pipe(first: bool) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    let sddl: Vec<u16> = PIPE_SDDL.encode_utf16().chain([0]).collect();
+    let mut sd = std::ptr::null_mut();
+    // SAFETY: `sddl` is a NUL-terminated UTF-16 string that outlives the
+    // call; `sd` receives a LocalAlloc'd descriptor, freed below.
+    #[allow(unsafe_code)]
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    anyhow::ensure!(
+        ok != 0,
+        "the pipe's security descriptor: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let mut opts = tokio::net::windows::named_pipe::ServerOptions::new();
+    opts.first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .max_instances(MAX_CONNECTIONS + 1);
+    // SAFETY: `sa` is a valid SECURITY_ATTRIBUTES whose descriptor is
+    // alive for the call (CreateNamedPipeW copies it).
+    #[allow(unsafe_code)]
+    let r = unsafe {
+        opts.create_with_security_attributes_raw(PIPE, (&mut sa as *mut SECURITY_ATTRIBUTES).cast())
+    };
+    // SAFETY: `sd` came from the conversion above and isn't used again.
+    #[allow(unsafe_code)]
+    unsafe {
+        LocalFree(sd);
+    }
+    r.context("creating the pipe")
+}
+
+/// The process id at the other end of a pipe handle.
+#[cfg(windows)]
+fn pipe_peer(handle: std::os::windows::io::RawHandle, server: bool) -> Option<u32> {
+    use windows_sys::Win32::System::Pipes::{
+        GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    };
+    let mut pid = 0u32;
+    // SAFETY: `handle` is an open pipe handle owned by the caller for the
+    // duration of the call; `pid` is a valid out pointer.
+    #[allow(unsafe_code)]
+    let ok = unsafe {
+        if server {
+            GetNamedPipeServerProcessId(handle, &mut pid)
+        } else {
+            GetNamedPipeClientProcessId(handle, &mut pid)
+        }
+    };
+    (ok != 0 && pid != 0).then_some(pid)
+}
+
+#[cfg(windows)]
+fn process_user(pid: u32) -> Option<sysinfo::Uid> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    let pid = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_user(UpdateKind::Always),
+    );
+    sys.process(pid).and_then(|p| p.user_id().cloned())
+}
+
+/// Serve the pipe until it can't be created. If another process holds the
+/// name, creating the first instance fails, and hosts refuse a pipe not
+/// served by SYSTEM anyway.
+#[cfg(windows)]
+pub async fn run_pipe(sink: EventSink, scanner: watch::Receiver<Arc<Scanner>>) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let mut server = create_pipe(true)?;
+    loop {
+        server.connect().await.context("waiting for a host")?;
+        let client = server;
+        server = create_pipe(false)?;
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue; // Busy: closed.
+        };
+        let user = match pipe_peer(client.as_raw_handle(), false).and_then(process_user) {
+            Some(uid) => user_name(&uid),
+            None => continue,
+        };
+        let (scanner, sink) = (scanner.clone(), sink.clone());
+        tokio::spawn(async move {
+            serve_connection(client, user, scanner, sink).await;
+            drop(slot);
+        });
+    }
+}
+
+/// Send a message to the service's pipe, if SYSTEM serves it. Opened at
+/// identification level, so a pipe someone else serves can't act as the
+/// user.
+#[cfg(windows)]
+pub fn submit_pipe(msg: &[u8]) -> Result<Answer> {
+    use std::io::{Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 1 << 16;
+    let mut f = std::fs::OpenOptions::new()
+        .access_mode(PIPE_ACCESS)
+        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .open(PIPE)
+        .context("the agent isn't listening")?;
+    let system: sysinfo::Uid = "S-1-5-18"
+        .parse()
+        .map_err(|e| anyhow::anyhow!("the SYSTEM SID: {e}"))?;
+    let server = pipe_peer(f.as_raw_handle(), true).and_then(process_user);
+    anyhow::ensure!(
+        server.as_ref() == Some(&system),
+        "the pipe isn't the agent's"
+    );
+    f.write_all(msg)?;
+    let mut b = [0u8; 1];
+    f.read_exact(&mut b).context("reading the agent's answer")?;
+    Answer::from_byte(b[0]).context("an answer the host doesn't know")
+}
+
+#[cfg(test)]
+mod tests;

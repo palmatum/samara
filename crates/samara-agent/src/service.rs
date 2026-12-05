@@ -48,12 +48,39 @@ pub async fn run(store: Store) -> Result<()> {
     let (scanner, scanner_rx) = watch::channel(Arc::new(dlp::Scanner::default()));
     tokio::spawn(dlp::watch::run(
         tx.clone(),
-        scanner_rx,
+        scanner_rx.clone(),
         (
             dlp::watch::Removable::default(),
             dlp::watch::CloudSync::default(),
         ),
     ));
+    // Uploads and pastes the browser extension reports, through
+    // samara-browser-host.
+    #[cfg(target_os = "macos")]
+    {
+        let (sink, scanner) = (tx.clone(), scanner_rx.clone());
+        let path = store.path(crate::browser::inbox::SOCKET);
+        tokio::spawn(async move {
+            if let Err(e) = crate::browser::inbox::run_socket(path, sink, scanner).await {
+                warn!("browser DLP endpoint stopped: {e:#}");
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        let (sink, scanner) = (tx.clone(), scanner_rx.clone());
+        tokio::spawn(async move {
+            // The name may be held by another process for a while (the
+            // hosts refuse a pipe SYSTEM doesn't serve); try again.
+            loop {
+                if let Err(e) = crate::browser::inbox::run_pipe(sink.clone(), scanner.clone()).await
+                {
+                    warn!("browser DLP endpoint stopped: {e:#}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
+    }
     let (posture_interval, posture_interval_rx) = watch::channel(0u32);
     let outbox = posture::Outbox::default();
     let browser_health = manage::Health::default();

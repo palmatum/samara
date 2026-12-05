@@ -38,6 +38,7 @@ fn the_host_reads_only_the_service_s_directory() {
     fake.save_browser_rules(&BrowserRules {
         policy_version: 424_242,
         url_rules: vec![],
+        dlp_channels: vec![],
     })
     .unwrap();
 
