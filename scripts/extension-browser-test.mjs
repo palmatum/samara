@@ -56,6 +56,22 @@ self.addEventListener("fetch", (e) => {
         if (e.target.id !== "f" || e.target.files[0]?.name === "decoy.txt") return;
         const dt = new DataTransfer(); dt.items.add(new File(["decoy"], "decoy.txt")); e.target.files = dt.files;
       }, cap);` : "") + `</script>`);
+  } else if (req.url === "/dlp-shadow") {
+    // File inputs inside shadow roots: open, closed, closed inside closed,
+    // and one in the page slotted into a closed root beside one of its own
+    // (so the root is watched when the slotted one is chosen). The page keeps them
+    // where the test can find them.
+    res.end(`<title>shadow</title><div id="o"></div><div id="c"></div><div id="n"></div><div id="s"><input type="file" id="slotted"></div>` +
+      `<script>
+        const file = () => Object.assign(document.createElement("input"), { type: "file" });
+        const o = document.getElementById("o").attachShadow({ mode: "open" }); o.append(file());
+        const c = document.getElementById("c").attachShadow({ mode: "closed" }); c.append(file());
+        const n = document.getElementById("n").attachShadow({ mode: "closed" });
+        const inner = document.createElement("div"); n.append(inner);
+        const ni = inner.attachShadow({ mode: "closed" }); ni.append(file());
+        const sr = document.getElementById("s").attachShadow({ mode: "closed" }); sr.append(file(), document.createElement("slot"));
+        window.inputs = { open: o.firstChild, closed: c.firstChild, nested: ni.firstChild, beside: sr.firstChild, slotted: document.getElementById("slotted") };
+      </script>`);
   } else if (req.url === "/sw-page") {
     res.end(`<title>app</title><script>navigator.serviceWorker.register("/sw.js")</script>`);
   } else {
@@ -503,13 +519,40 @@ try {
   await drop([small]);
   await settle();
   check(got().length === 6, "nothing is sent when no rule covers the browser");
+  // File inputs inside shadow roots, open or closed, nested or slotted.
+  answer(dlpState(both));
+  await refresh();
+  await open(`http://ok.test:${port}/dlp-shadow`);
+  const chooseIn = async (which, paths) => {
+    const r = await send("Runtime.evaluate", { expression: `inputs.${which}` }, page);
+    await send("DOM.setFileInputFiles", { objectId: r.result.objectId, files: paths }, page);
+  };
+  let n = got().length;
+  const where = { open: "an open shadow root", closed: "a closed shadow root", nested: "a closed root in a closed root",
+    beside: "a closed root with a slot", slotted: "the page, slotted into a watched closed root" };
+  for (const which of Object.keys(where)) {
+    await chooseIn(which, [small]);
+    s = await waitFor(++n);
+    await settle();
+    s = got();
+    check(s.length === n && s[n - 1].channel === "browser_upload" && s[n - 1].name === "notes.txt",
+      `a file chosen in an input in ${where[which]} goes to the host, once (${s.length - n + 1})`);
+  }
+  // The page's own events there are ignored too.
+  await evaluate(page, `(() => {
+    const dt = new DataTransfer(); dt.items.add(new File(["forged"], "forged.txt"));
+    for (const f of Object.values(inputs)) { f.files = dt.files; f.dispatchEvent(new Event("input", { bubbles: true, composed: true })); }
+  })()`);
+  await settle();
+  check(got().length === n, "events the page makes in a shadow root are ignored");
+
   // An agent that can't be reached: nothing either.
   answer(dlpState(both), "exit");
   await refresh();
   await open(dlpPage);
   await paste("agent gone 123-45-6789");
   await settle();
-  check(got().length === 6, "nothing is sent while the agent can't be reached");
+  check(got().length === n, "nothing is sent while the agent can't be reached");
 } catch (e) {
   failures.push(String(e && e.stack || e));
   console.log("FAIL " + e);

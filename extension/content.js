@@ -96,10 +96,30 @@
 
   // A file input's choice, read on "input": it comes before "change", and
   // this listener (on the window, capturing, added first) runs before any
-  // of the page's, so the page can't swap the files first. (Inputs inside a
-  // shadow root don't send it out of it: see docs/browser.md.)
-  addEventListener("input", (e) => {
+  // of the page's, so the page can't swap the files first.
+  //
+  // An input inside a shadow root sends "input" out of it (it's composed),
+  // but out there its target is the root's host, open or closed. So on
+  // seeing a host, the listener adds itself to the host's shadow root,
+  // which the event reaches next, where the target is the input (or the
+  // next host in). The browser runs listeners added to the rest of the
+  // event's path while it's on its way, so the first choice counts too.
+  const seen = new WeakSet();
+  const watched = new WeakSet();
+  function onInput(e) {
     const t = e.target;
-    if (e.isTrusted && t instanceof HTMLInputElement && t.type === "file") uploads(t.files);
-  }, true);
+    if (!e.isTrusted || seen.has(e)) return;
+    if (t instanceof HTMLInputElement && t.type === "file") {
+      // Once per event: a slotted input is the target at its host's root too.
+      seen.add(e);
+      uploads(t.files);
+      return;
+    }
+    const root = t instanceof Element ? chrome.dom.openOrClosedShadowRoot(t) : null;
+    if (root && !watched.has(root)) {
+      watched.add(root);
+      root.addEventListener("input", onInput, true);
+    }
+  }
+  addEventListener("input", onInput, true);
 })();

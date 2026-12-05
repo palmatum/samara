@@ -783,7 +783,10 @@ alters its state, or silences it.
   sends (`dlp.js`). The script reads only events the browser marks as the
   user's (`isTrusted`: a paste, a file input's choice, a drop; the choice
   is read on `input`, in a listener that runs before any of the page's,
-  so a page can't swap the files first), reads
+  so a page can't swap the files first; for an input inside a shadow
+  root, open or closed, the script adds the same listener to the root when
+  the event passes its host, where the page's own listeners in the root
+  can run first), reads
   nothing until the worker says a rule covers the channel, and never
   stops or changes an event. The worker takes messages only from its own
   content scripts in tabs on http(s) pages (no `externally_connectable`,

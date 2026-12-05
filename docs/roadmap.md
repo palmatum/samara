@@ -90,7 +90,8 @@ rest.
       [browser.md](browser.md#dlp-uploads-and-pastes) (r2#1).
     - [x] The extension's content script: pastes, file inputs and drops,
       tested in headless Chrome (r2#2).
-    - [ ] File inputs inside shadow roots (`chrome.dom.openOrClosedShadowRoot`).
+    - [x] File inputs inside shadow roots, open or closed
+      (`chrome.dom.openOrClosedShadowRoot`) (r2#3).
   - URL blocking, by exact URL or domain, and by regular expression.
   - Conditional blocking: a rule either always blocks, or blocks only while
     the device is out of compliance. For example, the EMR opens only on a
