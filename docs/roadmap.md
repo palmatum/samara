@@ -27,7 +27,7 @@ items cite the new repository's PRs as `r2#N`.
 - [x] A documentation site for administrators and CISOs, built from
   `docs/` with MkDocs and published to GitHub Pages, with overview, CISO,
   setup, operations, alerts and troubleshooting guides; every change now
-  updates all the documentation it affects (AGENTS.md) (r2#PRNUM).
+  updates all the documentation it affects (AGENTS.md) (r2#10).
   Follow-ups: Pages set to "GitHub Actions" in the repository settings
   (**needs you**); Material for MkDocs reaches end of life in May 2027,
   so move to its successor before then.
