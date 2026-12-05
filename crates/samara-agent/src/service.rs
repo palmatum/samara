@@ -61,8 +61,19 @@ pub async fn run(store: Store) -> Result<()> {
         let (sink, scanner) = (tx.clone(), scanner_rx.clone());
         let path = store.path(crate::browser::inbox::SOCKET);
         tokio::spawn(async move {
-            if let Err(e) = crate::browser::inbox::run_socket(path, sink, scanner).await {
-                warn!("browser DLP endpoint stopped: {e:#}");
+            // Retried: something in the way now may be gone later.
+            loop {
+                if let Err(e) = crate::browser::inbox::run_socket(
+                    path.clone(),
+                    0,
+                    sink.clone(),
+                    scanner.clone(),
+                )
+                .await
+                {
+                    warn!("browser DLP endpoint stopped: {e:#}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
     }
@@ -71,7 +82,7 @@ pub async fn run(store: Store) -> Result<()> {
         let (sink, scanner) = (tx.clone(), scanner_rx.clone());
         tokio::spawn(async move {
             // The name may be held by another process for a while (the
-            // hosts refuse a pipe SYSTEM doesn't serve); try again.
+            // hosts refuse a pipe SYSTEM doesn't own); try again.
             loop {
                 if let Err(e) = crate::browser::inbox::run_pipe(sink.clone(), scanner.clone()).await
                 {

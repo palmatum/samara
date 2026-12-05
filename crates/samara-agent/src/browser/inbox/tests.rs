@@ -239,13 +239,16 @@ async fn messages_round_trip_and_limits_hold() {
 async fn exchange(scanner: Arc<Scanner>, input: Vec<u8>) -> (Vec<u8>, Vec<Event>) {
     let (sink, mut queue) = crate::collectors::queue(16);
     let (_tx, rx) = watch::channel(scanner);
+    let (jobs, waiting) = mpsc::channel(QUEUE);
+    let worker = tokio::spawn(scan_jobs(waiting, sink));
     let (mut client, server) = tokio::io::duplex(1 << 20);
-    let task = tokio::spawn(serve_connection(server, "alice".into(), rx, sink));
+    let task = tokio::spawn(serve_connection(server, "alice".into(), rx, jobs));
     client.write_all(&input).await.unwrap();
     client.shutdown().await.unwrap();
     let mut answers = vec![];
     client.read_to_end(&mut answers).await.unwrap();
     task.await.unwrap();
+    worker.await.unwrap();
     let mut events = vec![];
     while let Some(e) = queue.try_recv() {
         events.push(e);
@@ -305,20 +308,92 @@ async fn a_malformed_message_ends_the_connection() {
         b"x",
     )
     .unwrap();
-    let mut input = good.clone();
-    input.extend(bad);
+    let mut input = bad.clone();
+    input.extend(good.clone());
+    let (a, e) = exchange(scanner(&[]), input).await;
+    assert_eq!(a, vec![Answer::Refused as u8]);
+    assert!(e.is_empty(), "nothing after the bad message is read");
+    // A frame that can't be read is refused too.
+    let mut input = ((MAX_HEADER + 1) as u32).to_le_bytes().to_vec();
     input.extend(good);
     let (a, e) = exchange(scanner(&[]), input).await;
-    assert_eq!(a, vec![Answer::Taken as u8, Answer::Refused as u8]);
-    assert_eq!(e.len(), 1, "nothing after the bad message is read");
+    assert_eq!(a, vec![Answer::Refused as u8]);
+    assert!(e.is_empty());
+}
+
+#[tokio::test]
+async fn a_connection_carries_one_message() {
+    // So a second message's answer can't be timed against the first's
+    // scan.
+    let text = ssn();
+    let good = encode(
+        &header(PASTE, "https://x.example/", "", text.as_bytes()),
+        text.as_bytes(),
+    )
+    .unwrap();
+    let mut input = good.clone();
+    input.extend(good);
+    let (a, e) = exchange(scanner(&[]), input).await;
+    assert_eq!(a, vec![Answer::Taken as u8]);
+    assert_eq!(e.len(), 1);
+}
+
+#[tokio::test]
+async fn the_answer_never_waits_on_findings() {
+    // A full DLP lane (the device offline, say) must not hold up the
+    // answer, or the scanner: the findings are dropped instead.
+    let (sink, _queue) = crate::collectors::queue(16);
+    let filler = |i: usize| Event {
+        id: i.to_string(),
+        kind: Some(event::Kind::DlpViolation(DlpViolation::default())),
+        ..Default::default()
+    };
+    let mut i = 0;
+    while sink.try_send(filler(i)).is_ok() {
+        i += 1;
+    }
+    let (_tx, rx) = watch::channel(scanner(&[]));
+    let (jobs, waiting) = mpsc::channel(QUEUE);
+    let worker = tokio::spawn(scan_jobs(waiting, sink));
+    let text = ssn();
+    let hit = encode(
+        &header(PASTE, "https://x.example/", "", text.as_bytes()),
+        text.as_bytes(),
+    )
+    .unwrap();
+    for _ in 0..(QUEUE + 3) {
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(serve_connection(
+            server,
+            "alice".into(),
+            rx.clone(),
+            jobs.clone(),
+        ));
+        client.write_all(&hit).await.unwrap();
+        let mut b = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut b))
+            .await
+            .expect("answered at once")
+            .unwrap();
+        assert_eq!(b[0], Answer::Taken as u8);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the connection doesn't wait for room")
+            .unwrap();
+    }
+    drop(jobs);
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("the scanner doesn't wait for room")
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_slow_sender_is_dropped() {
-    let (sink, _queue) = crate::collectors::queue(16);
     let (_tx, rx) = watch::channel(scanner(&[]));
+    let (jobs, _waiting) = mpsc::channel(QUEUE);
     let (mut client, server) = tokio::io::duplex(1024);
-    let task = tokio::spawn(serve_connection(server, "alice".into(), rx, sink));
+    let task = tokio::spawn(serve_connection(server, "alice".into(), rx, jobs));
     // Half a length, then nothing.
     client.write_all(&[1, 0]).await.unwrap();
     tokio::time::advance(DEADLINE + Duration::from_secs(1)).await;
@@ -329,35 +404,84 @@ async fn a_slow_sender_is_dropped() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn the_socket_serves_every_user_and_hosts_check_its_owner() {
+fn socket_dir(tag: &str) -> (std::path::PathBuf, u32) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let dir = std::env::temp_dir().join(format!("samara-inbox-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("samara-inbox-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let me = std::fs::metadata(&dir).unwrap().uid();
+    (dir, me)
+}
+
+#[cfg(unix)]
+async fn wait_for(path: &std::path::Path) {
+    use std::os::unix::fs::FileTypeExt;
+    for _ in 0..200 {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no socket at {}", path.display());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_socket_serves_every_user_and_hosts_check_its_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, me) = socket_dir("serve");
     let path = dir.join(SOCKET);
-    // Something that isn't a socket is left alone.
-    std::fs::write(&path, "keep").unwrap();
     let (sink, mut queue) = crate::collectors::queue(16);
     let (_tx, rx) = watch::channel(scanner(&[]));
+
+    // Something that isn't a socket is left alone: a file, or a link.
+    std::fs::write(&path, "keep").unwrap();
     assert!(
-        run_socket(path.clone(), sink.clone(), rx.clone())
+        run_socket(path.clone(), me, sink.clone(), rx.clone())
             .await
             .is_err()
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
     std::fs::remove_file(&path).unwrap();
+    let elsewhere = dir.join("elsewhere");
+    std::fs::write(&elsewhere, "keep").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    assert!(
+        run_socket(path.clone(), me, sink.clone(), rx.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777 & 0o002,
+        0
+    );
+    std::fs::remove_file(&path).unwrap();
+    // Nor in a directory that isn't the service's alone.
+    assert!(
+        run_socket(path.clone(), me + 1, sink.clone(), rx.clone())
+            .await
+            .is_err()
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        run_socket(path.clone(), me, sink.clone(), rx.clone())
+            .await
+            .is_err()
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(std::fs::symlink_metadata(&path).is_err());
 
-    tokio::spawn(run_socket(path.clone(), sink, rx));
-    for _ in 0..100 {
-        if path.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::spawn(run_socket(path.clone(), me, sink, rx));
+    wait_for(&path).await;
     let m = std::fs::metadata(&path).unwrap();
     assert_eq!(m.permissions().mode() & 0o777, 0o666);
-    let me = m.uid();
     let text = ssn();
     let msg = encode(
         &header(PASTE, "https://x.example/", "", text.as_bytes()),
@@ -365,7 +489,8 @@ async fn the_socket_serves_every_user_and_hosts_check_its_owner() {
     )
     .unwrap();
     let p = path.clone();
-    let answer = tokio::task::spawn_blocking(move || submit_socket(&p, me, &msg))
+    let m2 = msg.clone();
+    let answer = tokio::task::spawn_blocking(move || submit_socket(&p, me, &m2))
         .await
         .unwrap();
     assert_eq!(answer.unwrap(), Answer::Taken);
@@ -373,9 +498,11 @@ async fn the_socket_serves_every_user_and_hosts_check_its_owner() {
         .await
         .unwrap()
         .unwrap();
-    // The user is the one the system says connected.
+    // The user is the one the system says connected: this test's.
     let v = violation(&e);
-    assert!(!v.process.as_ref().unwrap().user.is_empty());
+    let mine = user_name(&me.to_string().parse().unwrap());
+    assert!(!mine.is_empty());
+    assert_eq!(v.process.as_ref().unwrap().user, mine);
 
     // A host refuses a socket that isn't the service's account's.
     let p = path.clone();
@@ -383,17 +510,64 @@ async fn the_socket_serves_every_user_and_hosts_check_its_owner() {
         .await
         .unwrap();
     assert!(wrong.is_err());
-    // Or something that isn't a socket.
+    // Or something that isn't a socket, or a link to the real one.
     let file = dir.join("file");
     std::fs::write(&file, "").unwrap();
     assert!(submit_socket(&file, me, b"").is_err());
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let wrong = tokio::task::spawn_blocking(move || submit_socket(&link, me, &msg))
+        .await
+        .unwrap();
+    assert!(wrong.is_err());
 
     // Restarted: the old socket is replaced.
     let (sink, _q) = crate::collectors::queue(16);
     let (_tx2, rx2) = watch::channel(scanner(&[]));
-    tokio::spawn(run_socket(path.clone(), sink, rx2));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(std::fs::symlink_metadata(&path).is_ok());
+    let before = std::fs::symlink_metadata(&path).unwrap();
+    tokio::spawn(run_socket(path.clone(), me, sink, rx2));
+    for _ in 0..200 {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.ino() != before.ino()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait_for(&path).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn no_more_than_the_limit_are_served_at_once() {
+    use std::io::Read;
+    let (dir, me) = socket_dir("limit");
+    let path = dir.join(SOCKET);
+    let (sink, _queue) = crate::collectors::queue(16);
+    let (_tx, rx) = watch::channel(scanner(&[]));
+    tokio::spawn(run_socket(path.clone(), me, sink, rx));
+    wait_for(&path).await;
+    let p = path.clone();
+    tokio::task::spawn_blocking(move || {
+        // These send nothing, and hold their slots until the deadline.
+        let held: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| std::os::unix::net::UnixStream::connect(&p).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        // One more is closed at once rather than waiting its turn.
+        let mut extra = std::os::unix::net::UnixStream::connect(&p).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut rest = vec![];
+        extra
+            .read_to_end(&mut rest)
+            .expect("closed, not left waiting");
+        assert!(rest.is_empty());
+        drop(held);
+    })
+    .await
+    .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -430,7 +604,12 @@ async fn the_pipe_takes_users_and_only_its_server_answers() {
     let other = create_pipe_as(&name, "D:P(A;;GA;;;WD)", true).unwrap();
     let c = open_client(&name);
     assert_eq!(owned_by_system(c.as_raw_handle()), is_system());
-    drop((c, other));
+    drop(c);
+    if !is_system() {
+        let e = submit_pipe_at(&name, b"x").unwrap_err();
+        assert!(format!("{e:#}").contains("isn't the agent's"), "{e:#}");
+    }
+    drop(other);
 
     if is_system() {
         // The service: its pipe is SYSTEM's, and only one may hold it.

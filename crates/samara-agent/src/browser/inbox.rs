@@ -34,7 +34,7 @@ use samara_common::display_safe;
 use samara_proto::v1::{DlpViolation, Event, ProcessInfo, Severity, event};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tracing::warn;
 
 use crate::collectors::EventSink;
@@ -223,49 +223,79 @@ pub fn findings(scanner: &Scanner, h: &Header, data: &[u8], user: &str) -> Vec<E
         .collect()
 }
 
-/// Serve one connection from `user` until it closes, errs, or sends
-/// something malformed.
+/// Content waiting to be scanned, with the scanner in force when it came.
+pub struct Job {
+    header: Header,
+    data: Vec<u8>,
+    user: String,
+    scanner: Arc<Scanner>,
+}
+
+/// How many messages wait to be scanned, besides the one being scanned.
+pub const QUEUE: usize = 2;
+
+/// Scan what the connections hand over, one at a time, until every
+/// connection's sender is gone. Findings that don't fit in the DLP lane
+/// are dropped and logged: waiting for room would let a connection see,
+/// in when its answer comes, whether content matched.
+pub async fn scan_jobs(mut jobs: mpsc::Receiver<Job>, sink: EventSink) {
+    while let Some(j) = jobs.recv().await {
+        let found =
+            tokio::task::spawn_blocking(move || findings(&j.scanner, &j.header, &j.data, &j.user))
+                .await
+                .unwrap_or_default();
+        let mut dropped = 0;
+        for ev in found {
+            match sink.try_send(ev) {
+                Ok(()) => {}
+                Err(crate::collectors::Refused::Full) => dropped += 1,
+                Err(crate::collectors::Refused::Closed) => return,
+            }
+        }
+        if dropped > 0 {
+            warn!("{dropped} browser DLP findings dropped: the queue is full");
+        }
+    }
+}
+
+/// Serve one message from `user`, then close. The answer goes out before
+/// anything is scanned, and the connection doesn't wait for the scan, so
+/// nothing it sees depends on what matched.
 pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     user: String,
     scanner: watch::Receiver<Arc<Scanner>>,
-    sink: EventSink,
+    jobs: mpsc::Sender<Job>,
 ) {
-    loop {
-        let msg = match tokio::time::timeout(DEADLINE, read_message(&mut stream)).await {
-            Ok(Ok(Some(m))) => m,
-            // Closed, cut off, or too slow.
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return,
-        };
-        let (h, data) = match msg {
-            Ok(m) => m,
-            Err(Bad::Frame(why) | Bad::Header(why)) => {
-                warn!(user = %display_safe(&user, 64), "browser DLP message refused: {why}");
-                let _ = stream.write_all(&[Answer::Refused as u8]).await;
-                return;
-            }
-        };
-        let scanner = scanner.borrow().clone();
-        if !scanner.covers(&h.channel) {
-            if stream.write_all(&[Answer::NotCovered as u8]).await.is_err() {
-                return;
-            }
-            continue;
-        }
-        // Answered before the scan, the same whatever it finds.
-        if stream.write_all(&[Answer::Taken as u8]).await.is_err() {
+    let msg = match tokio::time::timeout(DEADLINE, read_message(&mut stream)).await {
+        Ok(Ok(Some(m))) => m,
+        // Closed, cut off, or too slow.
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return,
+    };
+    let (header, data) = match msg {
+        Ok(m) => m,
+        Err(Bad::Frame(why) | Bad::Header(why)) => {
+            warn!(user = %display_safe(&user, 64), "browser DLP message refused: {why}");
+            let _ = stream.write_all(&[Answer::Refused as u8]).await;
             return;
         }
-        let who = user.clone();
-        let found = tokio::task::spawn_blocking(move || findings(&scanner, &h, &data, &who))
-            .await
-            .unwrap_or_default();
-        for ev in found {
-            if sink.send(ev).await.is_err() {
-                return;
-            }
-        }
+    };
+    let scanner = scanner.borrow().clone();
+    if !scanner.covers(&header.channel) {
+        let _ = stream.write_all(&[Answer::NotCovered as u8]).await;
+        return;
     }
+    let _ = stream.write_all(&[Answer::Taken as u8]).await;
+    let _ = stream.shutdown().await;
+    drop(stream);
+    let _ = jobs
+        .send(Job {
+            header,
+            data,
+            user,
+            scanner,
+        })
+        .await;
 }
 
 /// A user's name from the system, or their id if it has none.
@@ -280,15 +310,26 @@ fn user_name(uid: &sysinfo::Uid) -> String {
 // ---------------------------------------------------------------------
 // macOS (and other Unix, for tests): a socket in the data directory.
 
-/// Listen on the socket at `path` (in a directory only root can write)
-/// and serve connections until the listener fails.
+/// Listen on the socket at `path` and serve connections until the
+/// listener can't be set up. The directory must be `owner`'s (root) and
+/// writable by no one else, so nobody can swap the socket for a link
+/// between binding and setting its mode.
 #[cfg(unix)]
 pub async fn run_socket(
     path: std::path::PathBuf,
+    owner: u32,
     sink: EventSink,
     scanner: watch::Receiver<Arc<Scanner>>,
 ) -> Result<()> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let dir = path.parent().context("the socket has no directory")?;
+    let d =
+        std::fs::symlink_metadata(dir).with_context(|| format!("checking {}", dir.display()))?;
+    anyhow::ensure!(
+        d.is_dir() && d.uid() == owner && d.permissions().mode() & 0o022 == 0,
+        "{} isn't the service's alone",
+        dir.display()
+    );
     // A socket left from before is replaced; anything else is left alone.
     match std::fs::symlink_metadata(&path) {
         Ok(m) if m.file_type().is_socket() => std::fs::remove_file(&path)
@@ -301,22 +342,36 @@ pub async fn run_socket(
         .with_context(|| format!("listening on {}", path.display()))?;
     // Every user's browser host connects.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+    let (jobs, queue) = mpsc::channel(QUEUE);
+    tokio::spawn(scan_jobs(queue, sink));
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let (stream, _) = listener.accept().await.context("accepting")?;
+        let stream = match listener.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                // Out of descriptors, or a client gone before it was
+                // accepted: keep listening.
+                warn!("browser DLP endpoint: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue; // Busy: closed.
         };
         let Ok(cred) = stream.peer_cred() else {
             continue;
         };
-        let user = match cred.uid().to_string().parse::<sysinfo::Uid>() {
-            Ok(uid) => user_name(&uid),
-            Err(_) => cred.uid().to_string(),
-        };
-        let (scanner, sink) = (scanner.clone(), sink.clone());
+        let uid = cred.uid();
+        let (scanner, jobs) = (scanner.clone(), jobs.clone());
         tokio::spawn(async move {
-            serve_connection(stream, user, scanner, sink).await;
+            let user = tokio::task::spawn_blocking(move || match uid.to_string().parse() {
+                Ok(u) => user_name(&u),
+                Err(_) => uid.to_string(),
+            })
+            .await
+            .unwrap_or_else(|_| uid.to_string());
+            serve_connection(stream, user, scanner, jobs).await;
             drop(slot);
         });
     }
@@ -405,7 +460,7 @@ fn create_pipe_as(
     let mut opts = tokio::net::windows::named_pipe::ServerOptions::new();
     opts.first_pipe_instance(first)
         .reject_remote_clients(true)
-        .max_instances(MAX_CONNECTIONS + 1);
+        .max_instances(MAX_CONNECTIONS + 2);
     // SAFETY: `sa` is a valid SECURITY_ATTRIBUTES whose descriptor is
     // alive for the call (CreateNamedPipeW copies it).
     #[allow(unsafe_code)]
@@ -483,28 +538,51 @@ fn process_user(pid: u32) -> Option<sysinfo::Uid> {
     sys.process(pid).and_then(|p| p.user_id().cloned())
 }
 
-/// Serve the pipe until it can't be created. If another process holds the
-/// name, creating the first instance fails, and hosts refuse a pipe SYSTEM
-/// doesn't own anyway.
+/// Serve the pipe until its first instance can't be created (another
+/// process holds the name; hosts refuse a pipe SYSTEM doesn't own anyway).
+/// After that the name is never let go: a free slot is waited for before
+/// the next instance listens, and a client's failure only costs that
+/// instance.
 #[cfg(windows)]
 pub async fn run_pipe(sink: EventSink, scanner: watch::Receiver<Arc<Scanner>>) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
+    let (jobs, queue) = mpsc::channel(QUEUE);
+    tokio::spawn(scan_jobs(queue, sink));
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let mut server = create_pipe(true)?;
     loop {
-        server.connect().await.context("waiting for a host")?;
-        let client = server;
-        server = create_pipe(false)?;
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
-            continue; // Busy: closed.
+        let slot = slots.clone().acquire_owned().await?;
+        let connected = server.connect().await;
+        // The next instance, before this one is handed over.
+        let next = loop {
+            match create_pipe(false) {
+                Ok(p) => break p,
+                Err(e) => {
+                    warn!("browser DLP endpoint: {e:#}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
         };
-        let user = match pipe_client(client.as_raw_handle()).and_then(process_user) {
-            Some(uid) => user_name(&uid),
-            None => continue,
-        };
-        let (scanner, sink) = (scanner.clone(), sink.clone());
+        let client = std::mem::replace(&mut server, next);
+        if let Err(e) = connected {
+            warn!("browser DLP endpoint: a client: {e}");
+            continue;
+        }
+        let (scanner, jobs) = (scanner.clone(), jobs.clone());
+        let pid = pipe_client(client.as_raw_handle());
         tokio::spawn(async move {
-            serve_connection(client, user, scanner, sink).await;
+            let user = match pid {
+                Some(pid) => {
+                    tokio::task::spawn_blocking(move || process_user(pid).map(|u| user_name(&u)))
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                None => None,
+            };
+            if let Some(user) = user {
+                serve_connection(client, user, scanner, jobs).await;
+            }
             drop(slot);
         });
     }
@@ -515,6 +593,11 @@ pub async fn run_pipe(sink: EventSink, scanner: watch::Receiver<Arc<Scanner>>) -
 /// user.
 #[cfg(windows)]
 pub fn submit_pipe(msg: &[u8]) -> Result<Answer> {
+    submit_pipe_at(PIPE, msg)
+}
+
+#[cfg(windows)]
+fn submit_pipe_at(name: &str, msg: &[u8]) -> Result<Answer> {
     use std::io::{Read, Write};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
@@ -523,7 +606,7 @@ pub fn submit_pipe(msg: &[u8]) -> Result<Answer> {
     let mut f = std::fs::OpenOptions::new()
         .access_mode(PIPE_ACCESS)
         .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
-        .open(PIPE)
+        .open(name)
         .context("the agent isn't listening")?;
     anyhow::ensure!(
         owned_by_system(f.as_raw_handle()),
