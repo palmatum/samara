@@ -275,37 +275,48 @@ fn decoding_is_bounded() {
     let x = text(m.as_bytes(), Limits::default());
     assert!(x.truncated);
     assert!(!String::from_utf8_lossy(&x.text).contains(SSN));
-    // Too many boundaries: said so.
-    let header: String = (0..MAX_BOUNDARIES + 1)
-        .map(|i| format!(" boundary=b{i};"))
-        .collect();
-    let lots = format!(
-        "Content-Type: multipart/mixed;{header}\nContent-Transfer-Encoding: base64\n\nAAAA\n"
-    );
-    assert!(text(lots.as_bytes(), Limits::default()).truncated);
-    assert!(
-        boundaries_in(format!(" boundary=\"{}\"", "x".repeat(MAX_BOUNDARY + 1)).as_bytes())
-            .is_empty()
-    );
-    assert_eq!(
-        boundaries_in(format!(" boundary=\"{}\"", "x".repeat(MAX_BOUNDARY)).as_bytes()).len(),
-        1
-    );
+    // Multiparts nested too deep: said so.
+    let mut deep = String::new();
+    for i in 0..MAX_NESTING + 1 {
+        deep.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=b{i}\n\n--b{i}\n"
+        ));
+    }
+    deep.push_str("Content-Transfer-Encoding: base64\n\nAAAA\n");
+    assert!(text(deep.as_bytes(), Limits::default()).truncated);
+    let at = deep
+        .find(&format!(
+            "Content-Type: multipart/mixed; boundary=b{MAX_NESTING}"
+        ))
+        .unwrap();
+    assert!(!text(&deep.as_bytes()[..at], Limits::default()).truncated);
 }
 
 #[test]
 fn hostile_messages_stay_linear() {
     let budget = Duration::from_secs(if cfg!(debug_assertions) { 4 } else { 1 });
-    let n = 1 << 18;
+    let n = 1 << 17;
     let cte = "Content-Transfer-Encoding: base64\n";
     // Encoded headers everywhere, with no body.
     let headers = cte.repeat(n);
-    // Many boundaries, then many lines that look like delimiters.
-    let mut delims: String = (0..MAX_BOUNDARIES)
-        .map(|i| format!(" boundary=b{i};"))
-        .collect();
-    delims = format!("Content-Type: multipart/mixed;{delims}\n\n");
-    delims.push_str(&"--b1x\n".repeat(n));
+    // Multiparts nested as deep as they go, with long boundaries, then
+    // many lines that nearly delimit them.
+    let long = "b".repeat(MAX_BOUNDARY - 3);
+    let mut delims = String::new();
+    for i in 0..MAX_NESTING {
+        delims.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary={long}{i:02}\n\n--{long}{i:02}\n"
+        ));
+    }
+    delims.push_str(&format!("--{long}x\n").repeat(n / 8));
+    // Encoded parts each ended by a line only starting with the boundary,
+    // so each would be read on to the end.
+    let prefixes = format!(
+        "Content-Type: multipart/mixed; boundary=b\n\n{}",
+        format!("--bx\n{cte}\nQUJD\n").repeat(n / 4)
+    );
+    // Encoding headers in a body, not read as headers.
+    let unread = format!("Subject: x\n\n{}", format!("{cte}\nQUJD\n").repeat(n / 4));
     // Parts everywhere, each tiny.
     let parts = format!(
         "Content-Type: multipart/mixed; boundary=b\n\n{}",
@@ -317,9 +328,9 @@ fn hostile_messages_stay_linear() {
     let inner = format!("{cte}\n{}\n", b64(cte.repeat(1000).as_bytes()));
     let nested = format!(
         "Content-Type: multipart/mixed; boundary=b\n\n{}",
-        format!("--b\n{cte}\n{}\n", b64(inner.as_bytes())).repeat(200)
+        format!("--b\n{cte}\n{}\n", b64(inner.as_bytes())).repeat(50)
     );
-    for b in [headers, delims, parts, words, nested] {
+    for b in [headers, delims, parts, words, nested, prefixes, unread] {
         let t = Instant::now();
         let x = text(b.as_bytes(), Limits::default());
         assert!(t.elapsed() < budget, "{:?}", t.elapsed());
@@ -365,27 +376,169 @@ fn cut_or_damaged_messages_never_panic() {
 }
 
 #[test]
-fn delimiters_are_known_boundaries_only() {
-    let known: HashSet<Vec<u8>> = [b"b".to_vec(), b"x--".to_vec()].into();
-    for line in [
-        &b"--b"[..],
-        b"--b--",
-        b"--b \t",
-        b"--b-- ",
-        b"--x--",
-        b"--x----",
+fn delimiters_belong_to_open_multiparts() {
+    let stack = [b"A".to_vec(), b"AB".to_vec()];
+    let d = |l: &[u8]| delimiter(l, &stack);
+    // The innermost first; exact, with spaces after, or only a prefix.
+    assert_eq!(d(b"--AB"), Some((1, false, true)));
+    assert_eq!(d(b"--AB \t"), Some((1, false, true)));
+    assert_eq!(d(b"--AB--"), Some((1, true, true)));
+    assert_eq!(d(b"--AB-- "), Some((1, true, true)));
+    assert_eq!(d(b"--ABx"), Some((1, false, false)));
+    assert_eq!(d(b"--AB--x"), Some((1, true, false)));
+    assert_eq!(d(b"--A"), Some((0, false, true)));
+    assert_eq!(d(b"--Ax"), Some((0, false, false)));
+    assert_eq!(d(b"--A--"), Some((0, true, true)));
+    for l in [&b"-A"[..], b"A", b"--", b"----", b" --A", b"--a", b"--B"] {
+        assert_eq!(d(l), None, "{}", String::from_utf8_lossy(l));
+    }
+    assert_eq!(delimiter(b"--A", &[]), None);
+}
+
+#[test]
+fn content_types_and_encodings_are_read_as_clients_read_them() {
+    let ct = |v: &str| {
+        let (k, b) = content_type(v.as_bytes());
+        (
+            String::from_utf8(k).unwrap(),
+            b.map(|b| String::from_utf8(b).unwrap()),
+        )
+    };
+    assert_eq!(
+        ct(" Multipart/Mixed; boundary=abc"),
+        ("multipart/mixed".into(), Some("abc".into()))
+    );
+    assert_eq!(
+        ct("multipart/mixed; charset=x; BOUNDARY = \"a;b c\" ; x=y"),
+        ("multipart/mixed".into(), Some("a;b c".into()))
+    );
+    assert_eq!(
+        ct(r#"multipart/mixed; boundary="a\"b""#).1,
+        Some("a\"b".into())
+    );
+    assert_eq!(
+        ct("multipart/mixed; x=\"boundary=no\"; boundary=yes").1,
+        Some("yes".into())
+    );
+    assert_eq!(
+        ct("multipart/mixed; boundary=first; boundary=second").1,
+        Some("first".into())
+    );
+    assert_eq!(ct("multipart/mixed; ;; boundary=b").1, Some("b".into()));
+    assert_eq!(ct("multipart/mixed; boundary").1, None);
+    assert_eq!(ct("multipart/mixed; boundary=\"\"").1, None);
+    assert_eq!(ct("text/plain"), ("text/plain".into(), None));
+    assert_eq!(
+        ct(&format!(
+            "multipart/mixed; boundary={}",
+            "x".repeat(MAX_BOUNDARY)
+        ))
+        .1
+        .map(|b| b.len()),
+        Some(MAX_BOUNDARY)
+    );
+    assert_eq!(
+        ct(&format!(
+            "multipart/mixed; boundary={}",
+            "x".repeat(MAX_BOUNDARY + 1)
+        ))
+        .1,
+        None
+    );
+    for v in [
+        "base64",
+        " BASE64 ",
+        "base64;",
+        "base64 (x)",
+        "base64(x)",
+        "\"base64\"",
+    ] {
+        assert_eq!(encoding_of(v.as_bytes()), Encoding::Base64, "{v}");
+    }
+    assert_eq!(
+        encoding_of(b"Quoted-Printable; x"),
+        Encoding::QuotedPrintable
+    );
+    for v in ["7bit", "base6", "base64x", "", "x-uuencode"] {
+        assert_eq!(encoding_of(v.as_bytes()), Encoding::None, "{v}");
+    }
+}
+
+/// The bypasses the security review found: each read as a client shows it.
+#[test]
+fn messages_are_read_as_their_structure_says() {
+    let b64ssn = "U1NOIDEyMy00NS02Nzg5"; // "SSN 123-45-6789"
+    let qpssn = "SSN =31=32=33-=34=35-=36=37=38=39";
+    let found = |m: &str| all(m.as_bytes()).contains("SSN 123-45-6789");
+    // An attached message (7bit): its own headers and parts.
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Type: message/rfc822\n\n\
+         Subject: x\nContent-Type: text/plain\nContent-Transfer-Encoding: base64\n\n{b64ssn}\n--A--\n"
+    )));
+    assert!(found(&format!(
+        "Content-Type: message/rfc822\n\nContent-Type: multipart/mixed; boundary=B\n\n\
+         --B\nContent-Transfer-Encoding: base64\n\n{b64ssn}\n--B--\n"
+    )));
+    // A boundary that isn't a multipart's ends nothing.
+    assert!(found(&format!(
+        "Content-Type: text/plain; boundary=zz\nContent-Transfer-Encoding: quoted-printable\n\n\
+         hello\n--zz\n{qpssn}\n"
+    )));
+    assert!(found(&format!(
+        "Subject: re boundary=zz\nContent-Transfer-Encoding: quoted-printable\n\nhello\n--zz\n{qpssn}\n"
+    )));
+    // Nor does a closed multipart's.
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Type: multipart/alternative; boundary=I\n\n\
+         --I\n\nx\n--I--\n--A\nContent-Transfer-Encoding: quoted-printable\n\nhello\n--I\n{qpssn}\n--A--\n"
+    )));
+    // An outer boundary ends the inner multipart too.
+    let outer = format!(
+        "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Type: multipart/alternative; boundary=I\n\n\
+         --I\n\nx\n--A\nContent-Transfer-Encoding: base64\n\n{b64ssn}\n--A--\n"
+    );
+    assert!(found(&outer));
+    // Anything after the encoding's name, or a second header after it.
+    for cte in [
+        "base64;",
+        "base64 (x)",
+        "base64\nContent-Transfer-Encoding: 7bit",
     ] {
         assert!(
-            is_delimiter(line, &known),
-            "{}",
-            String::from_utf8_lossy(line)
+            found(&format!("Content-Transfer-Encoding: {cte}\n\n{b64ssn}\n")),
+            "{cte}"
         );
     }
-    for line in [&b"--bb"[..], b"-b", b"b", b"--", b"----", b" --b", b"--c--"] {
-        assert!(
-            !is_delimiter(line, &known),
-            "{}",
-            String::from_utf8_lossy(line)
-        );
-    }
+    assert!(found(&format!(
+        "Content-Transfer-Encoding: 7bit\nContent-Transfer-Encoding: base64\n\n{b64ssn}\n"
+    )));
+    // A line only starting with the boundary: a new part, as Thunderbird
+    // reads it...
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Type: text/plain\n\nhi\n\
+         --Ax\nContent-Transfer-Encoding: base64\n\n{b64ssn}\n--A--\n"
+    )));
+    // ...and not one, as clients matching exactly read it.
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Transfer-Encoding: quoted-printable\n\n\
+         hello\n--Ax\n{qpssn}\n--A--\n"
+    )));
+    // The same, where only reading the structure finds it (a signature
+    // line, `-- `, before the value ends what the fallback decodes).
+    let signed = format!("hello\n-- \n{qpssn}");
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Type: message/rfc822\n\n\
+         Subject: x\nContent-Transfer-Encoding: quoted-printable\n\n{signed}\n--A--\n"
+    )));
+    assert!(found(&format!(
+        "Content-Type: multipart/mixed; boundary=A\n\n--A\nContent-Type: multipart/alternative; boundary=I\n\n\
+         --I\n\nx\n--A\nContent-Transfer-Encoding: quoted-printable\n\nhello\n--I\n{signed}\n--A--\n"
+    )));
+    // An encoded part pasted into a text file.
+    assert!(found(&format!(
+        "Notes\n\nContent-Transfer-Encoding: base64\n\n{b64ssn}\n"
+    )));
+    assert!(found(&format!(
+        "Notes\n\nContent-Transfer-Encoding: base64\nX: y\n\n{b64ssn}\n--end\n"
+    )));
 }

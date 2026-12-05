@@ -10,28 +10,40 @@
 //! encoded words in headers (`=?utf-8?B?...?=`). Decoding only adds text,
 //! so nothing hides by looking like a message.
 //!
-//! The message is read in one pass, line by line. A part starts at the
-//! top, after a line delimiting a multipart boundary declared earlier, or
-//! (in a mailbox, a file starting `From `) after a `From ` line. Its
-//! headers run to the first empty line and its body to the next such
-//! line, so parts don't overlap and every byte is looked at a bounded
-//! number of times. Decoders are lenient, as mail clients are: base64
-//! skips what isn't in its alphabet, so stray characters can't end a part
-//! early.
+//! The message is read in one pass, line by line, following its structure
+//! as mail clients do. A part's headers run to the first empty line. A
+//! part whose `Content-Type` is `multipart/*` opens its `boundary`, and
+//! its parts begin after each line starting `--` and the boundary (a
+//! prefix, as Thunderbird matches it); a line for an outer boundary closes
+//! the inner ones. A `message/*` part's body is a message, its headers
+//! read as headers. Any `Content-Transfer-Encoding` naming base64 or
+//! quoted-printable (its first word) makes a part's body decoded, to the
+//! next delimiter. Where a delimiter only starts with the boundary, a
+//! client matching boundaries exactly reads on: the part is decoded on to
+//! the next exact delimiter as well (such stretches never overlap). In a
+//! mailbox (a file starting `From `), a `From ` line starts the next
+//! message.
+//!
+//! Then, so that a structure misread costs nothing: an encoding header
+//! that wasn't read as one has the body after it decoded, to the next line
+//! starting `--` or the next such header.
+//!
+//! Every byte is looked at a bounded number of times. Decoders are
+//! lenient, as mail clients are: base64 skips what isn't in its alphabet,
+//! so stray characters can't end a part early.
 //!
 //! What's decoded counts against the extraction limits, as archive entries
 //! do: at most `max_part` for one part, `max_inflated` for all.
 
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::bytes::Regex;
 
 use super::{Extractor, MAX_DEPTH};
 
-/// Boundaries remembered, at most: more, and the message is flagged
-/// truncated.
-const MAX_BOUNDARIES: usize = 10_000;
+/// Multiparts open inside each other, at most: deeper, a multipart is read
+/// as one part, and the message is flagged truncated.
+const MAX_NESTING: usize = 32;
 /// Characters kept of a boundary (RFC 2046 allows 70).
 const MAX_BOUNDARY: usize = 200;
 
@@ -44,17 +56,44 @@ enum Encoding {
     QuotedPrintable,
 }
 
+/// A header naming an encoding to decode, at a line's start.
+static ENCODED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^content-transfer-encoding:[ \t]*(?:\r?\n[ \t]+)?\x22?(?:base64|quoted-printable)",
+    )
+    .expect("a valid pattern")
+});
+
 /// Whether `bytes` has an encoded part to decode: a header naming one.
 pub(super) fn has_parts(bytes: &[u8]) -> bool {
-    static ENCODED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?im)^content-transfer-encoding:[ \t]*(?:\r?\n[ \t]+)?(?:base64|quoted-printable)",
-        )
-        .expect("a valid pattern")
-    });
     static WORD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"=\?[^?\s]{1,64}\?[bBqQ]\?").expect("a valid pattern"));
     ENCODED.is_match(bytes) || WORD.is_match(bytes)
+}
+
+/// A body being read, to decode at its end.
+#[derive(Clone, Copy)]
+struct Leaf {
+    encoding: Encoding,
+    start: usize,
+}
+
+/// Where the parse is.
+struct Parse {
+    mbox: bool,
+    /// Open multiparts' boundaries, innermost last.
+    stack: Vec<Vec<u8>>,
+    /// In a header block (since `header_at`), or a body.
+    in_headers: bool,
+    header_at: usize,
+    header: Vec<u8>,
+    /// Where header blocks were, in order.
+    headers_seen: Vec<(usize, usize)>,
+    leaf: Option<Leaf>,
+    /// Decoded on to here already (see the module's docs).
+    extended: usize,
+    words: Vec<u8>,
+    decoded: bool,
 }
 
 impl Extractor {
@@ -66,86 +105,195 @@ impl Extractor {
             self.truncated = true;
             return false;
         }
-        let mbox = bytes.starts_with(b"From ");
-        let mut boundaries: HashSet<Vec<u8>> = HashSet::new();
-        let mut words: Vec<u8> = vec![];
-        let mut decoded = false;
+        let mut p = Parse {
+            mbox: bytes.starts_with(b"From "),
+            stack: vec![],
+            in_headers: true,
+            header_at: 0,
+            header: vec![],
+            headers_seen: vec![],
+            leaf: None,
+            extended: 0,
+            words: vec![],
+            decoded: false,
+        };
         let mut lines = Lines { bytes, at: 0 };
-        // Each part: its headers, then its body.
-        'parts: loop {
-            let mut header = vec![];
-            let mut encoding = Encoding::None;
-            let mut ended = true;
-            for line in lines.by_ref() {
-                if line.is_empty() {
-                    ended = false;
-                    break;
+        while let Some((at, line)) = lines.next_at() {
+            if p.mbox && line.starts_with(b"From ") {
+                self.end_part(&mut p, bytes, at, true, depth);
+                p.stack.clear();
+                p.in_headers = true;
+                p.header_at = lines.at;
+                continue;
+            }
+            if let Some((level, close, exact)) = delimiter(line, &p.stack) {
+                self.end_part(&mut p, bytes, at, exact, depth);
+                p.stack.truncate(level + 1);
+                if close {
+                    // What follows is the epilogue: as it is.
+                    p.stack.pop();
+                    p.in_headers = false;
+                } else {
+                    p.in_headers = true;
+                    p.header_at = lines.at;
                 }
-                header.extend_from_slice(line);
-                header.push(b'\n');
+                continue;
             }
-            for (name, value) in fields(&header) {
-                if name.eq_ignore_ascii_case(b"content-transfer-encoding") {
-                    encoding = match value.trim_ascii().to_ascii_lowercase().as_slice() {
-                        b"base64" => Encoding::Base64,
-                        b"quoted-printable" => Encoding::QuotedPrintable,
-                        _ => Encoding::None,
-                    };
-                }
+            if !p.in_headers {
+                continue;
             }
-            for b in boundaries_in(&header) {
-                if boundaries.len() >= MAX_BOUNDARIES {
-                    self.truncated = true;
-                    break;
-                }
-                boundaries.insert(b);
+            if !line.is_empty() {
+                p.header.extend_from_slice(line);
+                p.header.push(b'\n');
+                continue;
             }
-            encoded_words(&header, &mut words);
-            if ended {
-                break;
-            }
-            // The body, to a delimiter (or a mailbox's next message).
-            let start = lines.at;
-            let mut end = bytes.len();
-            let mut more = false;
-            while let Some(line) = lines.next_at() {
-                let (at, line) = line;
-                if is_delimiter(line, &boundaries) || (mbox && line.starts_with(b"From ")) {
-                    end = at;
-                    more = true;
-                    break;
-                }
-            }
-            let body = &bytes[start..end.max(start)];
+            // The headers end: what the body is.
+            self.end_headers(&mut p, at);
+            let fields = fields(&p.header);
+            let encoding = fields
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(b"content-transfer-encoding"))
+                .map(|(_, v)| encoding_of(v))
+                .find(|&e| e != Encoding::None)
+                .unwrap_or(Encoding::None);
+            let (kind, boundary) = fields
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(b"content-type"))
+                .map(|(_, v)| content_type(v))
+                .unwrap_or_default();
+            p.header.clear();
+            p.in_headers = false;
             if encoding != Encoding::None {
-                let budget = self.limits.max_inflated.saturating_sub(self.inflated);
-                if budget == 0 || self.room() == 0 {
-                    self.truncated = true;
-                    break 'parts;
-                }
-                let cap = self.limits.max_part.min(budget);
-                let (out, cut) = match encoding {
-                    Encoding::Base64 => base64(body, cap),
-                    _ => quoted_printable(body, cap),
-                };
-                self.inflated += out.len();
-                if cut {
+                p.leaf = Some(Leaf {
+                    encoding,
+                    start: lines.at,
+                });
+            } else if kind.starts_with(b"multipart/")
+                && let Some(b) = boundary
+            {
+                if p.stack.len() < MAX_NESTING {
+                    p.stack.push(b);
+                } else {
                     self.truncated = true;
                 }
-                self.push(b"\n");
-                self.any(&out, depth + 1);
-                decoded = true;
-            }
-            if !more {
-                break;
+            } else if kind.starts_with(b"message/") {
+                // An attached message: its headers next.
+                p.in_headers = true;
+                p.header_at = lines.at;
             }
         }
-        if !words.is_empty() {
+        self.end_part(&mut p, bytes, bytes.len(), true, depth);
+        self.unread_encodings(&mut p, bytes, depth);
+        if !p.words.is_empty() {
             self.push(b"\n");
-            self.push(&words);
-            decoded = true;
+            self.push(&p.words);
+            p.decoded = true;
         }
-        decoded
+        p.decoded
+    }
+
+    /// A header block ends at `at` (an empty line, a delimiter or the end):
+    /// its encoded words, and where it was.
+    fn end_headers(&mut self, p: &mut Parse, at: usize) {
+        encoded_words(&p.header, &mut p.words);
+        p.headers_seen.push((p.header_at, at));
+    }
+
+    /// The part being read ends at `at`, at a delimiter (`exact` if it is
+    /// one for every client) or the end: its body decoded.
+    fn end_part(&mut self, p: &mut Parse, bytes: &[u8], at: usize, exact: bool, depth: u32) {
+        if p.in_headers {
+            self.end_headers(p, at);
+            p.header.clear();
+        }
+        let Some(leaf) = p.leaf.take() else {
+            return;
+        };
+        let mut end = at;
+        if !exact && leaf.start >= p.extended {
+            // On to the next exact delimiter, as a client matching
+            // boundaries exactly reads it.
+            let mut rest = Lines { bytes, at };
+            end = bytes.len();
+            while let Some((at, line)) = rest.next_at() {
+                if (p.mbox && line.starts_with(b"From "))
+                    || matches!(delimiter(line, &p.stack), Some((_, _, true)))
+                {
+                    end = at;
+                    break;
+                }
+            }
+            p.extended = end;
+        }
+        let body = &bytes[leaf.start.min(end)..end];
+        p.decoded |= self.decode(body, leaf.encoding, depth);
+    }
+
+    /// Encoding headers not read as headers (the structure misread, or a
+    /// message pasted into another file): the body after each, to the next
+    /// line starting `--`, or the next such header.
+    fn unread_encodings(&mut self, p: &mut Parse, bytes: &[u8], depth: u32) {
+        let found: Vec<usize> = ENCODED.find_iter(bytes).map(|m| m.start()).collect();
+        for (i, &at) in found.iter().enumerate() {
+            let read = p.headers_seen.partition_point(|&(s, _)| s <= at);
+            if read > 0 && at < p.headers_seen[read - 1].1 {
+                continue;
+            }
+            let limit = found.get(i + 1).copied().unwrap_or(bytes.len());
+            let mut lines = Lines {
+                bytes: &bytes[..limit],
+                at,
+            };
+            let Some((_, line)) = lines.next_at() else {
+                continue;
+            };
+            let encoding = line
+                .iter()
+                .position(|&c| c == b':')
+                .map_or(Encoding::None, |c| encoding_of(&line[c + 1..]));
+            // The rest of its headers, then the body.
+            let mut start = None;
+            let mut end = limit;
+            while let Some((at, line)) = lines.next_at() {
+                match start {
+                    None if line.is_empty() => start = Some(lines.at),
+                    Some(_)
+                        if line.starts_with(b"--") || (p.mbox && line.starts_with(b"From ")) =>
+                    {
+                        end = at;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(start) = start {
+                p.decoded |= self.decode(&bytes[start.min(end)..end], encoding, depth);
+            }
+        }
+    }
+
+    /// A body, decoded and read as a file of its own; false if it wasn't.
+    fn decode(&mut self, body: &[u8], encoding: Encoding, depth: u32) -> bool {
+        if encoding == Encoding::None {
+            return false;
+        }
+        let budget = self.limits.max_inflated.saturating_sub(self.inflated);
+        if budget == 0 || self.room() == 0 {
+            self.truncated = true;
+            return false;
+        }
+        let cap = self.limits.max_part.min(budget);
+        let (out, cut) = match encoding {
+            Encoding::Base64 => base64(body, cap),
+            _ => quoted_printable(body, cap),
+        };
+        self.inflated += out.len();
+        if cut {
+            self.truncated = true;
+        }
+        self.push(b"\n");
+        self.any(&out, depth + 1);
+        true
     }
 }
 
@@ -197,32 +345,94 @@ fn fields(header: &[u8]) -> Vec<(&[u8], Vec<u8>)> {
     out
 }
 
-/// The `boundary` parameters in a header block.
-fn boundaries_in(header: &[u8]) -> Vec<Vec<u8>> {
-    static BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[;\s]boundary[ \t]*=[ \t]*(?:"([^"\r\n]*)"|([^;\s"]+))"#)
-            .expect("a valid pattern")
-    });
-    BOUNDARY
-        .captures_iter(header)
-        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
-        .map(|m| m.as_bytes())
-        .filter(|b| !b.is_empty() && b.len() <= MAX_BOUNDARY)
-        .map(<[u8]>::to_vec)
-        .collect()
+/// The encoding a `Content-Transfer-Encoding` value names: its first word,
+/// as Thunderbird reads it (`base64; x` is base64).
+fn encoding_of(value: &[u8]) -> Encoding {
+    let v = value.trim_ascii();
+    let v = v.strip_prefix(b"\"").unwrap_or(v);
+    let end = v
+        .iter()
+        .position(|&c| c == b';' || c == b'(' || c == b'"' || c.is_ascii_whitespace())
+        .unwrap_or(v.len());
+    match v[..end].to_ascii_lowercase().as_slice() {
+        b"base64" => Encoding::Base64,
+        b"quoted-printable" => Encoding::QuotedPrintable,
+        _ => Encoding::None,
+    }
 }
 
-/// Whether `line` delimits a part of a known boundary (`--b`, or `--b--`
-/// at the end).
-fn is_delimiter(line: &[u8], boundaries: &HashSet<Vec<u8>>) -> bool {
-    let Some(rest) = line.strip_prefix(b"--") else {
-        return false;
+/// A `Content-Type` value's type (`multipart/mixed`, in lower case) and
+/// its `boundary`, if it has one (of at most [`MAX_BOUNDARY`]).
+fn content_type(value: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+    let v = value.trim_ascii();
+    let semi = v.iter().position(|&c| c == b';').unwrap_or(v.len());
+    let kind = v[..semi].trim_ascii().to_ascii_lowercase();
+    // Where the next `;` from `j` is, or the end.
+    let next_semi = |j: usize| {
+        v.get(j..)
+            .and_then(|r| r.iter().position(|&c| c == b';'))
+            .map_or(v.len(), |n| j + n)
     };
-    let rest = rest.trim_ascii_end();
-    boundaries.contains(rest)
-        || rest
-            .strip_suffix(b"--")
-            .is_some_and(|b| boundaries.contains(b))
+    let mut boundary = None;
+    let mut i = semi;
+    while i < v.len() {
+        // `; name=value` or `; name="value"`.
+        i += 1;
+        let eq = v[i..].iter().position(|&c| c == b'=' || c == b';');
+        let Some(eq) = eq.map(|e| i + e) else { break };
+        let name = v[i..eq].trim_ascii();
+        if v[eq] == b';' {
+            i = eq;
+            continue;
+        }
+        let mut j = eq + 1;
+        while v.get(j).is_some_and(|c| *c == b' ' || *c == b'\t') {
+            j += 1;
+        }
+        let value: Vec<u8>;
+        if v.get(j) == Some(&b'"') {
+            let mut out = vec![];
+            j += 1;
+            while let Some(&c) = v.get(j) {
+                j += 1;
+                match c {
+                    b'"' => break,
+                    b'\\' => {
+                        if let Some(&n) = v.get(j) {
+                            out.push(n);
+                            j += 1;
+                        }
+                    }
+                    _ => out.push(c),
+                }
+            }
+            value = out;
+            i = next_semi(j);
+        } else {
+            let end = next_semi(j);
+            value = v[j.min(end)..end].trim_ascii().to_vec();
+            i = end;
+        }
+        if boundary.is_none() && name.eq_ignore_ascii_case(b"boundary") {
+            boundary = Some(value);
+        }
+    }
+    let boundary = boundary.filter(|b| !b.is_empty() && b.len() <= MAX_BOUNDARY);
+    (kind, boundary)
+}
+
+/// Whether `line` delimits a part of an open multipart: which (its index
+/// in `stack`, the innermost tried first), whether it closes it (`--b--`),
+/// and whether it is exactly a delimiter (nothing but spaces after), not
+/// one only by starting with the boundary.
+fn delimiter(line: &[u8], stack: &[Vec<u8>]) -> Option<(usize, bool, bool)> {
+    let rest = line.strip_prefix(b"--")?;
+    stack.iter().enumerate().rev().find_map(|(i, b)| {
+        let after = rest.strip_prefix(b.as_slice())?;
+        let close = after.starts_with(b"--");
+        let tail = if close { &after[2..] } else { after };
+        Some((i, close, tail.iter().all(|&c| c == b' ' || c == b'\t')))
+    })
 }
 
 /// Encoded words (RFC 2047) in a header block, decoded onto `out`, one

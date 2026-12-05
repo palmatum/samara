@@ -1256,17 +1256,25 @@ surveillance store.
   `Content-Transfer-Encoding` header of base64 or quoted-printable, or an
   encoded word) is scanned as it is and then has its parts decoded, so
   decoding only adds text, whatever else the file was read as. The
-  message is read in one pass, line by line: a part's headers end at an
-  empty line, and its body at a delimiter of a boundary already declared
-  (or a `From ` line, in a file that starts as a mailbox does), so parts
-  never overlap and every byte is looked at a bounded number of times.
-  Decoders are lenient as mail clients are (base64 skips what isn't in its
-  alphabet), so stray characters can't end a part early. Each part decodes
-  within `max_part`, all of them within `max_inflated` together with
-  archive entries; a decoded part is read as a file at the next archive
-  level, so messages nest at most as deep as archives (marked truncated
-  past that). At most 10,000 boundaries of at most 200 characters are
-  kept. Regular expressions are the `regex` crate's (linear time).
+  message is read in one pass, following its structure as clients do:
+  only a `multipart/*` part's `boundary` delimits, with a stack of open
+  multiparts (an outer boundary closes inner ones; at most 32 deep); a
+  `message/*` part's body is read as a message; any encoding header naming
+  base64 or quoted-printable (its first word) has the body decoded.
+  Clients differ on a line that only starts with the boundary
+  (Thunderbird splits there, others don't), so both readings are decoded:
+  a part ended by one is also decoded on to the next exact delimiter, and
+  those stretches never overlap. An encoding header the parse didn't read
+  as a header has the body after it decoded too (to the next line
+  starting `--` or the next such header), so a misread structure hides
+  nothing. Every byte is looked at a bounded number of times. Decoders are
+  lenient as mail clients are (base64 skips what isn't in its alphabet),
+  so stray characters can't end a part early. Each part decodes within
+  `max_part`, all of them within `max_inflated` together with archive
+  entries; a decoded part is read as a file at the next archive level, so
+  messages nest at most as deep as archives (marked truncated past that).
+  Boundaries are at most 200 characters. Regular expressions are the
+  `regex` crate's (linear time).
 - The DLP engine has no I/O and is platform-independent, which makes it easy
   to test and fuzz.
 - **The agent reads users' files with its privileges only where it must**
