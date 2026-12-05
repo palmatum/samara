@@ -1244,7 +1244,9 @@ surveillance store.
 - **The agent reads users' files with its privileges only where it must**
   (`samara-agent/src/dlp`). It watches removable drives only while a policy
   rule covers `usb`, and cloud-sync folders in people's homes only while one
-  covers `cloud_sync` (a home or folder that is a link is skipped). It
+  covers `cloud_sync` (a home or folder that is a link is skipped), and
+  on macOS the CUPS spool (`/var/spool/cups`) only while one covers
+  `print`. It
   reads a file only if it is a regular file inside the watched folder,
   reached without following a link: the path is never resolved as a whole.
   It is walked one name at a time from an anchor no user can replace (the
@@ -1288,9 +1290,23 @@ surveillance store.
   - Drive detection on macOS runs `/usr/sbin/diskutil` through the
     hardened exec path (B6) and parses its plist without a DTD; on
     Windows it queries the drive's bus with no access rights asked for.
+  - The print spool is root's (`root:_lp`, mode 0710) and only `cupsd`
+    writes in it, so it is its own anchor; the same walk and checks
+    apply. Only spooled documents (`d<job>-<doc>`, directly in it) are
+    scanned. A job's attributes (`c<job>`), an IPP message the printing
+    program filled in, are read the same way, at most 64 KiB, parsed with
+    every length checked against what is left (a damaged file gives up
+    what precedes the damage), and only the job's title, file name, user,
+    host and queue name are kept, each cut to 200 characters with control
+    and direction-changing characters replaced, before they name the
+    finding. They are the program's word (and on a queue that doesn't
+    authenticate, so is the user name): evidence, not proof. Documents
+    are scanned after 40 quiet seconds, since CUPS writes attributes
+    lazily; it keeps documents for a day by default.
   - Residual: the agent can't tell who wrote the file, files missed in a
     gap aren't scanned later, and a determined local admin can stop the
-    agent (B6).
+    agent (B6). With `PreserveJobFiles No`, a job that prints within 40
+    seconds is gone before it is scanned.
 - **Agent reports are untrusted input.** Posture reports
   (`samara-server/src/posture.rs`) are rejected if they are empty, have
   more than 64 checks, or contain invalid (`[a-z0-9_]{1,64}`) or duplicate

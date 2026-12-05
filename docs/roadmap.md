@@ -134,6 +134,12 @@ rest.
     spot for every channel (r2#4).
   - [ ] Encrypted PDFs that open without a password (an empty user
     password), and the LZW and ASCII85 filters.
+  - [x] Printing on macOS: documents spooled by CUPS, named by the job's
+    title, printer and user, see [dlp.md](dlp.md#printing) (r2#5).
+  - [ ] Printing on Windows: the spooler's jobs (EMF or XPS spool files,
+    and the job's details in its shadow file), which it deletes once
+    printed unless the printer keeps them.
+  - [ ] Email attachments.
 - [ ] **Warn:** tell the user at the moment of the action, with a reason.
 - [ ] **Block:** stop the action, per policy and per channel.
 - [ ] **App blocking:** a per-organization list of apps that must not run,

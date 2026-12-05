@@ -53,6 +53,8 @@ pub struct Root {
     /// [`super::Place`]).
     pub anchor: PathBuf,
     pub channel: &'static str,
+    /// How long a file there must go unwritten before it is scanned.
+    pub quiet: Duration,
 }
 
 impl Root {
@@ -62,6 +64,7 @@ impl Root {
             anchor: path.clone(),
             path,
             channel,
+            quiet: QUIET,
         }
     }
 }
@@ -105,6 +108,7 @@ impl Discover for CloudSync {
                     path,
                     anchor: homes.clone(),
                     channel: super::CLOUD_SYNC,
+                    quiet: QUIET,
                 })
                 .collect()
         })
@@ -127,9 +131,35 @@ impl Discover for Removable {
     }
 }
 
+/// The print spool, as the print channel: CUPS on macOS (see
+/// [`super::print`]).
+#[derive(Default)]
+pub struct Print;
+
+impl Discover for Print {
+    async fn roots(&mut self) -> Vec<Root> {
+        #[cfg(target_os = "macos")]
+        {
+            let spool = PathBuf::from(super::print::SPOOL);
+            if tokio::fs::metadata(&spool).await.is_ok_and(|m| m.is_dir()) {
+                return vec![Root {
+                    quiet: super::print::QUIET,
+                    ..Root::at(spool, super::PRINT)
+                }];
+            }
+        }
+        vec![]
+    }
+}
+
 /// Names never scanned: the file systems' own bookkeeping, and lock and
-/// metadata files that hold no document text.
-fn ignored(root: &Path, path: &Path) -> bool {
+/// metadata files that hold no document text. In the print spool, all but
+/// the spooled documents.
+fn ignored(root: &Root, path: &Path) -> bool {
+    if root.channel == super::PRINT {
+        return super::print::document(&root.path, path).is_none();
+    }
+    let root = &root.path;
     let Ok(rel) = path.strip_prefix(root) else {
         return true;
     };
@@ -242,7 +272,10 @@ pub(super) async fn run_with(
                 }
                 let due: Vec<PathBuf> = pending
                     .iter()
-                    .filter(|(_, t)| now.duration_since(**t) >= QUIET)
+                    .filter(|(p, t)| {
+                        let quiet = owner(&watchers, p).map_or(QUIET, |w| w.root.quiet);
+                        now.duration_since(**t) >= quiet
+                    })
                     .map(|(p, _)| p.clone())
                     .collect();
                 for path in due {
@@ -250,7 +283,7 @@ pub(super) async fn run_with(
                         pending.remove(&path);
                         continue;
                     };
-                    if ignored(&root.path, &path) {
+                    if ignored(&root, &path) {
                         pending.remove(&path);
                         continue;
                     }
@@ -348,6 +381,7 @@ async fn scan(
         let p = path.clone();
         // Opened without following links (`open_inside`); what's opened is
         // what's checked and scanned.
+        let job_root = root.clone();
         let opened = tokio::task::spawn_blocking(move || {
             let place = super::Place {
                 anchor: &root.anchor,
@@ -370,8 +404,28 @@ async fn scan(
         }
         seen.insert(path.clone(), key);
         let current = scanner.borrow().clone();
+        let root = job_root;
         let found = tokio::task::spawn_blocking(move || {
-            super::scan_open(&current, file, size, &path, channel)
+            let mut found = super::scan_open(&current, file, size, &path, channel)?;
+            // A print job is named from its attributes, not its spool file.
+            if channel == super::PRINT
+                && !found.is_empty()
+                && let Some(control) = super::print::document(&root.path, &path)
+            {
+                let place = super::Place {
+                    anchor: &root.anchor,
+                    root: &root.path,
+                };
+                let job = super::print::job(place, &control).unwrap_or_default();
+                for v in &mut found {
+                    v.resource = job.describe();
+                    v.process = Some(samara_proto::v1::ProcessInfo {
+                        user: job.user.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+            Ok::<_, super::Skip>(found)
         })
         .await;
         for v in found.into_iter().flatten().flatten() {
@@ -602,7 +656,7 @@ mod tests {
 
     #[test]
     fn bookkeeping_files_are_ignored() {
-        let root = Path::new("/Volumes/STICK");
+        let root = &Root::at("/Volumes/STICK".into(), "usb");
         for p in [
             "/Volumes/STICK/.Spotlight-V100/Store-V2/x",
             "/Volumes/STICK/.fseventsd/0001",
@@ -624,6 +678,17 @@ mod tests {
             "/Volumes/STICK/.hidden-but-mine.txt",
         ] {
             assert!(!ignored(root, Path::new(p)), "{p}");
+        }
+        // In the print spool, only documents are scanned: not the jobs'
+        // attributes, nor what is in its folders.
+        let spool = &Root::at("/var/spool/cups".into(), super::super::PRINT);
+        assert!(!ignored(spool, Path::new("/var/spool/cups/d00001-001")));
+        for p in [
+            "/var/spool/cups/c00001",
+            "/var/spool/cups/tmp/d00001-001",
+            "/var/spool/cups/cache/job.cache",
+        ] {
+            assert!(ignored(spool, Path::new(p)), "{p}");
         }
     }
 }

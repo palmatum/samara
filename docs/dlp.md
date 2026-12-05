@@ -5,7 +5,8 @@ agent hands it a file's bytes and gets back one finding per classifier
 that matched. This page covers what it finds, what it reports, the
 policy that says what to look for, and how findings are kept on the
 server, and how the agent watches the channels data leaves by: removable
-drives and cloud-sync folders now, then the browser, email and print.
+drives, cloud-sync folders, the browser and printing on macOS now, then
+printing on Windows and email.
 
 Try it on a file with the agent's developer command:
 
@@ -302,6 +303,32 @@ the finding says `truncated`). The finding names the signed-in user and
 the page's origin, never its full address; an upload's names the file.
 How it gets there, and what the extension sends: [browser.md](browser.md#dlp-uploads-and-pastes).
 
+## Printing
+
+Channel `print`: what is printed. On **macOS**, every job goes through
+CUPS, which spools each document to `/var/spool/cups` as it was
+submitted: a PDF from an app's print dialog, or the file itself from
+`lp`. The agent watches the spool while a rule covers `print`, and scans
+each spooled document (`d<job>-<doc>`) as a file, with the same limits as
+above. PDFs are read as text (see [Documents](#documents)).
+
+- The finding names the job rather than its spool file: its title (or
+  the printed file's name), the printer and, for a job sent from another
+  machine, where it came from, as in `"Payroll Q3.pdf" printed to
+  Office_Laser`. The user is the one CUPS recorded for the job. These come
+  from the job's attributes (`c<job>`), at most 64 KiB of them, each value
+  cut to 200 characters with control and direction-changing characters
+  replaced. As with file names, a sensitive value in a job's title isn't
+  masked.
+- CUPS writes a job's attributes up to 30 seconds after the job starts,
+  so a spooled document is scanned once it has been unwritten for 40
+  seconds. A job whose attributes still aren't there is reported as
+  "a job printed to a printer".
+- Only the documents are scanned. The attributes, CUPS's caches and its
+  filters' temporary files are not.
+- CUPS keeps spooled documents for a day after printing by default
+  (`PreserveJobFiles`), so the 40 seconds lose nothing.
+
 ## Blind spots
 
 - **Removable drives:**
@@ -342,6 +369,18 @@ How it gets there, and what the extension sends: [browser.md](browser.md#dlp-upl
     scanned as such.
   - A user can send the agent content that never went near a browser, a
     false finding in their own name.
+- **Printing:**
+  - Windows isn't watched yet.
+  - If CUPS is set not to keep job files (`PreserveJobFiles No`), a job
+    that finishes printing within 40 seconds is deleted before it is
+    scanned.
+  - What "Save as PDF" in the print dialog writes isn't a print job: it
+    is a file, seen only if it is saved to a watched folder.
+  - Printing that bypasses CUPS (an app talking to a printer over the
+    network itself) isn't seen.
+  - The job's title and user are what the printing program and CUPS
+    recorded. On a queue that doesn't authenticate, a program can claim
+    another user name.
 
 - Images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and other
   archive formats (7z, rar, tar, gzip) are scanned as raw bytes. Their
