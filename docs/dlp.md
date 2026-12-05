@@ -179,6 +179,16 @@ Before scanning, `extract::text` turns a file into text:
   zip with something in front of it (a self-extracting archive) is found
   by its end record. Every Office part is read, document properties
   included; XML attributes and comments are read too.
+- **PDFs**: each page's text in page order, from the text the page draws
+  (through the font's ToUnicode map where it has one, so text in
+  composite fonts, as Chrome and Word write them, is read). Words and lines
+  are told apart by where the text is placed, so a value drawn a glyph at a
+  time stays whole. Then form field values, annotations, bookmarks and
+  document information, XMP metadata, embedded files (read like any
+  file, as one archive level), and any bytes outside the file's objects.
+  Objects packed in object streams are read; a damaged or cut-off file
+  gives up what it has. Cross-reference tables are left out (their offsets
+  can look like card numbers).
 - **UTF-16 text** with a byte-order mark, converted.
 - Anything else is scanned as it is.
 
@@ -194,7 +204,13 @@ Files are untrusted, so extraction is bounded:
   compression methods, are skipped and counted;
 - XML that can't be parsed is scanned as it is from where parsing failed;
 - XML is read as a stream. No DTD is loaded, and only the five predefined
-  entities and character references are expanded.
+  entities and character references are expanded;
+- PDF streams inflate (`FlateDecode` only) within the same limits as
+  archive entries. At most 200,000 objects and 1,000,000 values in them are
+  kept, nested at most 32 deep; a font's ToUnicode map holds at most
+  65,536 codes; page trees, form XObjects and parents are followed with a
+  visited set or a depth limit, so a loop ends; and the work of finding
+  objects is linear in the file's size, however it is laid out.
 
 When a limit cuts something off, the result says so (`truncated`), as it
 does for an archive nested too deep to open, and for entries it couldn't
@@ -321,9 +337,16 @@ How it gets there, and what the extension sends: [browser.md](browser.md#dlp-upl
   - A user can send the agent content that never went near a browser, a
     false finding in their own name.
 
-- PDFs, images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and
-  other archive formats (7z, rar, tar, gzip) are scanned as raw bytes.
-  Their compressed text isn't seen.
+- Images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and other
+  archive formats (7z, rar, tar, gzip) are scanned as raw bytes. Their
+  compressed text isn't seen.
+- PDFs: encrypted ones aren't decrypted, even with an empty password
+  (which opens without asking), and are counted as skipped. Streams
+  compressed other than with `FlateDecode` (LZW, ASCII85, or with a
+  predictor) are skipped and counted. Text in a composite font with no
+  ToUnicode map, and text drawn as images or outlines, can't be read.
+  Pages come in page order, but text within a page in the order it is
+  drawn, which is usually, not always, reading order.
 - Password-protected Office files and encrypted zip entries can't be read.
   They are counted as skipped, so a policy can treat them as unscannable.
 - A value split by formatting inside a Word run is joined. A value split
