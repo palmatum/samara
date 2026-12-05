@@ -1252,6 +1252,21 @@ surveillance store.
   output is at most about twice the input, and stops at the text limit.
   Nothing in a metafile is drawn or run. XPS pages (`.fpage`) are read as
   XML, as above.
+  **Email** (`extract/mime.rs`): a file with an encoded part (a
+  `Content-Transfer-Encoding` header of base64 or quoted-printable, or an
+  encoded word) is scanned as it is and then has its parts decoded, so
+  decoding only adds text, whatever else the file was read as. The
+  message is read in one pass, line by line: a part's headers end at an
+  empty line, and its body at a delimiter of a boundary already declared
+  (or a `From ` line, in a file that starts as a mailbox does), so parts
+  never overlap and every byte is looked at a bounded number of times.
+  Decoders are lenient as mail clients are (base64 skips what isn't in its
+  alphabet), so stray characters can't end a part early. Each part decodes
+  within `max_part`, all of them within `max_inflated` together with
+  archive entries; a decoded part is read as a file at the next archive
+  level, so messages nest at most as deep as archives (marked truncated
+  past that). At most 10,000 boundaries of at most 200 characters are
+  kept. Regular expressions are the `regex` crate's (linear time).
 - The DLP engine has no I/O and is platform-independent, which makes it easy
   to test and fuzz.
 - **The agent reads users' files with its privileges only where it must**
