@@ -1410,7 +1410,7 @@ surveillance store.
     job isn't named, not asked), only of the real spool folder. A job
     not named (the spooler may list it only a moment after creating its
     file) and whose shadow file isn't held is asked about again while
-    held, when written again and every half second, at most 5 times in
+    held, when written again and every half second until due, at most 5 times in
     all and 4 such questions at once, each matched by the same rules
     (the time the file was first seen written, its size when asked); the
     first answer naming it is kept, and a job due to be scanned waits

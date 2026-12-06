@@ -394,8 +394,8 @@ is. The job's details are in the shadow file beside it (`<n>.SHD`).
   printers, at most 64 printers and 64 jobs each), and names the job from
   that when the shadow file can't be read. The spooler may list a job
   only a moment after creating its spool file, so a job it hasn't named
-  is asked about again while held (when written again, and every half
-  second), 5 times at most. `<n>.SPL` is job `n`. A file
+  is asked about again while held (when written again, and every half second
+  until it is due), 5 times at most. `<n>.SPL` is job `n`. A file
   from the spooler's pool (`FP<n>.SPL`) doesn't say which job it is, so
   it is named only if exactly one job fits it: submitted in the 30
   seconds before it was first written, and either still being spooled

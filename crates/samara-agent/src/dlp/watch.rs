@@ -466,12 +466,17 @@ pub(super) async fn run_with(
                 held.retain(|p, _| pending.contains_key(p));
                 // Jobs the spooler hasn't named yet, asked about again
                 // while held (it may list a job only a moment after its
-                // spool file is created).
+                // spool file is created). Not once due: a job due to be
+                // scanned waits only for a question already out on it.
                 for (p, h) in held.iter_mut() {
                     if asking.len() >= super::print::MAX_ASKING {
                         break;
                     }
-                    if let Some(w) = owner(&watchers, p) {
+                    if let Some(w) = owner(&watchers, p)
+                        && pending
+                            .get(p)
+                            .is_some_and(|t| now.duration_since(*t) < w.root.quiet)
+                    {
                         ask_again(&w.root, p, h, &mut asking, &answered);
                     }
                 }
