@@ -160,7 +160,7 @@ rest.
   - [x] Scanning not held up by one file (on Windows, an oplock a user
     keeps on a file they wrote holds up the open, on any channel): open
     with a time limit, off the scanning worker, and report the file, see
-    [dlp.md](dlp.md#on-the-device-removable-drives-and-cloud-sync-folders) (r2#NN).
+    [dlp.md](dlp.md#on-the-device-removable-drives-and-cloud-sync-folders) (r2#19).
   - [ ] Email attachments.
     - [x] Email messages read on every channel: each base64 or
       quoted-printable part decoded and read as a file, and encoded words
