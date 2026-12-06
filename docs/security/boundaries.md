@@ -1407,7 +1407,14 @@ surveillance store.
     and cut to 200 characters made safe to show; asked from a thread of
     its own, waited on for a second at most, and at most 4 questions at
     once (a thread stuck in the spooler can't be stopped; past that the
-    job isn't named, not asked), only of the real spool folder. `<n>.SPL`
+    job isn't named, not asked), only of the real spool folder. A job
+    not named (the spooler may list it only a moment after creating its
+    file) and whose shadow file isn't held is asked about again while
+    held, when written again and every half second, at most 5 times in
+    all and 4 such questions at once, each matched by the same rules
+    (the time the file was first seen written, its size when asked); the
+    first answer naming it is kept, and a job due to be scanned waits
+    for a question out on it (a second at most). `<n>.SPL`
     is job `n`; a pooled `FP<n>.SPL` names nothing of its job, so it is
     matched only if exactly one job fits it (submitted in the 30 seconds
     before, so a job a user leaves spooling as a decoy doesn't, and
@@ -1418,6 +1425,7 @@ surveillance store.
     evidence, not proof (`print.rs`, `match_job`; tests
     `a_spool_file_is_matched_to_one_job_or_none`,
     `a_windows_job_with_no_shadow_is_named_by_the_spooler`,
+    `a_job_the_spooler_lists_late_is_still_named_by_it`,
     `a_spooler_slow_to_answer_does_not_lose_the_job`,
     `a_spooler_that_does_not_answer_holds_up_little`, and on CI's Windows
     runners the real spooler's

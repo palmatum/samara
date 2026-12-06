@@ -30,7 +30,9 @@
 //! for the whole life of a job that prints fast. So while a spool file is
 //! held, the spooler itself is asked for its jobs ([`ask_spooler`]), and
 //! the one the file is found to be ([`match_job`]) names it when the
-//! shadow file can't.
+//! shadow file can't. The spooler may list a job only a moment after it
+//! creates the job's spool file, so a job not named is asked about again
+//! while it is held, a few times at most (see `watch::ask_again`).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -420,7 +422,7 @@ pub fn ask_spooler(root: &Path, path: &Path, file: &File, seen: SystemTime) -> O
         .as_ref()
         .and_then(|l| match_job(l, name, seen_ms, size).cloned());
     #[cfg(test)]
-    tests::asked(name, size, seen_ms, asked.elapsed(), &listing, &job);
+    tests::asked(root, name, size, seen_ms, asked.elapsed(), &listing, &job);
     let _ = asked;
     job
 }
@@ -428,6 +430,12 @@ pub fn ask_spooler(root: &Path, path: &Path, file: &File, seen: SystemTime) -> O
 /// The spooler's jobs (only job `id`, if given), from a thread of its own
 /// waited on for [`ASK_LIMIT`] at most.
 fn ask(root: &Path, id: Option<u32>) -> Option<Listing> {
+    // A test's spooler counts its own questions: one made slow to answer
+    // takes up none of another's.
+    #[cfg(test)]
+    if let Some(asking) = tests::asking_of(root) {
+        return ask_with(asking, root, id);
+    }
     ask_with(&ASKING, root, id)
 }
 
@@ -481,6 +489,9 @@ fn list(root: &Path, id: Option<u32>) -> Option<Listing> {
     #[cfg(test)]
     if let Some((mut listing, delay)) = tests::spooler_of(root) {
         std::thread::sleep(delay);
+        if !tests::listed_yet(root) {
+            listing.jobs.clear();
+        }
         if let Some(id) = id {
             listing.jobs.retain(|j| j.id == id);
         }
@@ -560,10 +571,73 @@ pub(crate) mod tests {
         std::sync::Mutex::new(vec![]);
 
     /// What the spooler was asked and said, for a test that fails to say
-    /// why (the last 32).
-    pub(crate) static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+    /// why (the last 64, by spool: see [`asked_in`]).
+    static ASKED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(vec![]);
+
+    /// Questions to a test's spooler: (the spool, how many of the first
+    /// list no jobs, as the spooler does a moment after it creates a job's
+    /// spool file; how many it was asked).
+    pub(crate) static QUESTIONS: std::sync::Mutex<Vec<(PathBuf, usize, usize)>> =
+        std::sync::Mutex::new(vec![]);
+
+    /// Each test spooler's count of questions waiting on it.
+    static ASKING_OF: std::sync::Mutex<Vec<(PathBuf, &'static AtomicUsize)>> =
+        std::sync::Mutex::new(vec![]);
+
+    /// Test-only globals stay usable after a test fails holding one.
+    fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the spooler of `root` was asked and said, for a test that
+    /// fails to say why.
+    pub(crate) fn asked_in(root: &Path) -> Vec<String> {
+        lock(&ASKED)
+            .iter()
+            .filter(|(r, _)| r == root)
+            .map(|(_, a)| a.clone())
+            .collect()
+    }
+
+    /// Whether a test's spooler of `root` lists its jobs for this
+    /// question (see [`QUESTIONS`]), counting it.
+    pub(super) fn listed_yet(root: &Path) -> bool {
+        let mut q = lock(&QUESTIONS);
+        let Some((_, unlisted, asked)) = q.iter_mut().find(|(r, ..)| r == root) else {
+            return true;
+        };
+        *asked += 1;
+        if *unlisted > 0 {
+            *unlisted -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// How many questions a test spooler of `root` has been asked (see
+    /// [`QUESTIONS`]).
+    pub(crate) fn questions(root: &Path) -> usize {
+        lock(&QUESTIONS)
+            .iter()
+            .find(|(r, ..)| r == root)
+            .map_or(0, |(.., n)| *n)
+    }
+
+    /// Where questions to a test's spooler of `root` are counted, if there
+    /// is one: its own (leaked, once per spool).
+    pub(super) fn asking_of(root: &Path) -> Option<&'static AtomicUsize> {
+        spooler_of(root)?;
+        let mut all = lock(&ASKING_OF);
+        if let Some((_, a)) = all.iter().find(|(r, _)| r == root) {
+            return Some(a);
+        }
+        let a: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        all.push((root.to_path_buf(), a));
+        Some(a)
+    }
 
     pub(super) fn asked(
+        root: &Path,
         name: &str,
         size: u64,
         seen_ms: u64,
@@ -585,22 +659,23 @@ pub(crate) mod tests {
                 .collect();
             format!("complete {}: [{}]", l.complete, each.join("; "))
         });
-        let mut a = ASKED.lock().unwrap();
-        if a.len() >= 32 {
+        let mut a = lock(&ASKED);
+        if a.len() >= 64 {
             a.remove(0);
         }
-        a.push(format!(
-            "{name} ({size} bytes) took {took:?}: {jobs:?} -> {:?}",
-            job.as_ref().map(Job::describe)
+        a.push((
+            root.to_path_buf(),
+            format!(
+                "{name} ({size} bytes) took {took:?}: {jobs:?} -> {:?}",
+                job.as_ref().map(Job::describe)
+            ),
         ));
     }
 
     /// What the spooler lists for `root` in a test, if one set it, and
     /// how long it takes.
     pub(super) fn spooler_of(root: &Path) -> Option<(Listing, Duration)> {
-        SPOOLER
-            .lock()
-            .unwrap()
+        lock(&SPOOLER)
             .iter()
             .find(|(r, ..)| r == root)
             .map(|(_, l, d)| (l.clone(), *d))
@@ -755,7 +830,7 @@ pub(crate) mod tests {
             jobs: vec![listed(1, "x", 0, true)],
             complete: true,
         };
-        SPOOLER.lock().unwrap().extend([
+        lock(&SPOOLER).extend([
             (stuck.clone(), one.clone(), Duration::from_secs(4)),
             (quick.clone(), one.clone(), Duration::ZERO),
         ]);

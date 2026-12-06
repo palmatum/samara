@@ -299,6 +299,14 @@ pub(super) async fn run_with(
     // file's path, the file).
     let (shadowed, mut shadows) =
         mpsc::channel::<(PathBuf, PathBuf, Option<std::fs::File>)>(MAX_HOLDING);
+    // Held jobs the spooler is being asked about again (see `ask_again`),
+    // and its answers.
+    let mut asking: HashSet<PathBuf> = HashSet::new();
+    let (answered, mut answers) =
+        mpsc::channel::<(PathBuf, Option<super::print::Job>)>(super::print::MAX_ASKING);
+    // Jobs written again while being held or asked about: asked again
+    // once that is done, as the spooler may list them by then.
+    let mut again: HashSet<PathBuf> = HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut next_discover = Instant::now();
@@ -331,7 +339,7 @@ pub(super) async fn run_with(
                         tests::hold_delay(&root.path);
                         let _ = opened.blocking_send((p, h));
                     });
-                } else if let Some(root) = root
+                } else if let Some(root) = &root
                     && root.spool == Spool::Windows
                     && !holding.contains(&p)
                     && holding.len() < MAX_HOLDING
@@ -342,11 +350,35 @@ pub(super) async fn run_with(
                 {
                     // The shadow file of a job held before it was there.
                     holding.insert(p.clone());
-                    open_shadow(root, job, p, shadowed.clone());
+                    open_shadow(root.clone(), job, p, shadowed.clone());
+                } else if let Some(root) = &root
+                    && root.spool == Spool::Windows
+                    && (holding.contains(&p) || asking.contains(&p))
+                {
+                    // Bounded: only what is being held or asked about.
+                    again.insert(p);
+                } else if let Some(root) = &root
+                    && let Some(h) = held.get_mut(&p)
+                {
+                    // Written again: the spooler may list it now.
+                    ask_again(root, &p, h, &mut asking, &answered);
+                }
+            }
+            Some((p, job)) = answers.recv() => {
+                asking.remove(&p);
+                let written = again.remove(&p);
+                if let Some(h) = held.get_mut(&p)
+                    && h.spooler.is_none()
+                {
+                    h.spooler = job;
+                    if written && let Some(w) = owner(&watchers, &p) {
+                        ask_again(&w.root, &p, h, &mut asking, &answered);
+                    }
                 }
             }
             Some((job, p, f)) = shadows.recv() => {
                 holding.remove(&p);
+                again.remove(&p);
                 if let Some(h) = held.get_mut(&job)
                     && h.shadow.is_none()
                 {
@@ -355,6 +387,7 @@ pub(super) async fn run_with(
             }
             Some((p, h)) = holds.recv() => {
                 holding.remove(&p);
+                let written = again.remove(&p);
                 // Kept only while the file still waits to be scanned.
                 if let Some(h) = h
                     && pending.contains_key(&p)
@@ -372,6 +405,13 @@ pub(super) async fn run_with(
                         None
                     };
                     held.insert(p.clone(), h);
+                    // Written while being held: the spooler may list it now.
+                    if written
+                        && let Some(w) = owner(&watchers, &p)
+                        && let Some(h) = held.get_mut(&p)
+                    {
+                        ask_again(&w.root, &p, h, &mut asking, &answered);
+                    }
                     if let Some((root, shadow)) = late
                         && holding.insert(shadow.clone())
                     {
@@ -424,6 +464,17 @@ pub(super) async fn run_with(
                 }
                 // Every file held open is one waiting to be scanned.
                 held.retain(|p, _| pending.contains_key(p));
+                // Jobs the spooler hasn't named yet, asked about again
+                // while held (it may list a job only a moment after its
+                // spool file is created).
+                for (p, h) in held.iter_mut() {
+                    if asking.len() >= super::print::MAX_ASKING {
+                        break;
+                    }
+                    if let Some(w) = owner(&watchers, p) {
+                        ask_again(&w.root, p, h, &mut asking, &answered);
+                    }
+                }
                 let due: Vec<PathBuf> = pending
                     .iter()
                     .filter(|(p, t)| {
@@ -433,6 +484,10 @@ pub(super) async fn run_with(
                     .map(|(p, _)| p.clone())
                     .collect();
                 for path in due {
+                    // Its answer is waited for: a second at most.
+                    if asking.contains(&path) {
+                        continue;
+                    }
                     let Some((root, missed)) =
                         owner(&watchers, &path).map(|w| (w.root.clone(), w.missed.clone()))
                     else {
@@ -544,6 +599,55 @@ struct Held {
     file: std::fs::File,
     shadow: Option<std::fs::File>,
     spooler: Option<super::print::Job>,
+    /// When the file was first seen written.
+    seen: SystemTime,
+    /// Questions asked of the spooler about it so far.
+    asks: u32,
+}
+
+/// Questions the spooler is asked about one held job, at most, counting
+/// the first: it may not list a job yet when its spool file is first
+/// written.
+pub const MAX_ASKS: u32 = 5;
+
+/// Ask the spooler again about the held job `path`, off the watch loop,
+/// if it hasn't named it, its shadow file isn't held, it has been asked
+/// fewer than [`MAX_ASKS`] times, and fewer than
+/// [`super::print::MAX_ASKING`] such questions are out; the answer is sent
+/// back on `answered`. Matched as the first question was (the time it was
+/// first seen written, the size it has now: see
+/// [`super::print::match_job`]).
+fn ask_again(
+    root: &Root,
+    path: &Path,
+    h: &mut Held,
+    asking: &mut HashSet<PathBuf>,
+    answered: &mpsc::Sender<(PathBuf, Option<super::print::Job>)>,
+) {
+    if root.spool != Spool::Windows
+        || h.spooler.is_some()
+        || h.shadow.is_some()
+        || h.asks >= MAX_ASKS
+        || asking.len() >= super::print::MAX_ASKING
+        || asking.contains(path)
+    {
+        return;
+    }
+    let Ok(file) = h.file.try_clone() else {
+        return;
+    };
+    h.asks += 1;
+    asking.insert(path.to_path_buf());
+    let (spool, path, seen, answered) = (
+        root.path.clone(),
+        path.to_path_buf(),
+        h.seen,
+        answered.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let job = super::print::ask_spooler(&spool, &path, &file, seen);
+        let _ = answered.blocking_send((path, job));
+    });
 }
 
 /// Whether `a` names `b`, but for the case of its file name (Windows
@@ -603,6 +707,8 @@ fn hold(root: &Root, path: &Path) -> Option<Held> {
         file,
         shadow,
         spooler,
+        seen,
+        asks: 1,
     })
 }
 
@@ -678,6 +784,7 @@ async fn scan(
                 file,
                 shadow,
                 spooler,
+                ..
             }) => (Some(file), shadow, spooler),
             None => (None, None, None),
         };
@@ -896,7 +1003,13 @@ pub(super) mod tests {
     pub(in super::super) static STUCK_MOST: AtomicUsize = AtomicUsize::new(0);
 
     pub(super) fn stuck_open(path: &Path) {
-        let stuck = || STUCK.lock().unwrap().iter().any(|p| p == path);
+        let stuck = || {
+            STUCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|p| p == path)
+        };
         if !stuck() {
             return;
         }
@@ -910,7 +1023,7 @@ pub(super) mod tests {
     }
 
     pub(super) fn hold_delay(spool: &Path) {
-        let delay = HOLD_DELAY.lock().unwrap().clone();
+        let delay = HOLD_DELAY.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((s, d)) = delay
             && s == spool
         {
