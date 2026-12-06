@@ -8,11 +8,19 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# Decrypting PDFs that open without a password (the standard security
+# handler): MD5 and RC4 for revisions 2 to 4, AES-128 and AES-256 for AESV2
+# and AESV3 (CBC is done by hand), SHA-256/384/512 for revision 6's key.
+# All RustCrypto; sha2 is already in the tree.
+aes = "0.9"
 # Inflating PDF streams; already in the tree through zip.
 flate2 = "1.1.11"
+md-5 = { version = "0.11", default-features = false }
 quick-xml = "0.42.0"
+rc4 = "0.2"
 regex = "1.13.2"
 samara-common.workspace = true
+sha2 = { version = "0.11", default-features = false }
 # Deflate only: no encryption, legacy or exotic codecs to attack.
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

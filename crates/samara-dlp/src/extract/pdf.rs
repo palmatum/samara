@@ -11,9 +11,11 @@
 //!   [`MAX_NESTING`] deep;
 //! - finding them is linear in the file's size, whatever the layout:
 //!   everything scanned is charged to a budget;
-//! - streams are inflated (`FlateDecode` only) within the extractor's
-//!   part and total limits, the same as archive entries, and uncompressed
-//!   ones are charged to the same limits on every read;
+//! - streams are decoded (`FlateDecode`, `LZWDecode`, `ASCII85Decode`,
+//!   `ASCIIHexDecode`, chained, with PNG and TIFF predictors: see
+//!   `pdf/filter.rs`) within the extractor's part and total limits, the
+//!   same as archive entries: every stage's output is charged, and
+//!   uncompressed ones are charged to the same limits on every read;
 //! - page trees, form XObjects and embedded files are followed with a
 //!   visited set and a depth limit, so a loop ends;
 //! - a font's ToUnicode map holds at most [`MAX_CMAP`] codes;
@@ -25,14 +27,24 @@
 //! operators, decoded with the font's ToUnicode map where it has one), then
 //! the strings in other objects (form field values, annotations, document
 //! information), then embedded files' and XMP metadata's text, then any
-//! bytes outside the objects as they are. Encrypted files aren't
-//! decrypted: they are counted as skipped.
+//! bytes outside the objects as they are.
+//!
+//! An encrypted file is decrypted only if it opens without a password (an
+//! empty user password, checked against the file before it is used: see
+//! `pdf/crypt.rs`): its strings once, its streams on each read, which is
+//! charged to the limits like a copy. One that needs a password, or is
+//! encrypted some other way, is counted as skipped and nothing of it is
+//! read.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::rc::Rc;
 
 use super::{Extractor, MAX_DEPTH};
+
+mod crypt;
+mod filter;
+
+use crypt::{Crypt, Method};
 
 /// Objects kept from one file.
 pub const MAX_OBJECTS: usize = 200_000;
@@ -389,6 +401,8 @@ fn name_bytes(w: &[u8]) -> Vec<u8> {
 
 struct Entry {
     obj: Obj,
+    /// Its generation number, which an encrypted file's keys depend on.
+    gen_: u16,
     /// Where the stream's data is in the file, if it has one.
     stream: Option<(usize, usize)>,
 }
@@ -434,7 +448,7 @@ impl<'a> Doc<'a> {
             if bytes.get(o + 3).is_some_and(|&c| is_regular(c)) {
                 continue;
             }
-            let Some((num, start)) = object_header(bytes, o) else {
+            let Some((num, gen_, start)) = object_header(bytes, o) else {
                 continue;
             };
             if doc.objects.len() >= MAX_OBJECTS && !doc.objects.contains_key(&num) {
@@ -479,7 +493,7 @@ impl<'a> Doc<'a> {
             if doc.nodes == 0 {
                 doc.truncated = true;
             }
-            doc.objects.insert(num, Entry { obj, stream });
+            doc.objects.insert(num, Entry { obj, gen_, stream });
         }
         // Cross-reference tables: rows of offsets, which can look like card
         // numbers. Up to the trailer (or `startxref`) that ends them.
@@ -535,17 +549,73 @@ impl<'a> Doc<'a> {
         }
     }
 
-    fn encrypted(&self) -> bool {
-        self.trailers.iter().any(|t| t.get(b"Encrypt").is_some())
-            || self.objects.values().any(|e| {
-                e.obj.get(b"Type").and_then(Obj::name) == Some(b"XRef")
-                    && e.obj.get(b"Encrypt").is_some()
+    /// How the file is encrypted: `Ok(None)` if it isn't, `Err` if it is
+    /// and can't be read (it needs a password, or isn't encrypted in a way
+    /// this reads). With the encryption dictionary's object number, if it
+    /// is one: its strings aren't encrypted.
+    fn crypt(&self) -> Result<Option<(Crypt, Option<u32>)>, ()> {
+        let mut xrefs: Vec<(u32, &Obj)> = self
+            .objects
+            .iter()
+            .filter(|(_, e)| e.obj.get(b"Type").and_then(Obj::name) == Some(b"XRef"))
+            .map(|(&n, e)| (n, &e.obj))
+            .collect();
+        xrefs.sort_unstable_by_key(|&(n, _)| n);
+        let holders: Vec<&Obj> = self
+            .trailers
+            .iter()
+            .chain(xrefs.into_iter().map(|(_, o)| o))
+            .collect();
+        let Some(enc) = holders.iter().find_map(|t| t.get(b"Encrypt")) else {
+            return Ok(None);
+        };
+        let num = match enc {
+            Obj::Ref(n) => Some(*n),
+            _ => None,
+        };
+        let dict = self.get(enc).ok_or(())?;
+        // The identifier's first part (never encrypted).
+        let id0 = holders
+            .iter()
+            .find_map(|t| match t.get(b"ID").and_then(|i| self.get(i)) {
+                Some(Obj::Arr(a)) => match a.first().and_then(|s| self.get(s)) {
+                    Some(Obj::Str(s)) => Some(s.as_slice()),
+                    _ => None,
+                },
+                _ => None,
             })
+            .unwrap_or(&[]);
+        let c = Crypt::open(self, dict, id0).ok_or(())?;
+        Ok(Some((c, num)))
+    }
+
+    /// Decrypt the strings of every object but the encryption dictionary
+    /// and cross-reference streams (which aren't encrypted), each once.
+    fn decrypt_strings(&mut self, c: &Crypt, enc: Option<u32>) {
+        if c.strings == Method::Identity {
+            return;
+        }
+        for (&num, e) in &mut self.objects {
+            if Some(num) == enc || e.obj.get(b"Type").and_then(Obj::name) == Some(b"XRef") {
+                continue;
+            }
+            let gen_ = e.gen_;
+            let mut stack = vec![&mut e.obj];
+            while let Some(o) = stack.pop() {
+                match o {
+                    Obj::Str(s) => *s = c.decrypt(c.strings, num, gen_, s),
+                    Obj::Arr(a) => stack.extend(a.iter_mut()),
+                    Obj::Dict(d) => stack.extend(d.iter_mut().map(|(_, v)| v)),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
-/// For `obj` at `o`, the object number and where its header starts.
-fn object_header(b: &[u8], o: usize) -> Option<(u32, usize)> {
+/// For `obj` at `o`, the object number, its generation and where its
+/// header starts.
+fn object_header(b: &[u8], o: usize) -> Option<(u32, u16, usize)> {
     let mut i = o;
     let ws = |i: &mut usize| {
         let s = *i;
@@ -564,7 +634,7 @@ fn object_header(b: &[u8], o: usize) -> Option<(u32, usize)> {
     if !ws(&mut i) {
         return None;
     }
-    digits(&mut i)?;
+    let gen_ = digits(&mut i)?;
     if !ws(&mut i) {
         return None;
     }
@@ -572,7 +642,11 @@ fn object_header(b: &[u8], o: usize) -> Option<(u32, usize)> {
     if i > 0 && is_regular(b[i - 1]) {
         return None;
     }
-    Some((u32::try_from(num).ok()?, i))
+    Some((
+        u32::try_from(num).ok()?,
+        u16::try_from(gen_).unwrap_or(0),
+        i,
+    ))
 }
 
 /// Where a stream's data ends: by its `/Length` if `endstream` follows it
@@ -897,13 +971,24 @@ impl Extractor {
         if doc.truncated {
             self.truncated = true;
         }
-        if doc.encrypted() {
-            self.skipped += 1;
-            return true;
+        let mut doc = doc;
+        let crypt = match doc.crypt() {
+            Ok(c) => c,
+            // It needs a password: its strings and streams are ciphertext,
+            // nothing is read from them.
+            Err(()) => {
+                self.skipped += 1;
+                return true;
+            }
+        };
+        if let Some((c, enc)) = &crypt {
+            doc.decrypt_strings(c, *enc);
         }
         let mut pdf = Pdf {
             x: self,
             doc,
+            enc: crypt.as_ref().and_then(|&(_, n)| n),
+            crypt: crypt.map(|(c, _)| c),
             fonts: HashMap::new(),
             forms: HashSet::new(),
             depth,
@@ -1018,6 +1103,10 @@ fn widths(doc: &Doc, fo: &Obj, f: &mut Font, work: &mut usize) {
 struct Pdf<'x, 'a> {
     x: &'x mut Extractor,
     doc: Doc<'a>,
+    /// How streams are decrypted, if the file is encrypted.
+    crypt: Option<Crypt>,
+    /// The encryption dictionary's object number, if it is one.
+    enc: Option<u32>,
     fonts: HashMap<u32, Font>,
     /// Form XObjects tried, read or not.
     forms: HashSet<u32>,
@@ -1074,10 +1163,11 @@ fn res_key(holder: u32, r: &Obj) -> u64 {
 }
 
 impl Pdf<'_, '_> {
-    /// A stream's data, inflated within the limits; `None` if its filter
-    /// isn't one this reads (counted as skipped if `count`).
+    /// A stream's data, decrypted and decoded within the limits; `None` if
+    /// its filters aren't ones this reads (counted as skipped if `count`).
     fn data(&mut self, num: u32, count: bool) -> Option<Vec<u8>> {
-        let e = self.doc.objects.get(&num)?;
+        let doc = &self.doc;
+        let e = doc.objects.get(&num)?;
         let (s, end) = e.stream?;
         // Every read is charged: one stream can be listed any number of
         // times, by pages, fonts and forms.
@@ -1088,68 +1178,104 @@ impl Pdf<'_, '_> {
             return None;
         }
         self.work -= cost;
-        let raw = self.doc.bytes.get(s..end.max(s))?;
-        let filters: Vec<&[u8]> = match e.obj.get(b"Filter") {
-            None => vec![],
+        let raw = doc.bytes.get(s..end.max(s))?;
+        let names: Vec<&[u8]> = match e.obj.get(b"Filter").and_then(|f| doc.get(f)) {
+            None | Some(Obj::Null) => vec![],
             Some(Obj::Name(n)) => vec![n.as_slice()],
-            Some(Obj::Arr(a)) => a.iter().filter_map(Obj::name).collect(),
-            Some(_) => vec![b"?".as_slice()],
-        };
-        let predictor = match e.obj.get(b"DecodeParms") {
-            Some(p @ Obj::Dict(_)) => p.get(b"Predictor").and_then(Obj::int).unwrap_or(1),
             Some(Obj::Arr(a)) => a
                 .iter()
-                .filter_map(|p| p.get(b"Predictor").and_then(Obj::int))
-                .max()
-                .unwrap_or(1),
-            _ => 1,
+                .map(|f| doc.get(f).and_then(Obj::name).unwrap_or(b"?"))
+                .collect(),
+            Some(_) => vec![b"?".as_slice()],
         };
-        match filters.as_slice() {
-            [] => {
-                // As much as an inflated one: it is copied out just the same.
-                let budget = self.x.limits.max_inflated.saturating_sub(self.x.inflated);
-                let cap = self.x.limits.max_part.min(budget);
-                if raw.len() > cap {
-                    self.x.truncated = true;
+        let parms = e.obj.get(b"DecodeParms").and_then(|p| doc.get(p));
+        let mut filters: Vec<(&[u8], Option<&Obj>)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let p = match parms {
+                    // One set for all (it is meant for one filter).
+                    Some(p @ Obj::Dict(_)) => Some(p),
+                    Some(Obj::Arr(a)) => a.get(i).and_then(|p| doc.get(p)),
+                    _ => None,
+                };
+                (n, p.filter(|p| matches!(p, Obj::Dict(_))))
+            })
+            .collect();
+        // How it is encrypted: as the file says for its kind, or by the
+        // crypt filter it names first.
+        let method = match &self.crypt {
+            None => Method::Identity,
+            Some(c) => {
+                let ty = e.obj.get(b"Type").and_then(Obj::name);
+                if filters.first().is_some_and(|f| f.0 == b"Crypt") {
+                    let (_, p) = filters.remove(0);
+                    let name = p
+                        .and_then(|p| p.get(b"Name"))
+                        .and_then(Obj::name)
+                        .unwrap_or(b"Identity");
+                    match c.named(name) {
+                        Some(m) => m,
+                        None => {
+                            if count {
+                                self.x.skipped += 1;
+                            }
+                            return None;
+                        }
+                    }
+                } else if ty == Some(b"XRef") || (ty == Some(b"Metadata") && !c.metadata) {
+                    Method::Identity
+                } else if ty == Some(b"EmbeddedFile") {
+                    c.embedded
+                } else {
+                    c.streams
                 }
-                if cap == 0 {
-                    return None;
-                }
-                let n = raw.len().min(cap);
-                self.x.inflated += n;
-                Some(raw[..n].to_vec())
             }
-            [f] if (*f == b"FlateDecode" || *f == b"Fl") && predictor <= 1 => {
-                let budget = self.x.limits.max_inflated.saturating_sub(self.x.inflated);
-                let cap = self.x.limits.max_part.min(budget);
-                if cap == 0 {
-                    self.x.truncated = true;
-                    return None;
-                }
-                let mut buf = vec![];
-                // A damaged stream gives up what inflated before the damage.
-                let _ = flate2::read::ZlibDecoder::new(raw)
-                    .take(cap as u64 + 1)
-                    .read_to_end(&mut buf);
-                if buf.is_empty() && !raw.is_empty() {
-                    let _ = flate2::read::DeflateDecoder::new(raw)
-                        .take(cap as u64 + 1)
-                        .read_to_end(&mut buf);
-                }
-                self.x.inflated += buf.len();
-                if buf.len() > cap {
-                    self.x.truncated = true;
-                    buf.truncate(cap);
-                }
-                Some(buf)
+        };
+        // Checked first: a stream that won't be read isn't decrypted either.
+        let Some(plan) = filter::plan(&filters) else {
+            if count {
+                self.x.skipped += 1;
             }
-            _ => {
-                if count {
-                    self.x.skipped += 1;
-                }
-                None
+            return None;
+        };
+        let budget = self.x.limits.max_inflated.saturating_sub(self.x.inflated);
+        let cap = self.x.limits.max_part.min(budget);
+        if cap == 0 {
+            if !raw.is_empty() {
+                self.x.truncated = true;
             }
+            return None;
         }
+        // Every read charges what it reads, as far as the limits allow:
+        // a stream without filters is copied out like an inflated one, and
+        // the input of filters is charged too, or one stream decoding to
+        // nothing (8 MB of whitespace, clear codes, empty blocks) could be
+        // listed a million times and scanned each time for free.
+        let take = if plan.is_empty() { cap } else { budget };
+        if raw.len() > take {
+            self.x.truncated = true;
+        }
+        let raw = &raw[..raw.len().min(take)];
+        self.x.inflated += raw.len();
+        let decrypted;
+        let raw = match &self.crypt {
+            Some(c) if method != Method::Identity => {
+                decrypted = c.decrypt(method, num, e.gen_, raw);
+                decrypted.as_slice()
+            }
+            _ => raw,
+        };
+        if plan.is_empty() {
+            return Some(raw.to_vec());
+        }
+        let budget = self.x.limits.max_inflated.saturating_sub(self.x.inflated);
+        let d = filter::run(raw, &plan, self.x.limits.max_part, budget);
+        self.x.inflated = self.x.inflated.saturating_add(d.produced);
+        if d.truncated {
+            self.x.truncated = true;
+        }
+        Some(d.data)
     }
 
     /// Objects packed in object streams.
@@ -1206,7 +1332,15 @@ impl Pdf<'_, '_> {
                 let obj = lx.obj(0).unwrap_or(Obj::Null);
                 self.doc.nodes = lx.nodes;
                 work = work.saturating_sub(lx.pos - at);
-                self.doc.objects.insert(num, Entry { obj, stream: None });
+                // Not encrypted of their own: the stream they are in was.
+                self.doc.objects.insert(
+                    num,
+                    Entry {
+                        obj,
+                        gen_: 0,
+                        stream: None,
+                    },
+                );
             }
         }
     }
@@ -1612,6 +1746,8 @@ impl Pdf<'_, '_> {
                 e.obj.get(b"Type").and_then(Obj::name),
                 Some(b"Font" | b"FontDescriptor" | b"XRef" | b"ObjStm")
             ) || e.obj.get(b"Subtype").and_then(Obj::name) == Some(b"Image")
+                // The encryption dictionary: keys and hashes, noise.
+                || Some(n) == self.enc
             {
                 continue;
             }
