@@ -45,6 +45,12 @@ your fleet.**
 
 See [docs/architecture.md](docs/architecture.md), [docs/agent.md](docs/agent.md) and [docs/dlp.md](docs/dlp.md) (what DLP finds and reports). Where the project is headed: [docs/roadmap.md](docs/roadmap.md).
 
+**Documentation for administrators and security leads**, from what Samara
+does and doesn't do to setting it up and running it, is published at
+<https://palmatum.github.io/samara/>. It is built from [docs/](docs/)
+([docs/index.md](docs/index.md) is its home page); preview it with
+`mkdocs serve` (see [mkdocs.yml](mkdocs.yml)).
+
 ## Quick start (development)
 
 ```sh

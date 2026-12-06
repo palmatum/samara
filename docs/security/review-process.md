@@ -13,8 +13,10 @@ bump, a default flipped, an error message that becomes an oracle.
 ## The process
 
 1. **Author self-review.** Fill in the *Security review* section of the PR
-   template: which boundaries (B1–B10) the change touches, new inputs, crypto
-   or auth changes, secrets handling, dependencies, and the tests added. The
+   template: which boundaries (B1–B11) the change touches, new inputs, crypto
+   or auth changes, secrets handling, dependencies, the tests added, and
+   that every document the change affects is updated (the list is in
+   [AGENTS.md](../../AGENTS.md#every-change-must)). The
    `security-review` CI check fails until the section is completed. That
    check only proves the author *filled in* the checklist. The actual review
    is enforced by the code-owner approval in step 3. Dependabot PRs skip
@@ -29,7 +31,8 @@ bump, a default flipped, an error message that becomes an oracle.
    approvals are dismissed when new commits are pushed.
 4. **CI must be green:** fmt, clippy (`-D warnings`), the test suite on
    Linux, Windows and macOS, `cargo-deny`, the browser test of the web
-   console, and the security-review check.
+   console, the strict build of the documentation site (`docs`), and the
+   security-review check.
 
 ### Reviewer checklist
 
@@ -46,7 +49,10 @@ bump, a default flipped, an error message that becomes an oracle.
       features?
 - [ ] Do the tests fail if the control is removed? (Try it: comment out the
       check and run the suite.)
-- [ ] Are boundaries.md and threat-model.md still true?
+- [ ] Are boundaries.md and threat-model.md still true? Is every other
+      document the change affects updated too: the docs and admin guides
+      in `docs/`, the roadmap, the README, the example config and code
+      comments?
 
 ## Changes that need two security approvals
 
