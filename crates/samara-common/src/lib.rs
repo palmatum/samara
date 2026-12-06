@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+pub mod winacl;
+
 use samara_proto::v1::{HostInfo, Platform};
 use serde::de::DeserializeOwned;
 

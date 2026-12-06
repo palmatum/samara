@@ -12,6 +12,8 @@ pub mod service;
 pub mod state;
 pub mod status;
 pub mod transport;
+#[cfg(windows)]
+pub mod winfs;
 
 /// Host facts reported at enrollment and on every heartbeat.
 pub fn host_info() -> samara_proto::v1::HostInfo {

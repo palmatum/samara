@@ -12,8 +12,15 @@ use samara_agent::state::{Compliance, Enrollment, Status, Store};
 fn the_host_reads_only_the_service_s_directory() {
     // A directory the user made, saying the device is compliant, with a
     // policy version no real agent has.
-    let dir = std::env::temp_dir().join(format!("samara-host-fake-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    // On Windows, named as the real one is under C:\ProgramData, and
+    // pointed at with %ProgramData%, %ALLUSERSPROFILE% and %SystemDrive%
+    // (made by an administrator here, so it would pass the owner checks:
+    // only where it is found keeps it out).
+    let parent = std::env::temp_dir().join(format!("samara-host-fake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&parent);
+    std::fs::create_dir_all(&parent).unwrap();
+    let program_data = parent.join("ProgramData");
+    let dir = program_data.join("Samara");
     let fake = Store::new(dir.clone());
     fake.ensure_dir().unwrap();
     fake.save_enrollment(&Enrollment {
@@ -55,6 +62,9 @@ fn the_host_reads_only_the_service_s_directory() {
         ])
         .arg(&dir)
         .env("SAMARA_DATA_DIR", &dir)
+        .env("ProgramData", &program_data)
+        .env("ALLUSERSPROFILE", &program_data)
+        .env("SystemDrive", &parent)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -79,5 +89,5 @@ fn the_host_reads_only_the_service_s_directory() {
         replies[1]["policy_version"], 424_242,
         "read the user's files"
     );
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(parent).unwrap();
 }

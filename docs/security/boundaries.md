@@ -637,7 +637,8 @@ rotate keys without re-touching every endpoint.
   → short-lived leaves (server TLS 90 days, agents 30 days). The server
   process never needs the root key.
 - Path-length constraints: root `pathlen:1`, intermediate `pathlen:0`.
-- Agent: keys are written with `0600` permissions *at creation*, with no
+- Agent: keys are written with `0600` permissions (on Windows a SYSTEM-
+  and Administrators-only DACL, B6) *at creation*, with no
   window where they are readable by others. Writes are atomic: temp file,
   fsync, rename. Server `init-pki`: keys are created `0600` with
   `create_new` (never overwrites). That write is not atomic, which is
@@ -676,9 +677,9 @@ e2e `reissued_server_certificate_keeps_agents_and_pins` (real handshakes, old an
   or HSM root is needed.
 - No tooling yet to rotate the intermediate (manual). The server leaf has
   `reissue-server-cert`, but nothing reminds you before it expires.
-- Windows: key files do not yet get restrictive ACLs. Planned: SYSTEM-only
-  ACLs, then CNG/TPM-backed non-exportable keys. macOS: Keychain or Secure
-  Enclave.
+- Windows: keys are files (SYSTEM and Administrators only, set as they
+  are created, B6), not yet CNG/TPM-backed non-exportable keys. macOS:
+  Keychain or Secure Enclave planned.
 
 ## B6: Endpoint local boundary
 
@@ -693,6 +694,50 @@ alters its state, or silences it.
   explicitly, independent of umask: directory `0755` (so users can run
   `status`), `identity.pem` `0600`, everything else `0644`. In particular,
   `roots.pem` (the trust anchor) is never group- or world-writable.
+- **Windows: the data directory is SYSTEM's and Administrators' only**
+  (`state.rs`, `winfs.rs`, the policy shared with the server's database
+  in `samara_common::winacl`). It is found through the known folder
+  (`SHGetKnownFolderPath(FOLDERID_ProgramData)`), not `%ProgramData%`,
+  which anyone who starts a program can set, and only believed on the
+  drive Windows runs from (`GetSystemWindowsDirectoryW`, not
+  `%SystemDrive%`), so it can't be pointed at a volume a user formatted
+  elsewhere. At every start the service
+  (as SYSTEM; `enroll` as an administrator) checks that no directory
+  above it is a link or junction or lets anyone else rename, delete or
+  take over its entries. A new directory is created with its descriptor
+  from the start: owned by Administrators, full control for SYSTEM and
+  Administrators (passed on to new files), users may only list it, and
+  nothing is inherited from `C:\ProgramData` (which lets users create
+  entries and read files). A directory that exists must be a real
+  directory (not a link or junction) owned by SYSTEM, Administrators or
+  TrustedInstaller. One owned by anyone else is **refused, not
+  repaired** (the service stops with a message saying how to remove it):
+  whoever made it may have put a `roots.pem` of their own in it, or kept
+  a handle open. One with a trusted owner (made before this control,
+  with `C:\ProgramData`'s ACL) gets its DACL reset, with the low-level
+  call that doesn't walk into the directory, so it never follows a link
+  left there. Then every entry must not be a link or junction, must have
+  a trusted owner, and if a file, no other hard links (a link to a
+  system file would otherwise get its DACL changed); anything else is
+  refused. Each file gets the DACL of its name. Every file is written
+  with its owner and DACL set as it is created (`CreateFileW` with a
+  descriptor, then renamed into place): `identity.pem` and `roots.pem`
+  SYSTEM and Administrators only; `enrollment.toml`, `status.toml`,
+  `posture.toml`, `browser.toml` and the browsers' host manifests
+  readable by users, writable by nobody else. Readers (the tray,
+  `status`, the browser host) believe the directory and those files only
+  if they aren't links or junctions, are owned by SYSTEM, Administrators
+  or TrustedInstaller (not the user reading), and grant nobody else any
+  right to change them, here or passed on (`check_display_source`).
+  Tests: `state::windows_tests` in Windows CI, with real ACLs (a new
+  directory and its files; a junction at or above it, a file there, an
+  ancestor others can rename in, a directory another account owns; an
+  old directory put right, then a junction, a hard link and a file
+  another account owns in it; readers refusing writable files and
+  directories, inherited write, a file the user owns, junctions),
+  `winacl::tests::shared_files_are_read_only_for_others`, and
+  `tests/browser_host.rs` (the host started with `%ProgramData%` pointing
+  at a directory of fakes that would pass the owner checks).
 - **Posture checks run OS tools as a privileged process** (`posture/exec.rs`):
   absolute paths only (relative paths are refused), no shell, fixed argument
   vectors, stdin closed, a timeout with kill-on-drop, and at most 1 MiB per
@@ -712,10 +757,10 @@ alters its state, or silences it.
   nothing, takes no input from them beyond display, and offers no actions
   (every menu item is disabled). So compromising it, or a user faking its
   icon, grants nothing. It has no data-directory flag (on Windows the
-  directory follows `%ProgramData%`, which a user can only change for their
-  own session). Before reading, it checks that the data directory and
-  display files are owned by root, are not symlinks and are not group- or
-  world-writable (`Store::check_display_source`), so a user who pre-creates
+  directory is the known folder's, above). Before reading, it checks that
+  the data directory and display files are owned by root, are not
+  symlinks and are not group- or world-writable (on Windows: the owner
+  and DACL check above) (`Store::check_display_source`), so a user who pre-creates
   the directory can't show other users a fake "Compliant". State files over
   1 MiB are refused (`MAX_STATE_FILE`), for every reader. Displayed strings
   are `display_safe` and capped (tooltip 100 UTF-16 units; lines 100
@@ -834,18 +879,17 @@ alters its state, or silences it.
   restart without the server never removes anything, and nothing is
   touched before the first policy. **Both records are kept where only
   administrators can write:** on Windows in
-  `HKLM\SOFTWARE\Samara\Browser` (hex-encoded TOML), not the data
-  directory, where any user can create files (its DACL is a release
-  blocker, below); on macOS in the root-owned data directory. A forged
+  `HKLM\SOFTWARE\Samara\Browser` (hex-encoded TOML); on macOS in the
+  root-owned data directory. A forged
   record could otherwise make the service delete GPO policy or
   force-install an extension of the user's choosing. A record that can't
   be read counts as missing: nothing is removed on the strength of it.
-  Residual: on Windows the host manifest is still in the data directory.
-  Default ACLs don't let users change a file SYSTEM created, but a user
-  who created the directory first (the DACL release blocker) could
-  replace it and point the host at their own program. That program would run as the same user, so it
-  gains no privilege, but it could answer for the agent in that user's
-  browser. A registry query that fails counts as empty, so what the agent
+  On Windows the host manifest stays in the data directory: with its
+  DACL above, only SYSTEM and Administrators can write it or the
+  directory, and users (the browsers, which load it as the user) can
+  only read it, which is what `Program Files` would give. A directory
+  someone else made first is refused, so a user can't replace the
+  manifest and point the host at their own program. A registry query that fails counts as empty, so what the agent
   wrote is then forgotten rather than removed: policy is left in place,
   never deleted on a guess.
 - **The browser DLP endpoint takes input from any local user**
@@ -999,13 +1043,22 @@ alters its state, or silences it.
   not sent as repeats.
 
 **Gaps**
-- **Windows: release blocker.** `%ProgramData%` default ACLs let ordinary
-  users read inherited files and *create subfolders*. A local user could
-  pre-create `%ProgramData%\Samara`, plant `roots.pem` (defeating B1) or read
-  `identity.pem`. Required before any Windows release: create the directory
-  with a SYSTEM/Administrators-only DACL, and refuse a pre-existing directory
-  with any other owner or ACL. Add Windows CI tests for it. (Found by
-  independent review; not yet verified on a Windows host.)
+- **Windows data directory residuals.** A user who creates
+  `C:\ProgramData\Samara` (or a junction there) before the agent is
+  installed stops the service from starting: it refuses the directory
+  rather than trust it, so the device never syncs and shows as silent on
+  the server until an administrator deletes it. A directory made before
+  this control had `C:\ProgramData`'s ACL, which let every user read
+  `identity.pem`: the key may have been copied. It is replaced at the next
+  renewal (agents rotate their key at every renewal, B5); revoke and
+  re-enroll a device you are worried about. A handle a user opened under
+  the old ACL keeps what it was granted until it is closed, for the file
+  it was opened on; every write makes a new file. The known folder is
+  what the system reports, on the system drive: if a user could still
+  influence it there, the owner and DACL checks decide what is believed.
+  Users can plant files in a directory made before this control, which
+  makes the service refuse it at the upgrade, as above. Tested in Windows CI with
+  real ACLs and junctions; not yet on a Windows endpoint.
 - Status and enrollment files are not integrity-protected. The one
   decision they feed is the browser's "not while non-compliant" URL
   rules, through `samara-browser-host`. That is a guard against ordinary
@@ -1015,8 +1068,7 @@ alters its state, or silences it.
   with an injected library or a debugger on the host, which runs as them.
   The verdict is the server's last one: after a user turns off something a
   check counts (the screen lock, say), the device stays "compliant" until
-  the next posture report is judged, about one posture interval. On Windows
-  the files aren't owner-checked yet (below), so any user can fake them.
+  the next posture report is judged, about one posture interval.
   Access to a sensitive app should also be gated where the app is: the
   identity provider asking the server (planned). Unless the
   organization manages the browser (above), a user can turn the extension
@@ -1034,18 +1086,6 @@ alters its state, or silences it.
   prefix rules, which allow for the other forms. A
   compliance change takes up to about 30 seconds to reach the browser,
   and pages already open stay open.
-- **Windows: the tray needs users to read the display files.** When the
-  SYSTEM/Administrators-only DACL above is added, grant Users read on
-  `enrollment.toml`, `status.toml`, `posture.toml` and `browser.toml`
-  only. `identity.pem`
-  and the directory itself stay admin-only, and make the tray check the
-  owner and DACL as it does on macOS. Until then, the Windows tray reads
-  through the default (too-open) `%ProgramData%` ACL and does no owner
-  check, so another user can spoof what it shows. The browser host has the
-  same gap, and it follows `%ProgramData%`, which a user can set for the
-  browsers they start. So on Windows a user can make the host report
-  "compliant" until both are fixed: the DACL check, and finding the
-  directory without the environment (`SHGetKnownFolderPath`).
 - The tray is not a tamper-evident indicator: any local process can draw a
   look-alike icon. It informs users; it does not prove compliance.
 - macOS: the owner check and the read are separate steps. A non-root admin
@@ -1077,7 +1117,6 @@ alters its state, or silences it.
   ELAM) and service hardening; macOS System Extension + Endpoint Security
   self-protection; a heartbeat-gap alert on the server so a silenced agent
   becomes visible.
-- Windows ACLs (see above and B5).
 - **Process telemetry is self-reported and best-effort.** Administrators can
   stop the sensor (`logman stop Samara-Process -ets`, kill `eslogger`). An
   externally stopped session is noticed and restarted. After three quick
@@ -1676,9 +1715,9 @@ un-revoke a device, or move a device to another organization.
   trimmed to its newest 50,000 entries.
 
 **Code:** `crates/samara-server/src/store.rs` (`Store::open`, `check_db_path`,
-`Store::init`, `Store::enroll`), `crates/samara-server/src/winacl.rs` (owner
-and DACL policy and parsing, portable; the three Win32 calls are the
-`unsafe` in Samara, each with a `SAFETY` note), `crates/samara-server/src/grpc.rs` (`enroll`),
+`Store::init`, `Store::enroll`), `crates/samara-common/src/winacl.rs` (owner
+and DACL policy and parsing, portable, shared with the agent (B6); its Win32 calls are
+`unsafe`, each with a `SAFETY` note), `crates/samara-server/src/winacl.rs` (the database's messages), `crates/samara-server/src/grpc.rs` (`enroll`),
 `crates/samara-server/src/lib.rs` (`Config::database`).
 
 **Tests:** `store.rs` (`state_survives_restart`,
@@ -1687,7 +1726,7 @@ and DACL policy and parsing, portable; the three Win32 calls are the
 `refuses_database_others_could_modify_windows` (the same with real ACLs in
 Windows CI: read or write grants on the file, writable `-wal`/`-journal`,
 foreign owner, symlink, writable or inheriting directory, replaceable
-ancestor), `winacl.rs` (`database_files_are_owner_only`,
+ancestor), `samara_common::winacl` (`database_files_are_owner_only`,
 `database_directory_passes_nothing_on`,
 `ancestors_may_not_let_others_replace_entries`, `acls_parse_strictly`,
 `sids_round_trip_strictly`),
