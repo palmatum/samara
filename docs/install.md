@@ -248,7 +248,11 @@ macOS 13 or later.
 3. Run `samara-agent.exe run` as SYSTEM at startup, restarted if it
    exits, for example as a scheduled task or with a service wrapper. A
    native Windows service isn't built yet. Data lives in
-   `%ProgramData%\Samara`.
+   `C:\ProgramData\Samara`, owned by Administrators: SYSTEM and
+   Administrators have full control, users can only read the status
+   files. If that folder exists already and Samara didn't make it (another
+   account owns it, or it is a link), the agent refuses to start: delete
+   it as an administrator first.
 4. For screen-lock events in the sign-in log, turn on the "Other
    Logon/Logoff Events" audit policy (it is off by default):
 

@@ -10,14 +10,15 @@
 //!
 //! The user who runs it is the one a compliance rule is about, so nothing
 //! they control picks the files it reads: the data directory is the
-//! platform's fixed one (no `--data-dir`, no `SAMARA_DATA_DIR`), and the
-//! files must be the service's (see `check_display_source`). Nothing goes
+//! platform's fixed one (no `--data-dir`, no `SAMARA_DATA_DIR`; on Windows
+//! the known folder, not `%ProgramData%`), and the files must be the
+//! service's (see `check_display_source`). Nothing goes
 //! to stdout but replies; errors go to stderr, which the browser logs.
 
 use samara_agent::{browser, state};
 
 /// The account the agent service runs as: root (unused on Windows, where
-/// the owner check is still a B6 release blocker).
+/// the files must be SYSTEM's, Administrators' or TrustedInstaller's).
 const SERVICE_UID: u32 = 0;
 
 fn main() {

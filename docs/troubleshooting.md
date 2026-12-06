@@ -43,6 +43,13 @@ so a stolen or guessed token can't be probed. Check, in order:
   Remove the data directory first.
 - **Privileges:** enroll as root (`sudo`) or from an elevated prompt; the
   data directory is a system location.
+- **`refusing data directory`:** on Windows, `C:\ProgramData\Samara` was
+  there already and isn't the agent's: another account owns it, it is a
+  link or junction, or something in it is. Someone may have made it to
+  plant files, so the agent won't use it. Check what is in it, delete it
+  from an elevated prompt (`rd /s /q C:\ProgramData\Samara`), and enroll
+  or start the agent again. `data directory ancestor ...` means a folder
+  above it is a link or lets other users rename its entries.
 
 ## An endpoint is out of sync
 
@@ -92,9 +99,11 @@ if its severity is medium or higher, and advisory if it is low, such as
 
 ## The tray says "Status unavailable"
 
-On macOS, the tray shows only files the service demonstrably wrote: the
+The tray shows only files the service demonstrably wrote: on macOS the
 data directory and its files must be owned by root, not symlinks, and not
-group- or world-writable. The reason is shown with the message. Files over
+group- or world-writable; on Windows owned by SYSTEM or Administrators,
+not links or junctions, and not changeable by anyone else (the agent sets
+this when it starts). The reason is shown with the message. Files over
 1 MiB are refused. See [Menu bar and notification area](agent.md#menu-bar-and-notification-area).
 
 ## Console sign-in

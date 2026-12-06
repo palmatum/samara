@@ -21,7 +21,7 @@ mod app;
 pub const POLL_SECS: u64 = 5;
 
 /// The account the agent service runs as: root (unused on Windows, where
-/// the owner check is still a B6 release blocker).
+/// the files must be SYSTEM's, Administrators' or TrustedInstaller's).
 const SERVICE_UID: u32 = 0;
 
 /// Current view, from the agent's status files. Files not demonstrably

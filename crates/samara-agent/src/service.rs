@@ -28,6 +28,9 @@ const MAX_BATCH: usize = 1_000;
 const QUEUE_CAPACITY: usize = 10_000;
 
 pub async fn run(store: Store) -> Result<()> {
+    // Before anything in it is read: refuses a directory someone else
+    // made, and on Windows puts the owner and DACL right (B6).
+    store.ensure_dir()?;
     let enrollment = store
         .enrollment()?
         .context("agent is not enrolled; run `samara-agent enroll <url>` first")?;
