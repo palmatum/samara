@@ -14,12 +14,13 @@
 //! alerts (docs/dlp.md).
 
 pub mod cloud;
+pub mod mail;
 pub mod print;
 pub mod volumes;
 pub mod watch;
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path};
 
 use samara_dlp::{CustomDetector, Engine};
@@ -32,6 +33,7 @@ pub const MAX_READ: u64 = 64 << 20;
 pub const USB: &str = "usb";
 pub const CLOUD_SYNC: &str = "cloud_sync";
 pub const PRINT: &str = "print";
+pub const EMAIL: &str = "email";
 
 /// The organization's DLP policy, ready to scan with.
 #[derive(Debug, Default)]
@@ -162,7 +164,47 @@ pub fn scan_open(
 ) -> Result<Vec<DlpViolation>, Skip> {
     let bytes = read_at_most(file, size)?;
     let cut = size > bytes.len() as u64;
-    let text = samara_dlp::extract::text(&bytes, samara_dlp::extract::Limits::default());
+    Ok(scan_bytes(scanner, &bytes, cut, size, path, channel))
+}
+
+/// Scan what was appended to a mailbox of `size` bytes, named `path`:
+/// from `from`, or (when it is first seen) its last message. Up to
+/// [`MAX_READ`] bytes; a finding's size is the bytes appended.
+pub fn scan_appended(
+    scanner: &Scanner,
+    mut file: File,
+    size: u64,
+    from: Option<u64>,
+    path: &Path,
+    channel: &str,
+) -> Result<Vec<DlpViolation>, Skip> {
+    let start = from
+        .unwrap_or_else(|| size.saturating_sub(MAX_READ))
+        .min(size);
+    file.seek(SeekFrom::Start(start))
+        .map_err(|_| Skip::Unreadable)?;
+    let mut bytes = read_at_most(file, size - start)?;
+    let mut cut = size - start > bytes.len() as u64;
+    if from.is_none() {
+        let at = mail::last_message(&bytes);
+        cut |= at == 0 && start > 0;
+        bytes.drain(..at);
+    }
+    let appended = bytes.len() as u64;
+    Ok(scan_bytes(scanner, &bytes, cut, appended, path, channel))
+}
+
+/// Scan `bytes` read from `path` (`cut` if there was more), a file of
+/// `size` bytes.
+fn scan_bytes(
+    scanner: &Scanner,
+    bytes: &[u8],
+    cut: bool,
+    size: u64,
+    path: &Path,
+    channel: &str,
+) -> Vec<DlpViolation> {
+    let text = samara_dlp::extract::text(bytes, samara_dlp::extract::Limits::default());
     let mut found = scanner.evaluate(channel, &text.text);
     for v in &mut found {
         v.resource = path.display().to_string();
@@ -170,7 +212,7 @@ pub fn scan_open(
         v.truncated = cut || text.truncated;
         v.skipped = text.skipped;
     }
-    Ok(found)
+    found
 }
 
 /// Up to [`MAX_READ`] bytes of `file`, expected to hold `size`.

@@ -56,7 +56,7 @@ isolated from each other. See [Architecture](architecture.md).
 | Process monitoring | Every process start, from ETW on Windows and Endpoint Security (`eslogger`) on macOS, in user mode, with polling as the fallback | [Agent](agent.md#platform-sensors) |
 | Detection rules | Built-in rules for common ransomware and intrusion commands, plus your own rules on processes and sign-ins | [Alerts](alerts.md) |
 | Sign-ins | Sign-ins, sign-outs, locks, failures and `sudo`/`su` on both platforms, with an alert on repeated failures | [Sign-ins](sign-ins.md) |
-| DLP (audit) | Content inspection for PHI/PII, financial data, secrets and your own patterns, in files written to USB drives and cloud-sync folders, in browser uploads and pastes, and in print jobs. Findings keep only masked samples | [DLP](dlp.md) |
+| DLP (audit) | Content inspection for PHI/PII, financial data, secrets and your own patterns, in files written to USB drives and cloud-sync folders, in browser uploads and pastes, in print jobs, and in mail sent from Apple Mail and Thunderbird. Findings keep only masked samples | [DLP](dlp.md) |
 | Browser | URL rules (always, or only while the device isn't compliant), a block page that says why, and a force-installed extension in Chrome and Edge | [Browser](browser.md) |
 | Notifications | Signed JSON webhooks, Slack and Splunk HEC | [Alerts](alerts.md#notifications) |
 | Admin access | Single sign-on with OpenID Connect, four roles, optionally per organization; static admin tokens for break-glass and automation; a hash-chained audit log of every admin change | [Installation](install.md#5-sign-in-for-people-oidc) |
@@ -79,7 +79,7 @@ spots* section. The main ones:
   and knowing which program wrote a file, need a Windows driver and Apple
   entitlements that aren't in place yet.
 - **DLP sees only data on its way out,** through the channels above.
-  There's no discovery of data at rest, no email channel yet, no OCR, and
+  There's no discovery of data at rest, no Outlook or webmail, no OCR, and
   some formats are read only as raw bytes ([DLP blind spots](dlp.md#blind-spots)).
 - **No alert for devices that go silent,** and no email notifications yet
   ([coverage gaps](roadmap.md#coverage-gaps)).

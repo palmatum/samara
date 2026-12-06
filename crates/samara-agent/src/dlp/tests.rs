@@ -508,6 +508,7 @@ async fn files_saved_to_a_sync_folder_are_reported_as_cloud_sync() {
         channel: CLOUD_SYNC,
         quiet: super::watch::QUIET,
         spool: Spool::None,
+        mail: super::mail::Mail::None,
     }]);
     let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1079,4 +1080,177 @@ async fn a_job_printed_through_the_windows_spooler_is_reported() {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".SPL"))
         .collect();
     eprintln!("spool files left: {}", left.len());
+}
+
+/// Sent mail: Apple Mail's messages scanned once each, Thunderbird's
+/// mailboxes for what's appended (when first seen, the last message), and
+/// each finding the home's owner's.
+#[tokio::test(flavor = "multi_thread")]
+async fn sent_mail_is_reported_as_email_once_per_message() {
+    use super::mail::Mail;
+    let homes = canon(&tmp("mailhomes"));
+    let apple = homes.join("alice/Library/Mail/V10/acct/Sent Messages.mbox");
+    let tb = homes.join("bob/Library/Thunderbird/Profiles/p.default/Mail/Local Folders");
+    let messages = apple.join("U/Data/Messages");
+    std::fs::create_dir_all(&messages).unwrap();
+    std::fs::create_dir_all(&tb).unwrap();
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[EMAIL], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let root = |path: &Path, mail| Root {
+        anchor: homes.clone(),
+        quiet: Duration::from_secs(1),
+        mail,
+        ..Root::at(path.to_path_buf(), EMAIL)
+    };
+    let (fixed, _) = Fixed::new(vec![
+        root(&apple, Mail::Apple),
+        root(&tb, Mail::Thunderbird),
+    ]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    let msg = |subject: &str, body: &str| {
+        format!("From: a@example.com\nTo: b@example.com\nSubject: {subject}\n\n{body}\n")
+    };
+    // Apple Mail: a message, scanned once even when Mail rewrites its end.
+    let emlx = messages.join("12.emlx");
+    let body = msg("Payroll", &two);
+    std::fs::write(&emlx, format!("{}\n{body}<?xml?><plist/>", body.len())).unwrap();
+    // Mail's own files aren't messages.
+    std::fs::write(apple.join("U/Info.plist"), &two).unwrap();
+    let v = next_finding(&mut rx, Duration::from_secs(10))
+        .await
+        .expect("a finding for the sent message");
+    assert_eq!(v.channel, "email");
+    assert_eq!(v.process.unwrap().user, "alice");
+    assert!(v.resource.ends_with("12.emlx"), "{}", v.resource);
+    std::fs::write(
+        &emlx,
+        format!("{}\n{body}<?xml?><plist>flags</plist>", body.len()),
+    )
+    .unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(4))
+            .await
+            .is_none()
+    );
+    // Thunderbird: a mailbox first seen: only its last message.
+    let sent = tb.join("Sent");
+    let old = format!(
+        "From - Mon\n{}From - Tue\n{}",
+        msg("Old", &two),
+        msg("Clean", "hi")
+    );
+    std::fs::write(&sent, &old).unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(4))
+            .await
+            .is_none()
+    );
+    // Then what's appended, each time.
+    // An attachment, base64 as clients send them.
+    let third = format!(
+        "From - Wed\n{}--b\nContent-Type: text/plain\nContent-Transfer-Encoding: base64\n\n{}\n--b--\n",
+        msg("Payroll", "").replace(
+            "\n\n",
+            "\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n"
+        ),
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, two.as_bytes())
+    );
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&sent)
+        .unwrap();
+    std::io::Write::write_all(&mut f, third.as_bytes()).unwrap();
+    drop(f);
+    let v = next_finding(&mut rx, Duration::from_secs(10))
+        .await
+        .expect("a finding for the appended message");
+    assert_eq!(v.process.unwrap().user, "bob");
+    assert_eq!(v.size, third.len() as u64);
+    assert!(v.resource.ends_with("Sent"), "{}", v.resource);
+    let fourth = format!("From - Thu\n{}", msg("Clean", "nothing"));
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&sent)
+        .unwrap();
+    std::io::Write::write_all(&mut f, fourth.as_bytes()).unwrap();
+    drop(f);
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(4))
+            .await
+            .is_none()
+    );
+    // Changed in place (flags), or compacted: nothing new.
+    let all = std::fs::read(&sent).unwrap();
+    let mut flagged = all.clone();
+    flagged[0] = b'F';
+    std::fs::write(&sent, &flagged).unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(4))
+            .await
+            .is_none()
+    );
+    std::fs::write(&sent, &all[old.len()..]).unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(4))
+            .await
+            .is_none()
+    );
+    // Appended after compacting: found.
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&sent)
+        .unwrap();
+    std::io::Write::write_all(&mut f, third.as_bytes()).unwrap();
+    drop(f);
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(10))
+            .await
+            .is_some()
+    );
+    // The folder's other files aren't sent mail.
+    std::fs::write(tb.join("Inbox"), format!("From - x\n{}", msg("In", &two))).unwrap();
+    std::fs::write(tb.join("Sent.msf"), &two).unwrap();
+    assert!(
+        next_finding(&mut rx, Duration::from_secs(4))
+            .await
+            .is_none()
+    );
+    task.abort();
+    std::fs::remove_dir_all(&homes).unwrap();
+}
+
+/// A mailbox read from where its last scan ended: an offset past its end
+/// (it shrank) reads nothing, and none reads its last message.
+#[test]
+fn a_mailbox_is_read_from_where_it_was_left() {
+    let dir = tmp("appended");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Sent");
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    let old = format!("From - Mon\nSubject: old\n\n{two}\n");
+    let new = "From - Tue\nSubject: new\n\nnothing\n";
+    std::fs::write(&path, format!("{old}{new}")).unwrap();
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[EMAIL], 2)],
+        ..Default::default()
+    };
+    let scanner = Scanner::new(&policy);
+    let size = (old.len() + new.len()) as u64;
+    let scan = |from| {
+        let file = std::fs::File::open(&path).unwrap();
+        scan_appended(&scanner, file, size, from, &path, EMAIL).unwrap()
+    };
+    assert!(scan(None).is_empty());
+    assert!(scan(Some(old.len() as u64)).is_empty());
+    assert!(scan(Some(size + 100)).is_empty());
+    let all = scan(Some(0));
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].size, size);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

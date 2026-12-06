@@ -31,6 +31,7 @@ use samara_proto::v1::{Action, DlpViolation, Event, Severity, event};
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
+use super::mail::{Mail, Message};
 use super::print::Spool;
 use super::{Scanner, volumes};
 use crate::collectors::EventSink;
@@ -58,6 +59,9 @@ pub struct Root {
     pub quiet: Duration,
     /// If it is a print spool, which (and so which files are jobs).
     pub spool: Spool,
+    /// If it is a mail client's folder, which (and so which files are
+    /// messages).
+    pub mail: Mail,
 }
 
 impl Root {
@@ -69,6 +73,7 @@ impl Root {
             channel,
             quiet: QUIET,
             spool: Spool::None,
+            mail: Mail::None,
         }
     }
 }
@@ -114,6 +119,44 @@ impl Discover for CloudSync {
                     channel: super::CLOUD_SYNC,
                     quiet: QUIET,
                     spool: Spool::None,
+                    mail: Mail::None,
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+}
+
+/// Mail clients' sent folders in users' homes, as the email channel (see
+/// [`super::mail`]).
+pub struct SentMail {
+    homes: Option<PathBuf>,
+}
+
+impl Default for SentMail {
+    fn default() -> Self {
+        Self {
+            homes: super::cloud::homes(),
+        }
+    }
+}
+
+impl Discover for SentMail {
+    async fn roots(&mut self) -> Vec<Root> {
+        let Some(homes) = self.homes.clone() else {
+            return vec![];
+        };
+        tokio::task::spawn_blocking(move || {
+            super::mail::folders(&homes)
+                .into_iter()
+                .map(|(path, mail)| Root {
+                    path,
+                    anchor: homes.clone(),
+                    channel: super::EMAIL,
+                    quiet: QUIET,
+                    spool: Spool::None,
+                    mail,
                 })
                 .collect()
         })
@@ -174,6 +217,9 @@ impl Discover for Print {
 fn ignored(root: &Root, path: &Path) -> bool {
     if root.spool != Spool::None {
         return root.spool.job_file(&root.path, path).is_none();
+    }
+    if root.mail != Mail::None {
+        return super::mail::message(&root.path, root.mail, path).is_none();
     }
     let root = &root.path;
     let Ok(rel) = path.strip_prefix(root) else {
@@ -540,6 +586,8 @@ async fn scan(
     mut jobs: mpsc::Receiver<Job>,
 ) {
     let mut seen: HashMap<PathBuf, (u64, Option<SystemTime>)> = HashMap::new();
+    // Mailboxes, and how much of each has been scanned.
+    let mut tails: HashMap<PathBuf, u64> = HashMap::new();
     while let Some(Job { root, path, held }) = jobs.recv().await {
         let channel = root.channel;
         let p = path.clone();
@@ -576,18 +624,57 @@ async fn scan(
         let Ok(Ok((file, size, modified))) = opened else {
             continue;
         };
-        let key = (size, modified);
-        if seen.get(&path) == Some(&key) {
-            continue;
+        let message = super::mail::message(&job_root.path, job_root.mail, &path);
+        // A message file is written once: scanned once, whatever is
+        // changed later (Apple Mail rewrites flags at a file's end). A
+        // mailbox: what was appended since it was last scanned; nothing if
+        // it shrank (compacted) or only changed in place (flags).
+        let mut from = None;
+        if message == Some(Message::Appended) {
+            match tails.get(&path).copied() {
+                Some(done) if size <= done => {
+                    tails.insert(path.clone(), size);
+                    continue;
+                }
+                done => from = done,
+            }
+            if tails.len() >= MAX_SEEN {
+                tails.clear();
+            }
+            tails.insert(path.clone(), size);
+        } else {
+            let key = if message == Some(Message::Whole) {
+                (0, None)
+            } else {
+                (size, modified)
+            };
+            if seen.get(&path) == Some(&key) {
+                continue;
+            }
+            if seen.len() >= MAX_SEEN {
+                seen.clear();
+            }
+            seen.insert(path.clone(), key);
         }
-        if seen.len() >= MAX_SEEN {
-            seen.clear();
-        }
-        seen.insert(path.clone(), key);
         let current = scanner.borrow().clone();
         let root = job_root;
         let found = tokio::task::spawn_blocking(move || {
-            let mut found = super::scan_open(&current, file, size, &path, channel)?;
+            let mut found = if message == Some(Message::Appended) {
+                super::scan_appended(&current, file, size, from, &path, channel)?
+            } else {
+                super::scan_open(&current, file, size, &path, channel)?
+            };
+            // Sent mail is the home's owner's.
+            if message.is_some()
+                && let Some(user) = super::mail::owner(&root.anchor, &path)
+            {
+                for v in &mut found {
+                    v.process = Some(samara_proto::v1::ProcessInfo {
+                        user: user.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
             // A print job is named from its details, not its spool file:
             // from the file held, or opened now.
             if !found.is_empty()

@@ -216,7 +216,8 @@ macOS 13 or later.
    System Settings → Privacy & Security → Full Disk Access. Without it,
    the Endpoint Security sensor (`eslogger`) can't run: the agent falls
    back to polling for processes, which misses short-lived ones, and
-   records no sign-ins.
+   records no sign-ins, and DLP can't read cloud-sync folders or Apple
+   Mail's sent mail.
 3. Enroll, keeping the token out of the process list:
 
     ```sh

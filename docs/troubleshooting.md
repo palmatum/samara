@@ -124,7 +124,9 @@ group- or world-writable. The reason is shown with the message. Files over
 - Only what is written while the agent watches is scanned, not files
   already on a drive or in a folder.
 - Google Drive on Windows (its own drive letter), sync folders outside the
-  home directory, and other browsers aren't covered.
+  home directory, and other browsers aren't covered. Nor is mail sent from
+  Outlook or webmail, or a sent folder with another name, and on macOS
+  Apple Mail's sent mail is read only with Full Disk Access.
 - Encrypted files and some formats can't be read.
 
 The full list is in [DLP blind spots](dlp.md#blind-spots). To test a rule

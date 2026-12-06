@@ -42,19 +42,24 @@ const NOT_PEOPLE: &[&str] = &[
 
 /// The cloud-sync folders in the homes under `homes`.
 pub fn folders(homes: &Path) -> Vec<PathBuf> {
-    let mut out = vec![];
-    for home in dirs_in(homes) {
-        let name = home
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        if name.starts_with('.') || NOT_PEOPLE.iter().any(|n| name.eq_ignore_ascii_case(n)) {
-            continue;
-        }
-        out.extend(in_home(&home));
-    }
+    let mut out: Vec<PathBuf> = people(homes).iter().flat_map(|h| in_home(h)).collect();
     out.sort();
     out
+}
+
+/// The homes under `homes` that are people's: not hidden, not shared,
+/// not links.
+pub(super) fn people(homes: &Path) -> Vec<PathBuf> {
+    dirs_in(homes)
+        .into_iter()
+        .filter(|home| {
+            let name = home
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            !name.starts_with('.') && !NOT_PEOPLE.iter().any(|n| name.eq_ignore_ascii_case(n))
+        })
+        .collect()
 }
 
 #[cfg(not(windows))]
@@ -96,14 +101,14 @@ fn in_home(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether `p` is a directory itself, not a link to one.
-#[cfg(not(windows))]
-fn is_dir(p: &Path) -> bool {
+/// Whether `p` is a directory itself, not a link to one (nor, on
+/// Windows, a junction).
+pub(super) fn is_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
 /// The directories directly in `p`, links left out.
-fn dirs_in(p: &Path) -> Vec<PathBuf> {
+pub(super) fn dirs_in(p: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(p) else {
         return vec![];
     };

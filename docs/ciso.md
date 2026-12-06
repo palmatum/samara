@@ -100,8 +100,8 @@ the database.
   agent. Gate sensitive applications at the identity provider as well.
 - **Observe, not prevent.** Nothing is blocked except browser URLs.
   Samara tells you about data leaving; it doesn't stop it yet.
-- **Coverage.** No kernel-level sensors, no email channel, no alert for
-  silent devices, no macOS antivirus check. See the
+- **Coverage.** No kernel-level sensors, no Outlook or webmail (sent mail is
+  seen only from Apple Mail and Thunderbird), no alert for silent devices, no macOS antivirus check. See the
   [coverage gaps](roadmap.md#coverage-gaps) and the blind spots in
   [DLP](dlp.md#blind-spots), [posture](posture.md#known-limitations),
   [sign-ins](sign-ins.md#limits) and [baselines](baselines.md#blind-spots-and-gaps).

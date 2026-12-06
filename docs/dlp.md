@@ -5,7 +5,7 @@ agent hands it a file's bytes and gets back one finding per classifier
 that matched. This page covers what it finds, what it reports, the
 policy that says what to look for, and how findings are kept on the
 server, and how the agent watches the channels data leaves by: removable
-drives, cloud-sync folders, the browser and printing now, then email.
+drives, cloud-sync folders, the browser, printing and sent mail.
 
 Try it on a file with the agent's developer command:
 
@@ -370,6 +370,41 @@ is. The job's details are in the shadow file beside it (`<n>.SHD`).
 - Users can create files in the spool folder. A spool file with a second
   name (a link to another file) isn't read.
 
+## Sent mail
+
+Channel `email`: what people send, from the copy their mail client keeps
+in its sent folder. The agent watches those folders in every person's
+home (as for cloud-sync folders, above) while a rule covers `email`:
+
+- **Apple Mail (macOS):** each account's sent mailbox under
+  `~/Library/Mail/V<n>` (`Sent Messages.mbox`, or nested, as Gmail's
+  `[Gmail].mbox/Sent Mail.mbox`). Each message is its own `.emlx` file,
+  and attachments Mail keeps apart are files under `Attachments`. Each is
+  scanned once, when written: Mail rewrites a message's flags at its end
+  later, which isn't a new message.
+- **Thunderbird (macOS and Windows):** each account's sent folder in a
+  profile (`~/Library/Thunderbird/Profiles`, `%APPDATA%\Thunderbird\Profiles`).
+  That is a mailbox file messages are appended to, and only what was
+  appended since the last scan is scanned. A mailbox changed in place
+  (flags) or made smaller (compacted) has nothing new. When the agent
+  first sees a mailbox (after it starts, or the folder appears), it scans
+  only the last message, not the mailbox's history. A maildir profile
+  keeps one file per message, each scanned once.
+- Sent folders are found by name: `Sent`, `Sent Messages`, `Sent Items`
+  or `Sent Mail`, in any case. Links are never followed.
+- Messages are read as on every channel (see [Documents](#documents)):
+  each base64 or quoted-printable part decoded, attachments as files.
+- The finding names the mailbox or message file, and the home's owner as
+  the user: the home folder's name, which on Windows can differ from the
+  account's (`alice.CORP`). Its size is what was scanned: for a mailbox, what was
+  appended.
+- **macOS privacy (TCC):** `~/Library/Mail` is protected, like cloud
+  folders. Without Full Disk Access, granted by an MDM privacy profile,
+  Apple Mail's messages are unreadable and nothing is reported.
+
+A copy in a sent folder is evidence that a message was sent, not proof:
+the user can write those files, and can send without keeping a copy.
+
 ## Blind spots
 
 - **Removable drives:**
@@ -410,6 +445,17 @@ is. The job's details are in the shadow file beside it (`<n>.SHD`).
     scanned as such.
   - A user can send the agent content that never went near a browser, a
     false finding in their own name.
+- **Sent mail:**
+  - Outlook keeps mail in a store of its own (`.pst`, `.ost`), and
+    webmail stays on the server: neither is seen. Outlook needs an add-in.
+  - A sent folder with another name (renamed, or in another language,
+    as `Gesendet`) isn't watched.
+  - A client set not to keep sent copies, or an IMAP account whose copies
+    are only on the server, leaves nothing to scan.
+  - After the agent restarts, a Thunderbird mailbox's last message is
+    scanned again and may be reported twice. Messages appended while the
+    agent wasn't running, before the last one, aren't scanned.
+  - Messages over 64 MiB are scanned in part (`truncated`).
 - **Printing:**
   - If CUPS is set not to keep job files (`PreserveJobFiles No`), a job
     that finishes printing within 40 seconds is deleted before it is
