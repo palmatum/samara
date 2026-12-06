@@ -191,10 +191,17 @@ Before scanning, `extract::text` turns a file into text:
   can look like card numbers).
 - **Windows metafiles and print spool files** (EMF, and the EMF spool
   files the Windows spooler keeps of a job): the text each page draws as
-  characters, a page at a time, with words and lines told apart by where
-  each run is drawn. Then the runs of text in everything else (other
-  records, and what lies between pages), so text can't hide in a file
-  made to look like one. XPS jobs are zips, read as above, pages included.
+  characters (EMF+ text included), a page at a time, with words and lines
+  told apart by where each run is drawn. Text drawn as glyph indices (as
+  browsers and DirectWrite programs print) is read through the font it is
+  drawn in when the job carries that font: the spooler embeds the fonts
+  the printer may not have (downloaded and private fonts, as subsets),
+  and their character maps say which character each glyph is. A page
+  with glyphs that can't be read that way counts as a skipped part (see
+  [Blind spots](#blind-spots)). Then the runs of text in everything else
+  (other records, and what lies between pages), so text can't hide in a
+  file made to look like one. XPS jobs are zips, read as above, pages
+  included.
 - **Email messages** (`.eml`, Apple Mail's `.emlx`, mailboxes): the
   message as it is, then each base64 or quoted-printable part decoded and
   read like a file of its own, so an attachment's text is read (a PDF or
@@ -234,6 +241,12 @@ Files are untrusted, so extraction is bounded:
   (reading a stream, looking through a dictionary, a CMap range or a run
   of glyph widths) is at most about four million steps per file, while
   page resources are looked through once and kept.
+- fonts embedded in an EMF spool file are read only for their character
+  maps (and names, to tell which font a page draws in): at most 64 fonts,
+  mapping at most 262,144 glyphs between them, and about four million
+  steps for all of a file's fonts; a font past a limit isn't read (the
+  file is marked cut short), and a font that lies about its tables gives
+  up what it has.
 - message parts decode within the same limits as archive entries, and a
   message in a message counts as an archive level. A message is read in
   one pass, following its structure as mail clients do (attached messages
@@ -479,9 +492,12 @@ the user can write those files, and can send without keeping a copy.
     folder can hold up the agent's open of it (an oplock): while 8 do,
     jobs are opened only when quiet, and may be gone by then; and, as on
     any channel, the scanning waits on such a file once it is due.
-  - Windows: text a driver draws as glyph indices (some PostScript
-    drivers, and browsers) isn't read from EMF, and a printer's own
-    language (PCL, PostScript) is scanned as raw bytes.
+  - Windows: text drawn as glyph indices (browsers, DirectWrite
+    programs, some drivers) is read only in fonts the job embeds. Fonts
+    installed on the device usually aren't embedded, so such a page
+    counts as a skipped part ("part(s) unreadable" in the finding) and
+    its text isn't seen. A printer's own language (PCL, PostScript) is
+    scanned as raw bytes.
 
 - Images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and other
   archive formats (7z, rar, tar, gzip) are scanned as raw bytes. Their
@@ -497,9 +513,19 @@ the user can write those files, and can send without keeping a copy.
   encrypted messages aren't decoded. Text in a header's encoded words is
   read as its bytes, whatever the character set (UTF-8 and ASCII read
   right).
-- EMF: text drawn as glyph indices (as browsers print), in EMF+ records
-  or as outlines isn't read. Single-byte text is read as Latin-1, whatever
-  the code page.
+- EMF: text drawn as glyph indices is read only through a font the file
+  embeds (as the spooler embeds downloaded and private fonts), and only
+  the glyphs its character map reaches: ligatures and alternate forms
+  read as U+FFFD. Glyphs in a font the file doesn't carry (fonts
+  installed on the device, which a spool file only names) can't be told
+  apart without that font: each page with glyphs that couldn't be read
+  counts as skipped, so a policy can treat it as unscannable. Which
+  embedded font a page draws in is told by the id the spooler gives it,
+  or by name and style; when two embedded fonts fit equally, neither is
+  guessed. A font controls how its glyphs look, so a font made to draw
+  one character as another can mislead the scan, as it can a reader of a
+  PDF. Text drawn as outlines isn't read. Single-byte text is read as
+  Latin-1, whatever the code page.
 - Password-protected Office files and encrypted zip entries can't be read.
   They are counted as skipped, so a policy can treat them as unscannable.
 - A value split by formatting inside a Word run is joined. A value split
