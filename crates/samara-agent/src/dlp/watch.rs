@@ -485,10 +485,13 @@ struct Job {
 
 /// A spool file opened when first written, and its shadow file (the job's
 /// details) once there: read when the job is scanned, as they are then,
-/// even if the spooler has deleted them.
+/// even if the spooler has deleted them. And what the spooler said of the
+/// job while the file was being held, for when the shadow file can't be
+/// read (the spooler often keeps it locked until it deletes it).
 struct Held {
     file: std::fs::File,
     shadow: Option<std::fs::File>,
+    spooler: Option<super::print::Job>,
 }
 
 /// Whether `a` names `b`, but for the case of its file name (Windows
@@ -527,6 +530,7 @@ const MAX_HOLDING: usize = 8;
 
 /// Open a spool file as soon as it is written (see [`Held`]).
 fn hold(root: &Root, path: &Path) -> Option<Held> {
+    let seen = SystemTime::now();
     let place = super::Place {
         anchor: &root.anchor,
         root: &root.path,
@@ -535,12 +539,19 @@ fn hold(root: &Root, path: &Path) -> Option<Held> {
     if !super::print::single_name(&file) {
         return None;
     }
+    // Asked first, while the job is still there: a fast one is gone in
+    // less than a tenth of a second.
+    let spooler = super::print::ask_spooler(&root.path, path, &file, seen);
     let shadow = root
         .spool
         .job_file(&root.path, path)
         .and_then(|d| super::open_inside(place, &d).ok())
         .map(|(f, _)| f);
-    Some(Held { file, shadow })
+    Some(Held {
+        file,
+        shadow,
+        spooler,
+    })
 }
 
 /// Reports of the files written to watched folders and not scanned since
@@ -595,9 +606,13 @@ async fn scan(
         // since it was written (opened the same way); what's opened is
         // what's checked and scanned.
         let job_root = root.clone();
-        let (held_file, held_shadow) = match held {
-            Some(Held { file, shadow }) => (Some(file), shadow),
-            None => (None, None),
+        let (held_file, held_shadow, held_spooler) = match held {
+            Some(Held {
+                file,
+                shadow,
+                spooler,
+            }) => (Some(file), shadow, spooler),
+            None => (None, None, None),
         };
         let opened = tokio::task::spawn_blocking(move || {
             let (file, size) = match held_file {
@@ -676,7 +691,8 @@ async fn scan(
                 }
             }
             // A print job is named from its details, not its spool file:
-            // from the file held, or opened now.
+            // from the shadow file held, what the spooler said while the
+            // job was held, or the shadow file opened now.
             if !found.is_empty()
                 && let Some(details) = root.spool.job_file(&root.path, &path)
             {
@@ -686,6 +702,7 @@ async fn scan(
                 };
                 let job = held_shadow
                     .and_then(|f| root.spool.job_from(&f))
+                    .or(held_spooler)
                     .or_else(|| root.spool.job(place, &details))
                     .unwrap_or_default();
                 for v in &mut found {

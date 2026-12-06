@@ -822,6 +822,137 @@ async fn a_shadow_written_while_its_job_is_being_held_still_names_it() {
     std::fs::remove_dir_all(&spool).unwrap();
 }
 
+/// A job whose shadow file can't be read (the spooler keeps it locked for
+/// a fast job's whole life) is named by what the spooler said while it was
+/// held, if exactly one job can be the file; a readable shadow file still
+/// comes first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_windows_job_with_no_shadow_is_named_by_the_spooler() {
+    use super::print::tests::{SPOOLER, listed, shadow};
+    use super::print::{Listing, SpoolerJob};
+    let spool = canon(&tmp("winspool-api"));
+    let set = |jobs: Vec<SpoolerJob>| {
+        let mut s = SPOOLER.lock().unwrap();
+        s.retain(|(r, ..)| r != &spool);
+        s.push((
+            spool.clone(),
+            Listing {
+                jobs,
+                complete: true,
+            },
+            Duration::ZERO,
+        ));
+    };
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let (fixed, _) = Fixed::new(vec![Root {
+        spool: Spool::Windows,
+        ..Root::at(spool.clone(), PRINT)
+    }]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    // Printed and deleted at once, from the pool, with no shadow file to
+    // read: the one job being spooled is its.
+    let print = |name: &str| {
+        std::fs::write(spool.join(name), &two).unwrap();
+        let p = spool.join(name);
+        async move {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            std::fs::remove_file(p).unwrap();
+        }
+    };
+    let mut next = async |what: &str| {
+        let v = next_finding(&mut rx, Duration::from_secs(20))
+            .await
+            .unwrap_or_else(|| panic!("a finding for {what}"));
+        (v.resource, v.process.unwrap_or_default().user)
+    };
+    set(vec![
+        listed(41, "Other printed earlier", 999, false),
+        listed(42, "Microsoft Word - Payroll.docx", 0, true),
+    ]);
+    print("FP00001.SPL").await;
+    assert_eq!(
+        next("a pooled job").await,
+        (
+            "\"Microsoft Word - Payroll.docx\" printed to Office".into(),
+            "alice".into()
+        )
+    );
+    // Not from the pool: the job its number is.
+    print("00041.SPL").await;
+    assert_eq!(
+        next("a job by number").await.0,
+        "\"Other printed earlier\" printed to Office"
+    );
+    // Two jobs being spooled at once: either could be the file, so it
+    // isn't named.
+    set(vec![
+        listed(43, "Mine", 0, true),
+        listed(44, "Theirs", 0, true),
+    ]);
+    print("FP00002.SPL").await;
+    assert_eq!(
+        next("an ambiguous job").await.0,
+        "a job printed to a printer"
+    );
+    // A shadow file that can be read names the job.
+    set(vec![listed(45, "The spooler's word", 0, true)]);
+    std::fs::write(spool.join("FP00003.SHD"), shadow("bob", "Shadow", "Office")).unwrap();
+    print("FP00003.SPL").await;
+    assert_eq!(
+        next("a job with a shadow").await,
+        ("\"Shadow\" printed to Office".into(), "bob".into())
+    );
+    task.abort();
+    SPOOLER.lock().unwrap().retain(|(r, ..)| r != &spool);
+    std::fs::remove_dir_all(&spool).unwrap();
+}
+
+/// A spooler slow to answer holds up the job's hold for a time only: it is
+/// still held, so scanned though deleted before it is quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spooler_slow_to_answer_does_not_lose_the_job() {
+    use super::print::Listing;
+    use super::print::tests::{SPOOLER, listed};
+    let spool = canon(&tmp("winspool-slow"));
+    SPOOLER.lock().unwrap().push((
+        spool.clone(),
+        Listing {
+            jobs: vec![listed(1, "Too late", 0, true)],
+            complete: true,
+        },
+        Duration::from_secs(4),
+    ));
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let (fixed, _) = Fixed::new(vec![Root {
+        spool: Spool::Windows,
+        ..Root::at(spool.clone(), PRINT)
+    }]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    std::fs::write(spool.join("FP00001.SPL"), format!("{}\n{}", ssn(1), ssn(2))).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::remove_file(spool.join("FP00001.SPL")).unwrap();
+    let v = next_finding(&mut rx, Duration::from_secs(20))
+        .await
+        .expect("a finding for the job, though the spooler was slow");
+    assert_eq!(v.resource, "a job printed to a printer");
+    task.abort();
+    SPOOLER.lock().unwrap().retain(|(r, ..)| r != &spool);
+    std::fs::remove_dir_all(&spool).unwrap();
+}
+
 /// Spool files written while too many files already wait aren't held open
 /// either: held for nothing, they'd fill the files held for good, and no
 /// job would be held again.
@@ -1060,18 +1191,17 @@ async fn a_job_printed_through_the_windows_spooler_is_reported() {
     task.abort();
     assert_eq!(v.channel, "print");
     assert_eq!(rules_of(std::slice::from_ref(&v)), ["ssn"]);
-    // Named from its shadow file when that could be read: the spooler
-    // often keeps it locked until it deletes it (docs/dlp.md, blind
-    // spots), and then the job goes unnamed.
-    if v.resource != "a job printed to a printer" {
-        assert!(
-            v.resource.ends_with(&format!("printed to {PRINTER}")),
-            "{}",
-            v.resource
-        );
-        assert!(v.resource.starts_with('"'), "{}", v.resource);
-        assert!(!v.process.unwrap().user.is_empty());
-    }
+    // Named by its title (PowerShell's print document's), the printer and
+    // the user: from its shadow file, or (as the spooler keeps that locked
+    // for a job that prints fast) from the spooler, asked while the job
+    // was held.
+    assert_eq!(
+        v.resource,
+        format!("\"document\" printed to {PRINTER}"),
+        "the job's real title; the spooler was asked: {:#?}",
+        super::print::tests::ASKED.lock().unwrap()
+    );
+    assert!(!v.process.unwrap().user.is_empty());
     // It printed, and the spooler deleted it: what was scanned was held.
     assert!(out.exists());
     let left: Vec<_> = std::fs::read_dir(super::print::windows_spool())
