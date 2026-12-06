@@ -426,7 +426,10 @@ async fn a_file_whose_open_is_held_up_holds_up_no_other() {
     };
     let stuck = |name: &str| {
         let p = root.join(name);
-        STUCK.lock().unwrap().push(p.clone());
+        STUCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(p.clone());
         std::fs::write(&p, &two).unwrap();
     };
 
@@ -463,7 +466,7 @@ async fn a_file_whose_open_is_held_up_holds_up_no_other() {
     );
 
     // They let go: files are scanned again.
-    STUCK.lock().unwrap().clear();
+    STUCK.lock().unwrap_or_else(|e| e.into_inner()).clear();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(STUCK_NOW.load(Ordering::SeqCst), 0);
     std::fs::write(root.join("after.txt"), &two).unwrap();
@@ -883,8 +886,9 @@ async fn windows_print_jobs_are_held_from_the_first_write_and_named_from_their_s
 async fn a_shadow_written_while_its_job_is_being_held_still_names_it() {
     use super::print::tests::shadow;
     let spool = canon(&tmp("winspool-race"));
-    *super::watch::tests::HOLD_DELAY.lock().unwrap() =
-        Some((spool.clone(), Duration::from_millis(1000)));
+    *super::watch::tests::HOLD_DELAY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((spool.clone(), Duration::from_millis(1000)));
     let (sink, mut rx) = crate::collectors::queue(100);
     let policy = Policy {
         dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
@@ -924,7 +928,7 @@ async fn a_windows_job_with_no_shadow_is_named_by_the_spooler() {
     use super::print::{Listing, SpoolerJob};
     let spool = canon(&tmp("winspool-api"));
     let set = |jobs: Vec<SpoolerJob>| {
-        let mut s = SPOOLER.lock().unwrap();
+        let mut s = SPOOLER.lock().unwrap_or_else(|e| e.into_inner());
         s.retain(|(r, ..)| r != &spool);
         s.push((
             spool.clone(),
@@ -1002,7 +1006,10 @@ async fn a_windows_job_with_no_shadow_is_named_by_the_spooler() {
         ("\"Shadow\" printed to Office".into(), "bob".into())
     );
     task.abort();
-    SPOOLER.lock().unwrap().retain(|(r, ..)| r != &spool);
+    SPOOLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(r, ..)| r != &spool);
     std::fs::remove_dir_all(&spool).unwrap();
 }
 
@@ -1013,7 +1020,7 @@ async fn a_spooler_slow_to_answer_does_not_lose_the_job() {
     use super::print::Listing;
     use super::print::tests::{SPOOLER, listed};
     let spool = canon(&tmp("winspool-slow"));
-    SPOOLER.lock().unwrap().push((
+    SPOOLER.lock().unwrap_or_else(|e| e.into_inner()).push((
         spool.clone(),
         Listing {
             jobs: vec![listed(1, "Too late", 0, true)],
@@ -1041,7 +1048,102 @@ async fn a_spooler_slow_to_answer_does_not_lose_the_job() {
         .expect("a finding for the job, though the spooler was slow");
     assert_eq!(v.resource, "a job printed to a printer");
     task.abort();
-    SPOOLER.lock().unwrap().retain(|(r, ..)| r != &spool);
+    SPOOLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(r, ..)| r != &spool);
+    std::fs::remove_dir_all(&spool).unwrap();
+}
+
+/// A job the spooler doesn't list yet when its spool file is first
+/// written (it lists one a moment after creating its file) is asked about
+/// again while it is held, and named; a job it never lists is asked about
+/// `MAX_ASKS` times at most; and asking again keeps the rules of the
+/// first question (a job submitted long before isn't the file's).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_the_spooler_lists_late_is_still_named_by_it() {
+    use super::print::tests::{QUESTIONS, SPOOLER, listed, questions};
+    use super::print::{Listing, SpoolerJob};
+    use super::watch::MAX_ASKS;
+    let spool = canon(&tmp("winspool-late"));
+    // The spooler lists `jobs`, but not for the first `unlisted` questions.
+    let set = |jobs: Vec<SpoolerJob>, unlisted: usize| {
+        let mut s = SPOOLER.lock().unwrap_or_else(|e| e.into_inner());
+        s.retain(|(r, ..)| r != &spool);
+        s.push((
+            spool.clone(),
+            Listing {
+                jobs,
+                complete: true,
+            },
+            Duration::ZERO,
+        ));
+        let mut q = QUESTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|(r, ..)| r != &spool);
+        q.push((spool.clone(), unlisted, 0));
+    };
+    let (sink, mut rx) = crate::collectors::queue(100);
+    let policy = Policy {
+        dlp_rules: vec![rule("ssn", &["us_ssn"], &[PRINT], 2)],
+        ..Default::default()
+    };
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy)));
+    let (fixed, _) = Fixed::new(vec![Root {
+        quiet: Duration::from_secs(4),
+        spool: Spool::Windows,
+        ..Root::at(spool.clone(), PRINT)
+    }]);
+    let task = tokio::spawn(super::watch::run(sink, scanner_rx, fixed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    let mut next = async |what: &str| {
+        next_finding(&mut rx, Duration::from_secs(20))
+            .await
+            .unwrap_or_else(|| panic!("a finding for {what}"))
+            .resource
+    };
+
+    // Not listed when first asked, listed after: named, though printed
+    // and deleted before it is quiet.
+    set(vec![listed(42, "Payroll", 0, true)], 1);
+    std::fs::write(spool.join("FP00001.SPL"), &two).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    std::fs::remove_file(spool.join("FP00001.SPL")).unwrap();
+    assert_eq!(
+        next("a job listed late").await,
+        "\"Payroll\" printed to Office",
+        "the spooler was asked: {:#?}",
+        super::print::tests::asked_in(&spool)
+    );
+    assert!(questions(&spool) >= 2);
+
+    // Never listed: asked about MAX_ASKS times, then not named.
+    set(vec![], usize::MAX);
+    std::fs::write(spool.join("FP00002.SPL"), &two).unwrap();
+    assert_eq!(
+        next("a job never listed").await,
+        "a job printed to a printer"
+    );
+    assert_eq!(questions(&spool) as u32, MAX_ASKS);
+
+    // Listed late, but submitted long before the file was written (a
+    // user's decoy left spooling): asked again, still not the file's.
+    let stale = SpoolerJob {
+        submitted_ms: Some(samara_common::now_ms() as u64 - 60_000),
+        ..listed(43, "Decoy", 0, true)
+    };
+    set(vec![stale], 1);
+    std::fs::write(spool.join("FP00003.SPL"), &two).unwrap();
+    assert_eq!(
+        next("a job with a decoy").await,
+        "a job printed to a printer"
+    );
+    assert!(questions(&spool) >= 2);
+    task.abort();
+    SPOOLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(r, ..)| r != &spool);
     std::fs::remove_dir_all(&spool).unwrap();
 }
 
@@ -1287,11 +1389,12 @@ async fn a_job_printed_through_the_windows_spooler_is_reported() {
     // the user: from its shadow file, or (as the spooler keeps that locked
     // for a job that prints fast) from the spooler, asked while the job
     // was held.
+    // Read before asserting: only this spool's questions.
+    let asked = super::print::tests::asked_in(&super::print::windows_spool());
     assert_eq!(
         v.resource,
         format!("\"document\" printed to {PRINTER}"),
-        "the job's real title; the spooler was asked: {:#?}",
-        super::print::tests::ASKED.lock().unwrap()
+        "the job's real title; the spooler was asked: {asked:#?}"
     );
     assert!(!v.process.unwrap().user.is_empty());
     // It printed, and the spooler deleted it: what was scanned was held.

@@ -392,11 +392,15 @@ is. The job's details are in the shadow file beside it (`<n>.SHD`).
   shared with no reader, until it deletes it. So while a spool file is
   held, the agent also asks the spooler for its jobs (on the local
   printers, at most 64 printers and 64 jobs each), and names the job from
-  that when the shadow file can't be read. `<n>.SPL` is job `n`. A file
+  that when the shadow file can't be read. The spooler may list a job
+  only a moment after creating its spool file, so a job it hasn't named
+  is asked about again while held (when written again, and every half second
+  until it is due), 5 times at most. `<n>.SPL` is job `n`. A file
   from the spooler's pool (`FP<n>.SPL`) doesn't say which job it is, so
   it is named only if exactly one job fits it: submitted in the 30
-  seconds before, and either still being spooled with no more bytes than
-  the file, or spooled with exactly the file's bytes. If two could be
+  seconds before it was first written, and either still being spooled
+  with no more bytes than the file has when asked, or spooled with
+  exactly the file's bytes. If two could be
   (two printing at once), or the spooler lists more jobs than are looked
   at, or doesn't answer within a second, the job isn't named.
 - Users can create files in the spool folder. A spool file with a second
