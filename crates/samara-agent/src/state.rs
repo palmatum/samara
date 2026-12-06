@@ -23,9 +23,10 @@ const BROWSER_FILE: &str = "browser.toml";
 
 /// Platform default data directory (must be writable only by the service).
 ///
-/// Windows: `C:\ProgramData` as the system knows it (the known folder), not
-/// `%ProgramData%`: the tray and the browser host run as the user, who can
-/// set the environment of the programs they start.
+/// Windows: `ProgramData` on the drive Windows runs from, as the system
+/// reports it, not `%ProgramData%` or `%SystemDrive%`: the tray and the
+/// browser host run as the user, who can set the environment of the
+/// programs they start.
 pub fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -260,8 +261,8 @@ impl Store {
     /// service's account, SYSTEM; tests pass their own) besides SYSTEM,
     /// Administrators and TrustedInstaller.
     ///
-    /// The directory's ancestors aren't checked: the known folder's are the
-    /// system's, and a user can't get a directory these accounts own, that
+    /// The directory's ancestors aren't checked: `C:\ProgramData` and `C:\`
+    /// are the system's, and a user can't get a directory these accounts own, that
     /// they can't change, into a path of their own (moving one needs
     /// rights on its parent they don't have). Nor can anyone else add,
     /// replace or rename the files once the directory passes, so reading
@@ -848,17 +849,12 @@ mod windows_tests {
     }
 
     #[test]
-    fn the_data_directory_is_the_known_folder() {
+    fn the_data_directory_is_program_data_on_the_system_drive() {
         let d = default_data_dir();
-        assert!(d.is_absolute(), "{}", d.display());
-        assert!(d.ends_with("Samara"));
-        let known = crate::winfs::program_data().expect("the known folder, on the system drive");
-        assert_eq!(d.parent(), Some(known.as_path()));
-        let drive = crate::winfs::system_drive().unwrap();
-        assert!(
-            known.starts_with(format!("{}:\\", drive as char)),
-            "{}",
-            known.display()
-        );
+        let drive = crate::winfs::system_drive().expect("the system drive") as char;
+        assert_eq!(d, PathBuf::from(format!("{drive}:\\ProgramData\\Samara")));
+        // Where this test's (unchanged) environment says it is.
+        let env = PathBuf::from(std::env::var_os("ProgramData").unwrap());
+        assert_eq!(d.parent(), Some(env.as_path()));
     }
 }

@@ -99,8 +99,7 @@ run, a missing agent, or files the service didn't write all count as not
 compliant, so a "while not compliant" rule blocks.
 
 The host reads only the agent's own directory, whatever its environment
-says (on Windows it asks the system for the ProgramData folder rather than
-reading `%ProgramData%`), and only files owned by the service and not
+says (on Windows, `ProgramData` on the drive Windows runs from), and only files owned by the service and not
 writable by others: on Windows, owned by SYSTEM or Administrators, not
 links or junctions, with a DACL that lets nobody else change them (see
 boundary B6).

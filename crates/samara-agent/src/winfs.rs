@@ -215,42 +215,16 @@ pub fn set(handle: BorrowedHandle<'_>, sddl: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// `C:\ProgramData` as the system knows it (the known folder), not from
-/// `%ProgramData%`, which whoever starts a program can set. `None` if it
-/// can't be had, or isn't an absolute local path.
+/// `C:\ProgramData`, on the drive Windows runs from, not from
+/// `%ProgramData%`, which whoever starts a program can set. Not the known
+/// folder either: in Windows CI, `SHGetKnownFolderPath(FOLDERID_ProgramData)`
+/// followed the caller's environment (`%ProgramData%`, `%ALLUSERSPROFILE%`,
+/// `%SystemDrive%`) to a planted directory, so a user could point it at a
+/// directory, or a volume formatted elsewhere, of their own. Windows doesn't support moving
+/// ProgramData. `None` if the system drive can't be had.
 pub fn program_data() -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{
-        FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-    };
-    let mut p = null_mut();
-    // SAFETY: a valid GUID pointer; no token (not a per-user folder); `p`
-    // receives a CoTaskMemAlloc'd string, freed below whatever the result.
-    let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_ProgramData,
-            KF_FLAG_DEFAULT as u32,
-            null_mut(),
-            &mut p,
-        )
-    };
-    let path = if hr == 0 && !p.is_null() {
-        // SAFETY: on success `p` is a NUL-terminated UTF-16 string.
-        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
-        // SAFETY: `len` units before the NUL, all readable.
-        let s = unsafe { std::slice::from_raw_parts(p, len) };
-        Some(PathBuf::from(std::ffi::OsString::from_wide(s)))
-    } else {
-        None
-    };
-    // SAFETY: `p` is null or from SHGetKnownFolderPath, freed once.
-    unsafe { CoTaskMemFree(p.cast()) };
-    // Only on the drive Windows runs from: a user can't then point it,
-    // through anything the lookup might expand, at a volume they
-    // formatted elsewhere with whatever owners and DACLs they like.
-    let system = system_drive()?;
-    path.filter(|p| p.is_absolute() && disk(p) == Some(system))
+    let drive = system_drive()?;
+    Some(PathBuf::from(format!("{}:\\ProgramData", drive as char)))
 }
 
 /// The drive Windows is installed on, from the system, not the

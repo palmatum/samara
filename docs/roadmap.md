@@ -111,7 +111,7 @@ rest.
     reports the URL rules and whether the device is compliant (failing
     closed), from the service's files, see [browser.md](browser.md) (#30).
     Follow-ups done: on Windows the files are owner- and DACL-checked and
-    the data directory is the known folder, not `%ProgramData%` (B6,
+    the data directory is found without the environment (B6,
     r2#18).
   - [x] The extension (Manifest V3): the rules become the browser's own
     blocking rules, matching every URL form a prefix could miss; failing

@@ -696,12 +696,11 @@ alters its state, or silences it.
   `roots.pem` (the trust anchor) is never group- or world-writable.
 - **Windows: the data directory is SYSTEM's and Administrators' only**
   (`state.rs`, `winfs.rs`, the policy shared with the server's database
-  in `samara_common::winacl`). It is found through the known folder
-  (`SHGetKnownFolderPath(FOLDERID_ProgramData)`), not `%ProgramData%`,
-  which anyone who starts a program can set, and only believed on the
-  drive Windows runs from (`GetSystemWindowsDirectoryW`, not
-  `%SystemDrive%`), so it can't be pointed at a volume a user formatted
-  elsewhere. At every start the service
+  in `samara_common::winacl`). It is `ProgramData\Samara` on the drive
+  Windows runs from (`GetSystemWindowsDirectoryW`), not `%ProgramData%`
+  or `%SystemDrive%`, which anyone who starts a program can set. Not the
+  known folder either: in Windows CI, `SHGetKnownFolderPath` followed the
+  caller's environment to a planted directory. At every start the service
   (as SYSTEM; `enroll` as an administrator) checks that no directory
   above it is a link or junction or lets anyone else rename, delete or
   take over its entries. A new directory is created with its descriptor
@@ -757,7 +756,7 @@ alters its state, or silences it.
   nothing, takes no input from them beyond display, and offers no actions
   (every menu item is disabled). So compromising it, or a user faking its
   icon, grants nothing. It has no data-directory flag (on Windows the
-  directory is the known folder's, above). Before reading, it checks that
+  directory is fixed, above). Before reading, it checks that
   the data directory and display files are owned by root, are not
   symlinks and are not group- or world-writable (on Windows: the owner
   and DACL check above) (`Store::check_display_source`), so a user who pre-creates
@@ -1053,10 +1052,8 @@ alters its state, or silences it.
   renewal (agents rotate their key at every renewal, B5); revoke and
   re-enroll a device you are worried about. A handle a user opened under
   the old ACL keeps what it was granted until it is closed, for the file
-  it was opened on; every write makes a new file. The known folder is
-  what the system reports, on the system drive: if a user could still
-  influence it there, the owner and DACL checks decide what is believed.
-  Users can plant files in a directory made before this control, which
+  it was opened on; every write makes a new file. A `ProgramData` moved
+  elsewhere (which Windows doesn't support) isn't followed. Users can plant files in a directory made before this control, which
   makes the service refuse it at the upgrade, as above. Tested in Windows CI with
   real ACLs and junctions; not yet on a Windows endpoint.
 - Status and enrollment files are not integrity-protected. The one

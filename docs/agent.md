@@ -120,7 +120,7 @@ only).
 
 | Platform | Data directory |
 |---|---|
-| Windows | `C:\ProgramData\Samara` (the system's ProgramData folder, whatever `%ProgramData%` says) |
+| Windows | `C:\ProgramData\Samara` (on the drive Windows runs from, whatever `%ProgramData%` says) |
 | macOS | `/Library/Application Support/Samara` |
 | Linux (dev) | `/var/lib/samara` |
 

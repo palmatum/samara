@@ -11,7 +11,7 @@
 //! The user who runs it is the one a compliance rule is about, so nothing
 //! they control picks the files it reads: the data directory is the
 //! platform's fixed one (no `--data-dir`, no `SAMARA_DATA_DIR`; on Windows
-//! the known folder, not `%ProgramData%`), and the files must be the
+//! `ProgramData` on the system drive, not `%ProgramData%`), and the files must be the
 //! service's (see `check_display_source`). Nothing goes
 //! to stdout but replies; errors go to stderr, which the browser logs.
 
