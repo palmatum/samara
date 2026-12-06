@@ -140,7 +140,7 @@ rest.
   - [x] PDF text, which print jobs on macOS are, and which closes a blind
     spot for every channel (r2#4).
   - [x] Encrypted PDFs that open without a password (an empty user
-    password), and the LZW and ASCII85 filters (r2#N).
+    password), and the LZW and ASCII85 filters (r2#21).
     - [ ] Follow-up: `RunLengthDecode` streams (skipped and counted).
     - [ ] Follow-up: count as skipped a file whose trailers name different
       `/Encrypt` dictionaries (the first is used now).
