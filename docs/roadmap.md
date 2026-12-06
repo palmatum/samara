@@ -152,7 +152,7 @@ rest.
   - [x] Text drawn as glyph indices in EMF (some drivers, browsers),
     through the fonts the spool file embeds (subsets and their deltas,
     whole fonts), and EMF+ text; pages it can't read count as skipped
-    (r2#TBD).
+    (r2#20).
   - [ ] Glyph indices in fonts a spool file doesn't embed (fonts installed
     on the device, the usual case): the agent, which has I/O, hands the
     engine the installed font's character map by face name and style
