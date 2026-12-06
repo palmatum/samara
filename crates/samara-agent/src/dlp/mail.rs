@@ -62,6 +62,8 @@ fn is_sent(name: &str) -> bool {
     SENT.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
+// Apple Mail is only looked for on macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn name_of(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -125,6 +127,8 @@ fn plain_path(home: &Path, dir: &Path) -> bool {
 }
 
 /// Apple Mail's sent mailboxes in `home`.
+// Apple Mail is only looked for on macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn apple(home: &Path) -> Vec<PathBuf> {
     let mail = home.join("Library").join("Mail");
     if !plain_path(home, &mail) {
@@ -151,6 +155,8 @@ pub(super) fn apple(home: &Path) -> Vec<PathBuf> {
 
 /// The sent mailboxes (`<Sent>.mbox`) in `dir`, and in the mailboxes in
 /// it, to [`MAX_DEPTH`].
+// Apple Mail is only looked for on macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn sent_mailboxes(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     for d in dirs_in(dir) {
         let name = name_of(&d);
