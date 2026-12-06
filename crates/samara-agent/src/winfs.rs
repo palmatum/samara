@@ -35,7 +35,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 /// have full control, passed on to what is created in it; users may list
 /// and enter it, and that isn't passed on. Protected (`P`): nothing is
 /// inherited from `C:\ProgramData`, which lets users create entries.
-pub const DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)";
+pub const DIR_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 /// A file only the service reads: `identity.pem` (the key), `roots.pem`.
 pub const PRIVATE_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 /// A file users' programs read (the tray, `samara-agent status`, the
