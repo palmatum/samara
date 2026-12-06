@@ -478,6 +478,19 @@ fn font_objects_are_followed() {
     ]);
     b.extend(page(&[draw(0, 0, &glyphs("x", 3))]));
     assert_eq!(skipped(&b), 1);
+    // Past the object table's limit, a font that couldn't be kept is
+    // selected: what it draws isn't read in the font selected before.
+    let mut recs = vec![
+        fonts.clone(),
+        create_font(1, "Secret Sans", 400, false),
+        select(1),
+    ];
+    recs.extend((2..=MAX_OBJECTS as u32 + 1).map(|i| create_font(i, "Other Sans", 400, false)));
+    recs.push(select(MAX_OBJECTS as u32 + 1));
+    recs.push(draw(0, 0, &glyphs(SSN, 3)));
+    let b = page(&recs);
+    assert!(!all(&b).contains("123-45-6789"), "{:?}", all(&b));
+    assert_eq!(skipped(&b), 1);
 }
 
 /// An EMF+ comment holding `records`.
@@ -670,6 +683,16 @@ fn a_collection_gives_each_face() {
         draw(0, 20, &glyphs("m", 3)),
     ]);
     assert_eq!(read(&b).0, "p\nm");
+    // The spooler's id names the collection: its name tells the face.
+    let b = page(&[
+        spool_fonts(&[engine(&ttc)]),
+        create_font(1, "PMincho", 400, false),
+        select(1),
+        force_ufi(checksum(&ttc)),
+        draw(0, 0, &glyphs("p", 7)),
+    ]);
+    assert_eq!(read(&b).0, "p");
+    assert_eq!(skipped(&b), 0);
 }
 
 #[test]
@@ -835,30 +858,37 @@ fn hostile_fonts_stay_linear() {
     }
     let empty = sfnt(&[(b"cmap", empty)]);
     let empty: Vec<Vec<u8>> = (0..20).map(|_| subset(7, 1, &empty)).collect();
-    for (name, b) in [
+    // Whether the font budget runs out: a font that breaks the rules is
+    // read only as far as they allow, without spending it.
+    for (name, b, cut) in [
         (
             "format 4",
             page(&[spool_fonts(&[subset(7, 1, &overlapping4)])]),
+            false,
         ),
         (
             "format 12",
             page(&[spool_fonts(&[subset(7, 1, &overlapping12)])]),
+            false,
         ),
-        ("repeated", page(&[spool_fonts(&repeated)])),
+        ("repeated", page(&[spool_fonts(&repeated)]), true),
         (
             "subtables",
             page(&[spool_fonts(&[subset(7, 1, &pointing)])]),
+            true,
         ),
         (
             "same subtable",
             page(&[spool_fonts(&[subset(7, 1, &same)])]),
+            false,
         ),
-        ("empty arrays", page(&[spool_fonts(&empty)])),
+        ("empty arrays", page(&[spool_fonts(&empty)]), true),
     ] {
         let t = Instant::now();
         let x = text(&b, Limits::default());
         assert!(t.elapsed() < budget, "{name}: {:?}", t.elapsed());
         assert!(x.text.len() <= 2 * b.len());
+        assert_eq!(x.truncated, cut, "{name}");
     }
     // Font objects, selections and font ids by the ten thousand, with
     // fonts to look through.
