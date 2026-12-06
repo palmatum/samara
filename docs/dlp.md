@@ -309,6 +309,16 @@ What the agent reads, and how much:
   "Files not scanned for sensitive data via usb" (or `cloud_sync`;
   `dlp:unscanned`), whatever the policy's action, and doesn't store it as
   a finding. Flooding a folder to hide a copy therefore shows up.
+- A file that takes more than 2 seconds to open, or 2 minutes to read
+  and scan, is given up on and counted in the gap report too, and the
+  agent goes on to the next file. On Windows a user can hold up the open
+  of a file they wrote for as long as they like (an oplock), so this
+  keeps one file from holding up all the others. Such an open can't be
+  stopped: while 8 are still waiting, files aren't opened at all, only
+  counted in the gap report, until they let go. A file given up on is
+  scanned when it is next written. A user who lets each open go just
+  short of the limit still delays scanning by up to 2 seconds a file, and
+  a file removed before its turn (a drive pulled out) isn't scanned.
 - File and folder names are sent as they are, in the finding's path. A
   sensitive value in a file name isn't masked.
 - **macOS privacy (TCC):** cloud folders are protected. The agent needs
@@ -494,8 +504,9 @@ the user can write those files, and can send without keeping a copy.
     someone else's job prints can be named after that job: evidence, not
     proof. A user's file in the spool
     folder can hold up the agent's open of it (an oplock): while 8 do,
-    jobs are opened only when quiet, and may be gone by then; and, as on
-    any channel, the scanning waits on such a file once it is due.
+    jobs are opened only when quiet, and may be gone by then. Once due,
+    such a file is given up on after 2 seconds and reported unscanned
+    (see above), as on any channel.
   - Windows: text a driver draws as glyph indices (some PostScript
     drivers, and browsers) isn't read from EMF, and a printer's own
     language (PCL, PostScript) is scanned as raw bytes.

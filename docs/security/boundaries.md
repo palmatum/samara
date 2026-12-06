@@ -1326,7 +1326,20 @@ surveillance store.
     size and modification time (100,000 remembered), and one at a time
     by a worker of its own. Files dropped past the limit, or lost by the
     system's file watcher, are reported as a gap (`unscanned`, per
-    channel). The server
+    channel). The worker opens a file off its own task with a 2 second
+    limit, and reads and scans it with a 2 minute one; past that it goes
+    on and the file is counted in the gap, so a file whose open a user
+    holds up (a Windows oplock, kept as long as they like) holds up no
+    other, on any channel. The blocked thread can't be cancelled, so at
+    most 8 opens or scans past their limit may still be running; while
+    they are, files aren't opened but counted in the gap, so a user making
+    many such files costs threads only up to that bound and shows up as
+    gaps (`watch.rs`, `bounded`; test
+    `a_file_whose_open_is_held_up_holds_up_no_other`). A file given up on
+    isn't remembered as scanned, so it is scanned when next written.
+    Residual: a user who lets each open go just short of the limit delays
+    scanning by up to 2 seconds a file, unreported, and a file removed
+    before its turn isn't scanned. The server
     alerts on a gap at medium whatever the policy, so a flood can't hide
     a copy unnoticed.
   - Only masked samples leave the device; file paths are sent as they

@@ -381,6 +381,98 @@ async fn files_written_to_a_watched_volume_are_reported_once_policy_covers_it() 
     std::fs::remove_dir_all(&outside).unwrap();
 }
 
+/// A file whose open is held up (on Windows, a user's oplock on a file
+/// they wrote) holds up no other file: it is given up on after
+/// `OPEN_LIMIT` and reported unscanned, and the files after it are
+/// scanned. However many are held up, at most `MAX_STUCK` opens wait;
+/// the rest aren't opened, but reported. Once they let go, files are
+/// scanned again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_whose_open_is_held_up_holds_up_no_other() {
+    use super::watch::tests::{STUCK, STUCK_MOST, STUCK_NOW};
+    use super::watch::{MAX_STUCK, OPEN_LIMIT};
+    use std::sync::atomic::Ordering;
+    let root = canon(&tmp("stuck"));
+    let (sink, mut rx) = crate::collectors::queue(1000);
+    let (_scanner, scanner_rx) = watch::channel(Arc::new(Scanner::new(&policy())));
+    let task = tokio::spawn(super::watch::run(
+        sink,
+        scanner_rx,
+        Fixed::new(vec![Root::at(root.clone(), USB)]).0,
+    ));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let two = format!("{}\n{}", ssn(1), ssn(2));
+    // Findings by file, and files reported unscanned, until `until` says
+    // enough or `within` is up.
+    let mut found: Vec<String> = vec![];
+    let mut unscanned = 0u64;
+    let mut collect = async |within: Duration, until: &dyn Fn(&[String], u64) -> bool| {
+        let deadline = tokio::time::Instant::now() + within;
+        while !until(&found, unscanned) {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let Some(v) = next_finding(&mut rx, left).await else {
+                break;
+            };
+            assert_eq!(v.channel, "usb");
+            if v.matches.is_empty() {
+                assert_eq!(v.resource, root.display().to_string());
+                unscanned += v.unscanned;
+            } else {
+                let name = Path::new(&v.resource).file_name().unwrap();
+                found.push(name.to_string_lossy().into_owned());
+            }
+        }
+        (found.clone(), unscanned)
+    };
+    let stuck = |name: &str| {
+        let p = root.join(name);
+        STUCK.lock().unwrap().push(p.clone());
+        std::fs::write(&p, &two).unwrap();
+    };
+
+    // One held up, then one more: that one is scanned, the first
+    // reported.
+    stuck("stuck-0.txt");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::write(root.join("later.txt"), &two).unwrap();
+    let start = tokio::time::Instant::now();
+    let (f, n) = collect(Duration::from_secs(30), &|f, n| !f.is_empty() && n >= 1).await;
+    assert_eq!(
+        f,
+        ["later.txt"],
+        "the file after the held-up one is scanned"
+    );
+    assert_eq!(n, 1, "the held-up file is reported unscanned");
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(STUCK_NOW.load(Ordering::SeqCst), 1);
+
+    // Many held up: at most MAX_STUCK wait, and every one is reported.
+    const MANY: usize = 20;
+    for i in 1..=MANY {
+        stuck(&format!("stuck-{i}.txt"));
+    }
+    let total = 1 + MANY as u64;
+    let wait = OPEN_LIMIT * MAX_STUCK as u32 + Duration::from_secs(20);
+    let (f, n) = collect(wait, &|_, n| n >= total).await;
+    assert_eq!(n, total, "every held-up file is reported unscanned");
+    assert_eq!(f, ["later.txt"], "no held-up file is scanned");
+    assert!(
+        STUCK_MOST.load(Ordering::SeqCst) <= MAX_STUCK,
+        "{} opens waited at once",
+        STUCK_MOST.load(Ordering::SeqCst)
+    );
+
+    // They let go: files are scanned again.
+    STUCK.lock().unwrap().clear();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(STUCK_NOW.load(Ordering::SeqCst), 0);
+    std::fs::write(root.join("after.txt"), &two).unwrap();
+    let (f, _) = collect(Duration::from_secs(20), &|f, _| f.len() >= 2).await;
+    assert_eq!(f, ["later.txt", "after.txt"]);
+    task.abort();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn files_written_too_fast_to_scan_are_reported_as_a_gap() {
     let root = canon(&tmp("flood"));

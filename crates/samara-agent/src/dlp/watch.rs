@@ -11,7 +11,13 @@
 //! - a file is scanned again only when its size or modification time
 //!   changes, remembered for [`MAX_SEEN`] files;
 //! - files are scanned one at a time, off the async threads, by a worker
-//!   of their own, so watching never waits on a scan.
+//!   of their own, so watching never waits on a scan;
+//! - opening a file may take [`OPEN_LIMIT`] and reading and scanning it
+//!   [`SCAN_LIMIT`]: past that the worker goes on to the next file (on
+//!   Windows a user's oplock on a file they wrote holds up the open for as
+//!   long as they like), and the file is reported unscanned. The open
+//!   can't be stopped, so at most [`MAX_STUCK`] can still be waiting; while
+//!   that many are, files aren't opened but reported unscanned.
 //!
 //! A file written but not scanned (too many at once, or the system's own
 //! notice that it lost track) is a gap: the agent reports how many as a
@@ -22,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use notify::event::{AccessKind, AccessMode, EventKind};
@@ -46,6 +52,15 @@ pub const MAX_PENDING: usize = 10_000;
 pub const MAX_SEEN: usize = 100_000;
 /// Files handed to the scan worker and not yet taken; the rest wait.
 const SCAN_QUEUE: usize = 64;
+/// How long opening a file to scan may take: an open takes milliseconds,
+/// and every second it may wait is one a user can hold up the scanning
+/// with each file whose open they make wait just short of it.
+pub const OPEN_LIMIT: Duration = Duration::from_secs(2);
+/// How long reading and scanning a file may take (64 MiB from a slow
+/// drive, then extracting it).
+pub const SCAN_LIMIT: Duration = Duration::from_secs(120);
+/// Opens or scans past their limit, and still waiting, at most.
+pub const MAX_STUCK: usize = 8;
 
 /// A folder to watch, and the channel files written to it leave by.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -418,7 +433,9 @@ pub(super) async fn run_with(
                     .map(|(p, _)| p.clone())
                     .collect();
                 for path in due {
-                    let Some(root) = owner(&watchers, &path).map(|w| w.root.clone()) else {
+                    let Some((root, missed)) =
+                        owner(&watchers, &path).map(|w| (w.root.clone(), w.missed.clone()))
+                    else {
                         pending.remove(&path);
                         held.remove(&path);
                         continue;
@@ -429,7 +446,7 @@ pub(super) async fn run_with(
                         continue;
                     }
                     let h = held.remove(&path);
-                    match jobs.try_send(Job { root, path: path.clone(), held: h }) {
+                    match jobs.try_send(Job { root, path: path.clone(), held: h, missed }) {
                         Ok(()) => {
                             pending.remove(&path);
                         }
@@ -481,6 +498,41 @@ struct Job {
     /// Opened when first written (a Windows print job, which the spooler
     /// deletes once printed).
     held: Option<Held>,
+    /// Where the folder counts files not scanned.
+    missed: Arc<AtomicU64>,
+}
+
+/// Work off the scan worker that ran past its limit, or was never started.
+struct Late;
+
+/// Run `f` off the scan worker for at most `limit`, counted in `busy` until
+/// it is done; `Late` if it took longer (it runs on, still counted: a
+/// thread blocked in the system can't be stopped), or if [`MAX_STUCK`]
+/// are running already (it isn't started). A panic in `f` is `Ok(None)`.
+async fn bounded<T: Send + 'static>(
+    busy: &Arc<AtomicUsize>,
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<Option<T>, Late> {
+    struct Running(Arc<AtomicUsize>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    if busy.fetch_add(1, Ordering::SeqCst) >= MAX_STUCK {
+        busy.fetch_sub(1, Ordering::SeqCst);
+        return Err(Late);
+    }
+    let running = Running(busy.clone());
+    let task = tokio::task::spawn_blocking(move || {
+        let _running = running;
+        f()
+    });
+    match tokio::time::timeout(limit, task).await {
+        Ok(done) => Ok(done.ok()),
+        Err(_) => Err(Late),
+    }
 }
 
 /// A spool file opened when first written, and its shadow file (the job's
@@ -599,7 +651,22 @@ async fn scan(
     let mut seen: HashMap<PathBuf, (u64, Option<SystemTime>)> = HashMap::new();
     // Mailboxes, and how much of each has been scanned.
     let mut tails: HashMap<PathBuf, u64> = HashMap::new();
-    while let Some(Job { root, path, held }) = jobs.recv().await {
+    // Opens and scans running off this worker, including any past their
+    // limit and still waiting.
+    let busy = Arc::new(AtomicUsize::new(0));
+    // A file not opened or scanned in time is reported unscanned, in the
+    // folder's next gap report, and scanned when next written.
+    let late = |path: &Path, missed: &AtomicU64| {
+        warn!(file = %path.display(), "a file to scan took too long to open or read");
+        missed.fetch_add(1, Ordering::Relaxed);
+    };
+    while let Some(Job {
+        root,
+        path,
+        held,
+        missed,
+    }) = jobs.recv().await
+    {
         let channel = root.channel;
         let p = path.clone();
         // Opened without following links (`open_inside`), or held open
@@ -614,7 +681,9 @@ async fn scan(
             }) => (Some(file), shadow, spooler),
             None => (None, None, None),
         };
-        let opened = tokio::task::spawn_blocking(move || {
+        let opened = bounded(&busy, OPEN_LIMIT, move || {
+            #[cfg(test)]
+            tests::stuck_open(&p);
             let (file, size) = match held_file {
                 Some(f) => {
                     let size = f.metadata().map_err(|_| super::Skip::Unreadable)?.len();
@@ -636,8 +705,13 @@ async fn scan(
             Ok::<_, super::Skip>((file, size, modified))
         })
         .await;
-        let Ok(Ok((file, size, modified))) = opened else {
-            continue;
+        let (file, size, modified) = match opened {
+            Ok(Some(Ok(opened))) => opened,
+            Ok(_) => continue,
+            Err(Late) => {
+                late(&path, &missed);
+                continue;
+            }
         };
         let message = super::mail::message(&job_root.path, job_root.mail, &path);
         // A message file is written once: scanned once, whatever is
@@ -673,7 +747,8 @@ async fn scan(
         }
         let current = scanner.borrow().clone();
         let root = job_root;
-        let found = tokio::task::spawn_blocking(move || {
+        let scanned = path.clone();
+        let found = bounded(&busy, SCAN_LIMIT, move || {
             let mut found = if message == Some(Message::Appended) {
                 super::scan_appended(&current, file, size, from, &path, channel)?
             } else {
@@ -716,6 +791,22 @@ async fn scan(
             Ok::<_, super::Skip>(found)
         })
         .await;
+        let found = match found {
+            Ok(found) => found,
+            Err(Late) => {
+                // Not counted as scanned: scanned again when next written.
+                if message == Some(Message::Appended) {
+                    match from {
+                        Some(done) => tails.insert(scanned.clone(), done),
+                        None => tails.remove(&scanned),
+                    };
+                } else {
+                    seen.remove(&scanned);
+                }
+                late(&scanned, &missed);
+                continue;
+            }
+        };
         for v in found.into_iter().flatten().flatten() {
             let ev = Event {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -795,6 +886,28 @@ pub(super) mod tests {
     /// need a file written in between: (the spool, the wait).
     pub(in super::super) static HOLD_DELAY: std::sync::Mutex<Option<(PathBuf, Duration)>> =
         std::sync::Mutex::new(None);
+
+    /// Files whose open waits until they are taken off this list (as an
+    /// oplock holds up an open until its owner lets go), at most a minute;
+    /// and how many wait now, and at most.
+    pub(in super::super) static STUCK: std::sync::Mutex<Vec<PathBuf>> =
+        std::sync::Mutex::new(vec![]);
+    pub(in super::super) static STUCK_NOW: AtomicUsize = AtomicUsize::new(0);
+    pub(in super::super) static STUCK_MOST: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn stuck_open(path: &Path) {
+        let stuck = || STUCK.lock().unwrap().iter().any(|p| p == path);
+        if !stuck() {
+            return;
+        }
+        let now = STUCK_NOW.fetch_add(1, Ordering::SeqCst) + 1;
+        STUCK_MOST.fetch_max(now, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(60);
+        while stuck() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        STUCK_NOW.fetch_sub(1, Ordering::SeqCst);
+    }
 
     pub(super) fn hold_delay(spool: &Path) {
         let delay = HOLD_DELAY.lock().unwrap().clone();
