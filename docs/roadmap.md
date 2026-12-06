@@ -164,16 +164,25 @@ rest.
     (from `%WINDIR%\Fonts` and the per-user fonts). There is no
     standard glyph layout to fall back on: glyph indices are each font's
     own.
+  - [ ] EMF glyph indices checked against real spool files: the order of
+    the spooler's font-id records against font selection follows the spec
+    but hasn't been seen from real drivers; and EMF+ dual-mode pages may
+    give their text twice (once from EMF+, once from the EMF records).
   - [x] Windows print jobs named by the spooler: the spooler often keeps
     a job's shadow file locked from writing it to deleting it, so a job
     that prints fast goes unnamed. Ask the spooler for the job's title,
     user and printer while it is held (spool file pooling means a file's
     number isn't its job's), see [dlp.md](dlp.md#printing) (r2#16).
-    Follow-up: jobs to another computer's shared printer.
+    Follow-ups: jobs to another computer's shared printer; keep one of
+    the spooler questions (`MAX_ASKING`) free for a job's first
+    question, so re-asks about other jobs can't use them all.
   - [x] Scanning not held up by one file (on Windows, an oplock a user
     keeps on a file they wrote holds up the open, on any channel): open
     with a time limit, off the scanning worker, and report the file, see
     [dlp.md](dlp.md#on-the-device-removable-drives-and-cloud-sync-folders) (r2#19).
+    Follow-up: on Windows, open without waiting on an oplock at all
+    (`NtCreateFile` with `FILE_COMPLETE_IF_OPLOCKED`), so a held file is
+    scanned rather than reported unscanned after 2 seconds.
   - [ ] Email attachments.
     - [x] Email messages read on every channel: each base64 or
       quoted-printable part decoded and read as a file, and encoded words
