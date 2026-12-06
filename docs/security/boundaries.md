@@ -1535,6 +1535,12 @@ bounded, DLP samples dropped, built-ins neither missing nor over-matching),
   passed through environment variables, never interpolated into scripts.
 - Dependabot covers Cargo, GitHub Actions and the documentation site's
   Python tools.
+- **Every GitHub Action is pinned by commit SHA**, with its version in a
+  comment, so an action's owner (or whoever takes over its repository)
+  can't change what runs by moving a tag. `dtolnay/rust-toolchain` is
+  pinned too, with the toolchain (`stable`) named as an input. The `fmt`
+  job fails on any `uses:` not pinned by a full SHA, and Dependabot
+  proposes new pins as actions release.
 - **The documentation site** (`.github/workflows/docs.yml`) is built on
   every PR with read-only `contents` and no secrets. Only its `deploy`
   job, which runs on pushes to `main` and never for a PR, gets
@@ -1563,9 +1569,9 @@ bounded, DLP samples dropped, built-ins neither missing nor over-matching),
   out. GitHub keeps every pull request's commits, so data that reached a
   merged PR stays on GitHub after the history is rewritten, until GitHub
   Support purges it.
-- GitHub Actions are pinned by tag, not commit SHA. Pin them before the first
-  release. That includes `actions/deploy-pages`, whose job can publish to
-  the project's Pages site.
+- A pinned commit is only as good as the review of each Dependabot
+  update to it; the Rust toolchain itself (`stable`) is still whatever
+  the Rust project ships that day.
 - The site's build hook (`scripts/docs/hooks.py`) runs as code at build
   time, like the rest of the repository's code in CI; it reads only the
   repository and runs with the build job's read-only token.

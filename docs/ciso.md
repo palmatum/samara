@@ -46,7 +46,7 @@ the endpoint is out of scope.**
 | [B6](security/boundaries.md#b6-endpoint-local-boundary) | Agent vs. local users and malware | Root-owned data on macOS; hardened execution of OS tools; read-only tray | **Windows release blocker:** the data directory's ACL isn't locked down yet; posture is self-reported |
 | [B7](security/boundaries.md#b7-tenant-isolation) | Tenant isolation | Every query scoped to the caller's organization | One server and database serve all tenants |
 | [B8](security/boundaries.md#b8-sensitive-data-handling) | Sensitive data | DLP matches never leave the endpoint unmasked; endpoint text sanitized | Telemetry isn't encrypted at rest |
-| [B9](security/boundaries.md#b9-supply-chain-and-release-integrity) | Supply chain | `Cargo.lock`, `cargo-deny`, least-privilege CI | No signed releases or SBOM yet; Actions pinned by tag |
+| [B9](security/boundaries.md#b9-supply-chain-and-release-integrity) | Supply chain | `Cargo.lock`, `cargo-deny`, least-privilege CI | No signed releases or SBOM yet |
 | [B10](security/boundaries.md#b10-server-state-at-rest) | Server database | Strict file permission checks at startup; durable transactions; no secrets stored | No encryption at rest; root on the server can change it |
 | [B11](security/boundaries.md#b11-alert-notifications-outbound) | Outbound notifications | Destinations only in the config file; HTTPS; signed webhooks; no DLP samples | Self-reported endpoint data goes to the destination you choose |
 
