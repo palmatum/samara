@@ -358,15 +358,27 @@ printers, an XPS zip for newer drivers (both read as text, see
 [Documents](#documents)), or the printer's own language, scanned as it
 is. The job's details are in the shadow file beside it (`<n>.SHD`).
 
-- The finding names the job from its shadow file: its title, as the
-  program gave it (Word's is `Microsoft Word - name.docx`), the printer
-  and the user. Each is cut to 200 characters and made safe to show.
+- The finding names the job: its title, as the program gave it (Word's
+  is `Microsoft Word - name.docx`), the printer and the user, and the
+  computer it came from if it isn't this one. Each is cut to 200
+  characters and made safe to show.
 - The spooler deletes a job once it has printed, often within a second.
   So the agent opens a spool file as soon as it is written and scans it
   through that handle once it has been quiet for 2 seconds, which keeps
   it readable after the delete. The shadow file is held open too (from
   then, or from when it is written, even while the job is still being
   opened), and read when the job is scanned.
+- For a job that prints fast, the spooler keeps the shadow file open,
+  shared with no reader, until it deletes it. So while a spool file is
+  held, the agent also asks the spooler for its jobs (on the local
+  printers, at most 64 printers and 64 jobs each), and names the job from
+  that when the shadow file can't be read. `<n>.SPL` is job `n`. A file
+  from the spooler's pool (`FP<n>.SPL`) doesn't say which job it is, so
+  it is named only if exactly one job fits it: submitted in the 30
+  seconds before, and either still being spooled with no more bytes than
+  the file, or spooled with exactly the file's bytes. If two could be
+  (two printing at once), or the spooler lists more jobs than are looked
+  at, or doesn't answer within a second, the job isn't named.
 - Users can create files in the spool folder. A spool file with a second
   name (a link to another file) isn't read.
 
@@ -472,10 +484,15 @@ the user can write those files, and can send without keeping a copy.
     user are evidence, not proof.
   - Windows: a job printed with "Print directly to the printer" set, a
     printer with its own spool folder, and more than 256 jobs written at
-    once aren't all seen. A job whose shadow file can't be read is
-    reported as "a job printed to a printer". That is often so on a fast
-    printer: the spooler keeps the shadow file open, shared with no
-    reader, from writing it until it deletes it. A user's file in the spool
+    once aren't all seen. A job whose shadow file can't be read (often
+    so on a fast printer) and that the spooler can't be matched to (two
+    jobs printing at once from the spooler's pool of files, more than 64
+    jobs on a printer, a spooler that doesn't answer within a second, or
+    a job to another computer's shared printer) is reported as "a job
+    printed to a printer". The title the spooler gives is the printing
+    program's, and a user's file in the spool folder written while
+    someone else's job prints can be named after that job: evidence, not
+    proof. A user's file in the spool
     folder can hold up the agent's open of it (an oplock): while 8 do,
     jobs are opened only when quiet, and may be gone by then; and, as on
     any channel, the scanning waits on such a file once it is due.

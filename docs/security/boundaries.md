@@ -1370,6 +1370,30 @@ surveillance store.
     to UTF-16 strings read up to their end or 400 units, and only the
     user, title and printer kept, each cut to 200 characters and made
     safe to show. A user can write either file: evidence, not proof.
+    While a spool file is held, the spooler is asked for its jobs too
+    (`dlp/spooler.rs`: `EnumPrintersW` for the local printers, then
+    `GetJobW` or `EnumJobsW` at `JOB_INFO_2`), which names the job when
+    the shadow file can't be read (the spooler keeps it locked for a fast
+    job's life). Bounded: at most 64 printers and 64 jobs each, answers of
+    at most 1 MiB, strings read only inside the buffer the spooler filled
+    and cut to 200 characters made safe to show; asked from a thread of
+    its own, waited on for a second at most, and at most 4 questions at
+    once (a thread stuck in the spooler can't be stopped; past that the
+    job isn't named, not asked), only of the real spool folder. `<n>.SPL`
+    is job `n`; a pooled `FP<n>.SPL` names nothing of its job, so it is
+    matched only if exactly one job fits it (submitted in the 30 seconds
+    before, so a job a user leaves spooling as a decoy doesn't, and
+    spooling with no more bytes than the file, or spooled with exactly
+    its bytes) in a complete listing; otherwise it isn't named.
+    The title is the printing program's, and a user can write a file in
+    the folder while another's job prints so it is named after that job:
+    evidence, not proof (`print.rs`, `match_job`; tests
+    `a_spool_file_is_matched_to_one_job_or_none`,
+    `a_windows_job_with_no_shadow_is_named_by_the_spooler`,
+    `a_spooler_slow_to_answer_does_not_lose_the_job`,
+    `a_spooler_that_does_not_answer_holds_up_little`, and on CI's Windows
+    runners the real spooler's
+    `a_job_printed_through_the_windows_spooler_is_reported`).
   - Residual: the agent can't tell who wrote the file, files missed in a
     gap aren't scanned later, and a determined local admin can stop the
     agent (B6). With `PreserveJobFiles No`, a job that prints within 40

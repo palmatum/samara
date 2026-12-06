@@ -16,6 +16,8 @@
 pub mod cloud;
 pub mod mail;
 pub mod print;
+#[cfg(windows)]
+mod spooler;
 pub mod volumes;
 pub mod watch;
 
