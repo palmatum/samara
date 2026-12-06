@@ -30,7 +30,7 @@ const BROWSER_FILE: &str = "browser.toml";
 pub fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        std::env::var_os("ProgramData").map(PathBuf::from)
+        crate::winfs::program_data()
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
             .join("Samara")
     }
