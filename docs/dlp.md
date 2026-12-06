@@ -188,7 +188,14 @@ Before scanning, `extract::text` turns a file into text:
   file, as one archive level), and any bytes outside the file's objects.
   Objects packed in object streams are read; a damaged or cut-off file
   gives up what it has. Cross-reference tables are left out (their offsets
-  can look like card numbers).
+  can look like card numbers). Streams compressed with `FlateDecode`,
+  `LZWDecode`, `ASCII85Decode` or `ASCIIHexDecode` are read, in chains
+  of up to 8, with PNG and TIFF predictors. An encrypted PDF that opens
+  without a password (an empty user password, as files restricted only
+  from printing or copying are) is decrypted: RC4 of 40 to 128 bits,
+  AES-128 and AES-256 (revisions 2 to 6 of the standard security handler).
+  The key is checked against the file before it is used, and no other
+  password is ever tried: a file that needs one is counted as skipped.
 - **Windows metafiles and print spool files** (EMF, and the EMF spool
   files the Windows spooler keeps of a job): the text each page draws as
   characters, a page at a time, with words and lines told apart by where
@@ -222,9 +229,12 @@ Files are untrusted, so extraction is bounded:
 - XML that can't be parsed is scanned as it is from where parsing failed;
 - XML is read as a stream. No DTD is loaded, and only the five predefined
   entities and character references are expanded;
-- PDF streams inflate (`FlateDecode` only) within the same limits as
-  archive entries, and uncompressed ones count against them too, each time
-  one is read: a stream listed many times costs as much as many streams.
+- PDF streams decode within the same limits as archive entries, every
+  stage of a chain counted (so an LZW code bomb, a run of ASCII85 `z`s or
+  Flate inside Flate decodes no further than a zip bomb), and every read
+  counts what it reads against them as well as what it decodes: a
+  stream listed many times costs as much as many streams. A stream whose
+  filter isn't read isn't decrypted either.
   A page's content is at most `max_part` bytes. At most 200,000 objects and
   1,000,000 values in them are kept, nested at most 32 deep; a font's
   ToUnicode map holds at most 65,536 codes; page trees, form XObjects and
@@ -486,10 +496,11 @@ the user can write those files, and can send without keeping a copy.
 - Images (no OCR), legacy `.doc`/`.xls`, RTF, OpenDocument and other
   archive formats (7z, rar, tar, gzip) are scanned as raw bytes. Their
   compressed text isn't seen.
-- PDFs: encrypted ones aren't decrypted, even with an empty password
-  (which opens without asking), and are counted as skipped. Streams
-  compressed other than with `FlateDecode` (LZW, ASCII85, or with a
-  predictor) are skipped and counted. Text in a composite font with no
+- PDFs: encrypted ones that need a password to open, or are encrypted
+  other than with the standard security handler (certificates, a custom
+  handler), aren't decrypted, and are counted as skipped. Streams
+  compressed with `RunLengthDecode`, or with image codecs (DCT, JPX,
+  JBIG2, CCITT), are skipped and counted. Text in a composite font with no
   ToUnicode map, and text drawn as images or outlines, can't be read.
   Pages come in page order, but text within a page in the order it is
   drawn, which is usually, not always, reading order.

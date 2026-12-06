@@ -139,8 +139,11 @@ rest.
 - [ ] **Email attachments and printing** as DLP channels.
   - [x] PDF text, which print jobs on macOS are, and which closes a blind
     spot for every channel (r2#4).
-  - [ ] Encrypted PDFs that open without a password (an empty user
-    password), and the LZW and ASCII85 filters.
+  - [x] Encrypted PDFs that open without a password (an empty user
+    password), and the LZW and ASCII85 filters (r2#N).
+    - [ ] Follow-up: `RunLengthDecode` streams (skipped and counted).
+    - [ ] Follow-up: count as skipped a file whose trailers name different
+      `/Encrypt` dictionaries (the first is used now).
   - [x] Printing on macOS: documents spooled by CUPS, named by the job's
     title, printer and user, see [dlp.md](dlp.md#printing) (r2#5).
   - [x] EMF and EMF spool file text, and XPS pages, which Windows print

@@ -127,7 +127,8 @@ group- or world-writable. The reason is shown with the message. Files over
   home directory, and other browsers aren't covered. Nor is mail sent from
   Outlook or webmail, or a sent folder with another name, and on macOS
   Apple Mail's sent mail is read only with Full Disk Access.
-- Encrypted files and some formats can't be read.
+- Encrypted files and some formats can't be read (a PDF that opens
+  without a password is, one that asks for a password isn't).
 
 The full list is in [DLP blind spots](dlp.md#blind-spots). To test a rule
 on a device, `samara-agent scan <file>` runs the engine over a file.

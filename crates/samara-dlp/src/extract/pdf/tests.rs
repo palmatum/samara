@@ -6,6 +6,10 @@ use super::*;
 use crate::Engine;
 use crate::extract::{self, Kind, Limits};
 
+mod encrypt;
+
+use encrypt::{ENC, Enc, Opts, Scheme};
+
 // --- Building PDFs ---
 
 fn flate(data: &[u8]) -> Vec<u8> {
@@ -933,4 +937,858 @@ fn repeated_cmap_ranges_stop_when_the_work_is_spent() {
         &mut work,
     );
     assert_eq!(font.map.len(), 1);
+}
+
+// --- Encrypted files ---
+
+/// A PDF with `trailer` added to its trailer.
+fn pdf_trailer(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    for o in objects {
+        out.extend_from_slice(o);
+    }
+    out.extend_from_slice(
+        format!(
+            "xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Root 1 0 R {trailer} >>\nstartxref\n0\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// An encrypted stream object, generation `gen_`: `data` as it is
+/// written before encryption (already compressed if `dict` says so).
+fn enc_stream(e: &Enc, n: u32, gen_: u16, dict: &str, data: &[u8], encrypt: bool) -> Vec<u8> {
+    let data = if encrypt {
+        e.encrypt(n, gen_, data)
+    } else {
+        data.to_vec()
+    };
+    let mut out = format!(
+        "{n} {gen_} obj\n<< {dict} /Length {} >>\nstream\n",
+        data.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(&data);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+    out
+}
+
+const XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><dc>Metadata marker</dc></x:xmpmeta>";
+
+/// One page drawing an SSN, with an annotation (generation 3) and XMP
+/// metadata, encrypted by `e`.
+fn encrypted_doc(e: &Enc) -> Vec<u8> {
+    let content = flate(b"BT /F1 12 Tf 72 700 Td (SSN 123-45-6789) Tj ET");
+    let v4 = !matches!(e.scheme, Scheme::R2 | Scheme::R3(_));
+    let objects = [
+        obj(1, "<< /Type /Catalog /Pages 2 0 R /Metadata 7 0 R >>"),
+        obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        obj(
+            3,
+            "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R /Annots [6 3 R] >>",
+        ),
+        enc_stream(e, 4, 0, "/Filter /FlateDecode", &content, true),
+        obj(5, HELVETICA),
+        format!(
+            "6 3 obj\n<< /Type /Annot /Subtype /Text /Contents {} >>\nendobj\n",
+            e.string(6, 3, "Annotation marker")
+        )
+        .into_bytes(),
+        enc_stream(
+            e,
+            7,
+            0,
+            "/Type /Metadata /Subtype /XML",
+            XMP,
+            !(v4 && e.opts.plain_metadata),
+        ),
+        format!("{ENC} 0 obj\n{}\nendobj\n", e.dict).into_bytes(),
+    ];
+    pdf_trailer(&objects, &e.trailer())
+}
+
+fn read_ok(doc: &[u8], what: &str) {
+    let x = extract::text(doc, Limits::default());
+    let t = String::from_utf8_lossy(&x.text);
+    assert_eq!((x.kind, x.skipped), (Kind::Pdf, 0), "{what}: {t:?}");
+    for want in ["SSN 123-45-6789", "Annotation marker", "Metadata marker"] {
+        assert!(t.contains(want), "{what}: {want} in {t:?}");
+    }
+    assert!(found(doc, "us_ssn"), "{what}");
+}
+
+fn needs_password(doc: &[u8], what: &str) {
+    let x = extract::text(doc, Limits::default());
+    // Its strings and streams are ciphertext: nothing is read from them.
+    assert_eq!((x.kind, x.skipped), (Kind::Pdf, 1), "{what}");
+    assert!(
+        x.text.is_empty(),
+        "{what}: {:?}",
+        String::from_utf8_lossy(&x.text)
+    );
+}
+
+#[test]
+fn files_that_open_without_a_password_are_decrypted() {
+    for scheme in encrypt::ALL {
+        let e = Enc::new(scheme, Opts::default());
+        read_ok(&encrypted_doc(&e), &format!("{scheme:?}"));
+    }
+}
+
+#[test]
+fn files_that_need_a_password_are_skipped_and_counted() {
+    for scheme in encrypt::ALL {
+        let e = Enc::new(
+            scheme,
+            Opts {
+                user: b"secret",
+                ..Opts::default()
+            },
+        );
+        needs_password(&encrypted_doc(&e), &format!("{scheme:?}"));
+    }
+    // The empty password, but parameters that don't give the key the file
+    // was made with: the check against /U catches it.
+    let e = Enc::new(Scheme::R3(128), Opts::default());
+    let doc = encrypted_doc(&e);
+    let at = doc
+        .windows(16)
+        .position(|w| w == b"/R 3 /Length 128")
+        .unwrap();
+    let mut wrong = doc.clone();
+    wrong.splice(at..at + 16, b"/R 3 /Length 64 ".iter().copied());
+    needs_password(&wrong, "R3 key length");
+    let e = Enc::new(Scheme::R2, Opts::default());
+    let doc = encrypted_doc(&e);
+    let at = doc.windows(5).position(|w| w == b"/P -3").unwrap();
+    let mut wrong = doc.clone();
+    wrong[at + 4] = b'4';
+    needs_password(&wrong, "R2 permissions");
+    // A user key that doesn't match its hash (revision 6).
+    let e = Enc::new(Scheme::R6, Opts::default());
+    let doc = encrypted_doc(&e);
+    let at = doc.windows(4).position(|w| w == b"/U <").unwrap() + 4;
+    let mut wrong = doc.clone();
+    wrong[at] = if wrong[at] == b'0' { b'1' } else { b'0' };
+    needs_password(&wrong, "R6 /U");
+    // Handlers and versions this doesn't read, and no dictionary at all.
+    for (from, to) in [
+        ("/Filter /Standard", "/Filter /Other   "),
+        ("/V 5 /R 6", "/V 5 /R 7"),
+        ("/V 5 /R 6", "/V 9 /R 6"),
+        ("/CFM /AESV3", "/CFM /None "),
+    ] {
+        let at = doc
+            .windows(from.len())
+            .position(|w| w == from.as_bytes())
+            .unwrap();
+        let mut d = doc.clone();
+        d.splice(at..at + from.len(), to.bytes());
+        needs_password(&d, to);
+    }
+    let missing = String::from_utf8_lossy(&doc).replace(&format!("{ENC} 0 obj"), "98 0 obj");
+    needs_password(missing.as_bytes(), "missing dictionary");
+}
+
+#[test]
+fn absurd_key_lengths_are_skipped() {
+    // In bits or bytes, any integer at all: none gives the key, and none
+    // may overflow working it out.
+    for len in [
+        "-4000000000000000000",
+        "-9223372036854775808",
+        "9223372036854775807",
+        "-1",
+        "0",
+    ] {
+        for cfm in ["AESV2", "V2"] {
+            let mut objects = one_page(b"BT (x) Tj ET", HELVETICA, false);
+            objects.push(obj(
+                ENC,
+                &format!(
+                    "<< /Filter /Standard /V 4 /R 4 /O <00> /U <00> /P -4 /StmF /StdCF \
+                     /StrF /StdCF /CF << /StdCF << /CFM /{cfm} /Length {len} >> >> >>"
+                ),
+            ));
+            let doc = pdf_trailer(&objects, &format!("/Encrypt {ENC} 0 R /ID [<00> <00>]"));
+            needs_password(&doc, &format!("{cfm} {len}"));
+        }
+    }
+}
+
+#[test]
+fn identity_crypt_filters_and_plain_metadata_are_honoured() {
+    for scheme in [Scheme::R4Rc4, Scheme::R4Aes, Scheme::R5, Scheme::R6] {
+        let e = Enc::new(
+            scheme,
+            Opts {
+                identity_strings: true,
+                plain_metadata: true,
+                ..Opts::default()
+            },
+        );
+        read_ok(&encrypted_doc(&e), &format!("{scheme:?}"));
+    }
+}
+
+#[test]
+fn a_stream_can_name_its_own_crypt_filter() {
+    for scheme in [Scheme::R4Aes, Scheme::R6] {
+        let e = Enc::new(scheme, Opts::default());
+        let base = encrypted_doc(&e);
+        let attachment = |name: &str, encrypt: bool| {
+            let body = flate(b"Attachment 078-05-1120 here");
+            enc_stream(
+                &e,
+                8,
+                0,
+                &format!(
+                    "/Type /EmbeddedFile /Filter [/Crypt /FlateDecode] /DecodeParms [<< /Name /{name} >> null]"
+                ),
+                &body,
+                encrypt,
+            )
+        };
+        for (name, encrypt) in [("Identity", false), ("StdCF", true)] {
+            let mut doc = base.clone();
+            let at = doc.windows(6).position(|w| w == b"xref\n0").unwrap();
+            doc.splice(at..at, attachment(name, encrypt));
+            let t = text(&doc);
+            assert!(
+                t.contains("Attachment 078-05-1120"),
+                "{scheme:?} {name}: {t:?}"
+            );
+        }
+        // A filter the file doesn't define: not read, and counted.
+        let mut doc = base.clone();
+        let at = doc.windows(6).position(|w| w == b"xref\n0").unwrap();
+        doc.splice(at..at, attachment("Nope", true));
+        let x = extract::text(&doc, Limits::default());
+        assert_eq!(x.skipped, 1, "{scheme:?}");
+    }
+}
+
+#[test]
+fn the_encryption_dictionary_and_object_streams_are_not_decrypted() {
+    let e = Enc::new(Scheme::R4Aes, Opts::default());
+    let doc = encrypted_doc(&e);
+    let mut d = Doc::parse(&doc);
+    let before = d.objects[&ENC].obj.clone();
+    let (c, enc) = d.crypt().unwrap().unwrap();
+    assert_eq!(enc, Some(ENC));
+    d.decrypt_strings(&c, enc);
+    assert_eq!(d.objects[&ENC].obj, before);
+    // Objects packed in an (encrypted) object stream aren't encrypted of
+    // their own.
+    let packed = "<< /Type /Annot /Contents (Packed marker) >>";
+    let head = "10 0 ";
+    let data = format!("{head}{packed}");
+    let mut objects = vec![
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        obj(2, "<< /Type /Pages /Kids [] /Count 0 >>"),
+        enc_stream(
+            &e,
+            9,
+            0,
+            &format!("/Type /ObjStm /N 1 /First {}", head.len()),
+            data.as_bytes(),
+            true,
+        ),
+    ];
+    objects.push(format!("{ENC} 0 obj\n{}\nendobj\n", e.dict).into_bytes());
+    let t = text(&pdf_trailer(&objects, &e.trailer()));
+    assert!(t.contains("Packed marker"), "{t:?}");
+}
+
+#[test]
+fn files_encrypted_by_another_library_are_read() {
+    // Made by fixtures/make_encrypted.py (pypdf), from a page of made-up
+    // text: known answers from an implementation other than ours.
+    let ok: [(&str, &[u8]); 5] = [
+        ("rc4-40", include_bytes!("fixtures/rc4-40.pdf")),
+        ("rc4-128", include_bytes!("fixtures/rc4-128.pdf")),
+        ("aes-128", include_bytes!("fixtures/aes-128.pdf")),
+        ("aes-256-r5", include_bytes!("fixtures/aes-256-r5.pdf")),
+        ("aes-256", include_bytes!("fixtures/aes-256.pdf")),
+    ];
+    for (what, doc) in ok {
+        let x = extract::text(doc, Limits::default());
+        let t = String::from_utf8_lossy(&x.text);
+        assert_eq!(x.skipped, 0, "{what}");
+        assert!(t.contains("SSN 123-45-6789"), "{what}: {t:?}");
+        assert!(t.contains("Annotation marker"), "{what}: {t:?}");
+    }
+    needs_password(
+        include_bytes!("fixtures/aes-256-password.pdf"),
+        "aes-256-password",
+    );
+    needs_password(
+        include_bytes!("fixtures/rc4-128-password.pdf"),
+        "rc4-128-password",
+    );
+}
+
+#[test]
+fn mangled_encrypted_files_never_panic() {
+    let mut r: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        r
+    };
+    for scheme in encrypt::ALL {
+        let doc = encrypted_doc(&Enc::new(scheme, Opts::default()));
+        for _ in 0..100 {
+            let mut d = doc.clone();
+            let at = (next() as usize) % d.len();
+            match next() % 3 {
+                0 => d[at] = next() as u8,
+                1 => d.truncate(at.max(1)),
+                _ => {
+                    let end = (at + (next() as usize) % 64).min(d.len());
+                    d.drain(at..end);
+                }
+            }
+            let _ = extract::text(&d, Limits::default());
+        }
+    }
+}
+
+#[test]
+fn decrypting_is_bounded_by_the_limits() {
+    // A large encrypted stream, uncompressed: decrypted only as far as the
+    // limits allow, and charged.
+    for scheme in [Scheme::R3(128), Scheme::R4Aes, Scheme::R6] {
+        let e = Enc::new(scheme, Opts::default());
+        let mut objects = vec![
+            obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            obj(2, "<< /Type /Pages /Kids [] /Count 0 >>"),
+            format!("{ENC} 0 obj\n{}\nendobj\n", e.dict).into_bytes(),
+        ];
+        for n in 10..20 {
+            objects.push(enc_stream(
+                &e,
+                n,
+                0,
+                "/Type /EmbeddedFile",
+                &vec![b'x'; 100_000],
+                true,
+            ));
+        }
+        let doc = pdf_trailer(&objects, &e.trailer());
+        let limits = Limits {
+            max_inflated: 250_000,
+            ..Limits::default()
+        };
+        let x = ext(&doc, limits);
+        assert!(x.truncated, "{scheme:?}");
+        let xs = x.text.iter().filter(|&&c| c == b'x').count();
+        // (And the x of "xref".)
+        assert!((200_000..=250_010).contains(&xs), "{scheme:?}: {xs}");
+    }
+    // Many objects, each with strings: each is decrypted once.
+    let e = Enc::new(Scheme::R4Aes, Opts::default());
+    let mut objects = vec![format!("{ENC} 0 obj\n{}\nendobj\n", e.dict).into_bytes()];
+    for n in 100..100_100u32 {
+        objects.push(obj(n, &format!("[{}]", e.string(n, 0, "abc"))));
+    }
+    let doc = pdf_trailer(&objects, &e.trailer());
+    let t = std::time::Instant::now();
+    let x = ext(&doc, Limits::default());
+    assert!(t.elapsed() < std::time::Duration::from_secs(20));
+    assert!(String::from_utf8_lossy(&x.text).matches("abc").count() == 100_000);
+}
+
+// --- Filters ---
+
+/// LZW codes, as a PDF writer makes them: a clear code first, the code
+/// width growing one code early if `early`, a clear code before the table
+/// fills, and the end code.
+fn lzw(data: &[u8], early: bool) -> Vec<u8> {
+    struct W {
+        out: Vec<u8>,
+        acc: u64,
+        bits: u32,
+        width: u32,
+        emitted: u32,
+        early: u32,
+    }
+    impl W {
+        fn put(&mut self, code: u32, width: u32) {
+            self.acc = self.acc << width | u64::from(code);
+            self.bits += width;
+            while self.bits >= 8 {
+                self.out.push((self.acc >> (self.bits - 8)) as u8);
+                self.bits -= 8;
+            }
+            self.acc &= (1 << self.bits) - 1;
+        }
+        fn code(&mut self, code: u32) {
+            self.put(code, self.width);
+            self.emitted += 1;
+            // The reader adds an entry for every code but the first.
+            if 257 + self.emitted + self.early >= 1 << self.width && self.width < 12 {
+                self.width += 1;
+            }
+        }
+        fn clear(&mut self) {
+            self.put(256, self.width);
+            self.width = 9;
+            self.emitted = 0;
+        }
+    }
+    let mut w = W {
+        out: vec![],
+        acc: 0,
+        bits: 0,
+        width: 9,
+        emitted: 0,
+        early: u32::from(early),
+    };
+    let mut table: HashMap<(u32, u8), u32> = HashMap::new();
+    w.clear();
+    let mut cur: Option<u32> = None;
+    for &c in data {
+        let Some(p) = cur else {
+            cur = Some(u32::from(c));
+            continue;
+        };
+        if let Some(&code) = table.get(&(p, c)) {
+            cur = Some(code);
+            continue;
+        }
+        w.code(p);
+        table.insert((p, c), 257 + w.emitted);
+        cur = Some(u32::from(c));
+        if 257 + w.emitted >= 4000 {
+            w.code(u32::from(c));
+            w.clear();
+            table.clear();
+            cur = None;
+        }
+    }
+    if let Some(p) = cur {
+        w.code(p);
+    }
+    w.put(257, w.width);
+    w.put(0, 7);
+    w.out
+}
+
+fn ascii85(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    for chunk in data.chunks(4) {
+        let mut b = [0u8; 4];
+        b[..chunk.len()].copy_from_slice(chunk);
+        let mut v = u32::from_be_bytes(b);
+        if v == 0 && chunk.len() == 4 {
+            out.push(b'z');
+            continue;
+        }
+        let mut digits = [0u8; 5];
+        for d in digits.iter_mut().rev() {
+            *d = (v % 85) as u8 + b'!';
+            v /= 85;
+        }
+        out.extend_from_slice(&digits[..chunk.len() + 1]);
+        if out.len() % 60 < 5 {
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(b"~>");
+    out
+}
+
+fn ascii_hex(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = data
+        .iter()
+        .flat_map(|c| format!("{c:02X} ").into_bytes())
+        .collect();
+    out.push(b'>');
+    out
+}
+
+/// PNG prediction, row types 0 to 4 in turn.
+fn png(data: &[u8], row: usize, bpp: usize) -> Vec<u8> {
+    let mut out = vec![];
+    for (r, line) in data.chunks(row).enumerate() {
+        let t = (r % 5) as u8;
+        out.push(t);
+        for (i, &x) in line.iter().enumerate() {
+            let a = if i >= bpp { line[i - bpp] } else { 0 };
+            let b = if r > 0 { data[(r - 1) * row + i] } else { 0 };
+            let c = if r > 0 && i >= bpp {
+                data[(r - 1) * row + i - bpp]
+            } else {
+                0
+            };
+            let p = match t {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                _ => paeth(a, b, c),
+            };
+            out.push(x.wrapping_sub(p));
+        }
+    }
+    out
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = i16::from(a) + i16::from(b) - i16::from(c);
+    let (pa, pb, pc) = (
+        (p - i16::from(a)).abs(),
+        (p - i16::from(b)).abs(),
+        (p - i16::from(c)).abs(),
+    );
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// TIFF prediction of 8-bit samples.
+fn tiff8(data: &[u8], row: usize, colors: usize) -> Vec<u8> {
+    let mut out = data.to_vec();
+    for (line, orig) in out.chunks_mut(row).zip(data.chunks(row)) {
+        for i in colors..line.len() {
+            line[i] = orig[i].wrapping_sub(orig[i - colors]);
+        }
+    }
+    out
+}
+
+/// TIFF prediction of 4-bit samples, one color.
+fn tiff4(data: &[u8], row: usize) -> Vec<u8> {
+    let mut out = vec![];
+    for line in data.chunks(row) {
+        let s: Vec<u8> = line.iter().flat_map(|b| [b >> 4, b & 15]).collect();
+        let d: Vec<u8> = (0..s.len())
+            .map(|i| {
+                if i == 0 {
+                    s[0]
+                } else {
+                    s[i].wrapping_sub(s[i - 1]) & 15
+                }
+            })
+            .collect();
+        out.extend(d.chunks(2).map(|p| p[0] << 4 | p[1]));
+    }
+    out
+}
+
+fn page_with(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut objects = one_page(b"", HELVETICA, false);
+    objects[3] = stream(4, dict, data, false);
+    pdf(&objects)
+}
+
+const PAGE: &[u8] = b"BT /F1 12 Tf 72 700 Td (SSN 123-45-6789) Tj ET \
+    BT /F1 12 Tf 72 680 Td (A longer line, so that the codes repeat: the the the the) Tj ET";
+
+#[test]
+fn each_filter_is_read() {
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("/Filter /LZWDecode", lzw(PAGE, true)),
+        ("/Filter /LZW", lzw(PAGE, true)),
+        (
+            "/Filter /LZWDecode /DecodeParms << /EarlyChange 0 >>",
+            lzw(PAGE, false),
+        ),
+        ("/Filter /ASCII85Decode", ascii85(PAGE)),
+        ("/Filter /A85", [b"<~".as_slice(), &ascii85(PAGE)].concat()),
+        ("/Filter /ASCIIHexDecode", ascii_hex(PAGE)),
+        ("/Filter /AHx", ascii_hex(PAGE)),
+        ("/Filter [/FlateDecode]", flate(PAGE)),
+        // Chains.
+        (
+            "/Filter [/ASCII85Decode /FlateDecode]",
+            ascii85(&flate(PAGE)),
+        ),
+        ("/Filter [/AHx /LZW]", ascii_hex(&lzw(PAGE, true))),
+        (
+            "/Filter [/A85 /AHx /Fl] /DecodeParms [null null null]",
+            ascii85(&ascii_hex(&flate(PAGE))),
+        ),
+    ];
+    for (dict, data) in cases {
+        let doc = page_with(dict, &data);
+        let t = text(&doc);
+        assert!(
+            t.contains("SSN 123-45-6789") && t.contains("the the the"),
+            "{dict}: {t:?}"
+        );
+        assert_eq!(extract::text(&doc, Limits::default()).skipped, 0, "{dict}");
+    }
+    // A long LZW stream: the code width grows to 12 bits and the table is
+    // cleared.
+    let mut long = PAGE.to_vec();
+    for i in 0..3000 {
+        long.extend_from_slice(format!("BT ({i} {}) Tj ET\n", i * 7919 % 10007).as_bytes());
+    }
+    for early in [true, false] {
+        let parms = if early {
+            ""
+        } else {
+            "/DecodeParms << /EarlyChange 0 >>"
+        };
+        let t = text(&page_with(
+            &format!("/Filter /LZWDecode {parms}"),
+            &lzw(&long, early),
+        ));
+        assert!(
+            t.contains("2999 2470"),
+            "{early}: {:?}",
+            &t[t.len().saturating_sub(200)..]
+        );
+    }
+    // Damaged: what decoded before the damage.
+    let a85 = ascii85(PAGE);
+    let t = text(&page_with(
+        "/Filter /A85",
+        &[&a85[..60], b"\x01\x02junk".as_slice()].concat(),
+    ));
+    assert!(t.contains("SSN 123-45-6789"), "{t:?}");
+}
+
+#[test]
+fn predictors_are_undone() {
+    // An image-like layout of the page's bytes: rows of `columns` pixels
+    // of `colors` components.
+    for (colors, columns) in [(1, 7), (3, 5), (4, 16)] {
+        let row = colors * columns;
+        let bpp = colors;
+        let parms = |p: u32| {
+            format!(
+                "/DecodeParms << /Predictor {p} /Colors {colors} /BitsPerComponent 8 /Columns {columns} >>"
+            )
+        };
+        for (p, data) in [
+            (12, png(PAGE, row, bpp)),
+            (15, png(PAGE, row, bpp)),
+            (2, tiff8(PAGE, row, colors)),
+        ] {
+            for (filter, enc) in [
+                ("/FlateDecode", flate(&data)),
+                ("/LZWDecode", lzw(&data, true)),
+            ] {
+                let dict = format!("/Filter {filter} {}", parms(p));
+                let t = text(&page_with(&dict, &enc));
+                assert!(t.contains("SSN 123-45-6789"), "{dict}: {t:?}");
+            }
+        }
+    }
+    // 16-bit and 4-bit samples.
+    let tiff16: Vec<u8> = {
+        let s: Vec<u16> = PAGE
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+            .collect();
+        let mut out = vec![];
+        for line in s.chunks(6) {
+            for i in 0..line.len() {
+                let v = if i < 2 {
+                    line[i]
+                } else {
+                    line[i].wrapping_sub(line[i - 2])
+                };
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        out
+    };
+    let dict = "/Filter /FlateDecode /DecodeParms << /Predictor 2 /Colors 2 /BitsPerComponent 16 /Columns 3 >>";
+    assert!(text(&page_with(dict, &flate(&tiff16))).contains("SSN 123-45-6789"));
+    let dict =
+        "/Filter /FlateDecode /DecodeParms << /Predictor 2 /BitsPerComponent 4 /Columns 22 >>";
+    assert!(text(&page_with(dict, &flate(&tiff4(PAGE, 11)))).contains("SSN 123-45-6789"));
+    let dict =
+        "/Filter /FlateDecode /DecodeParms << /Predictor 11 /BitsPerComponent 2 /Columns 40 >>";
+    assert!(text(&page_with(dict, &flate(&png(PAGE, 10, 1)))).contains("SSN 123-45-6789"));
+}
+
+#[test]
+fn filters_and_parameters_this_does_not_read_are_skipped_and_counted() {
+    let data = flate(PAGE);
+    for dict in [
+        "/Filter /DCTDecode",
+        "/Filter [/FlateDecode /RunLengthDecode]",
+        "/Filter /FlateDecode /DecodeParms << /Predictor 3 >>",
+        "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Colors 0 >>",
+        "/Filter /FlateDecode /DecodeParms << /Predictor 12 /BitsPerComponent 3 >>",
+        "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns -1 >>",
+        "/Filter [/Fl /Fl /Fl /Fl /Fl /Fl /Fl /Fl /Fl]",
+        "/Filter 7",
+    ] {
+        let doc = page_with(dict, &data);
+        let x = extract::text(&doc, Limits::default());
+        assert_eq!(x.skipped, 1, "{dict}");
+    }
+}
+
+#[test]
+fn filter_bombs_decode_no_further_than_the_limits() {
+    let spaces = vec![b' '; 4 << 20];
+    let small = Limits {
+        max_part: 1000,
+        ..Limits::default()
+    };
+    let lzw_bomb = lzw(&spaces, true);
+    assert!(lzw_bomb.len() < 20_000, "{}", lzw_bomb.len());
+    let zs = [b"z".repeat(1 << 20), b"~>".to_vec()].concat();
+    // Flate inside Flate: each stage multiplies.
+    let mut nested = vec![b' '; 8 << 20];
+    for _ in 0..3 {
+        nested = flate(&nested);
+    }
+    assert!(nested.len() < 10_000);
+    let cases: [(&str, &[u8]); 4] = [
+        ("/Filter /LZWDecode", &lzw_bomb),
+        ("/Filter /ASCII85Decode", &zs),
+        ("/Filter [/Fl /Fl /Fl]", &nested),
+        (
+            "/Filter /LZWDecode /DecodeParms << /Predictor 2 /Columns 1099511627776 >>",
+            &lzw_bomb,
+        ),
+    ];
+    for (dict, data) in cases {
+        let doc = page_with(dict, data);
+        let x = ext(&doc, small);
+        assert!(
+            x.truncated && x.text.len() < 10_000,
+            "{dict}: {}",
+            x.text.len()
+        );
+        // Many of them share one budget, every stage charged.
+        let mut objects = one_page(b"", HELVETICA, false);
+        for n in 10..30 {
+            objects.push(stream(
+                n,
+                &format!("/Type /EmbeddedFile {dict}"),
+                data,
+                false,
+            ));
+        }
+        let limits = Limits {
+            max_inflated: 3 << 20,
+            ..Limits::default()
+        };
+        let x = ext(&pdf(&objects), limits);
+        assert!(
+            x.truncated && x.text.len() <= (3 << 20) + 10_000,
+            "{dict}: {}",
+            x.text.len()
+        );
+    }
+}
+
+#[test]
+fn hostile_filter_input_takes_linear_time() {
+    // Nothing but clear codes; codes that aren't in the table; a predictor
+    // with huge rows; whitespace; a long chain of cheap stages.
+    let mut clears = vec![];
+    for _ in 0..(1 << 19) {
+        // 256 in 9 bits, eight at a time: 9 bytes.
+        clears.extend_from_slice(&[0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01, 0x00]);
+    }
+    let bad = vec![0xFF; 4 << 20];
+    let flat = flate(&bad);
+    let ws = vec![b' '; 4 << 20];
+    let cases: [(&str, &[u8]); 6] = [
+        ("/Filter /LZWDecode", &clears),
+        ("/Filter /LZWDecode", &bad),
+        (
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Colors 32 /BitsPerComponent 16 /Columns 2147483647 >>",
+            &flat,
+        ),
+        ("/Filter /ASCII85Decode", &ws),
+        ("/Filter /ASCIIHexDecode", &ws),
+        ("/Filter [/AHx /AHx /AHx /AHx /AHx /AHx /AHx /AHx]", &ws),
+    ];
+    for (dict, data) in cases {
+        let doc = page_with(dict, data);
+        let t = std::time::Instant::now();
+        let _ = extract::text(&doc, Limits::default());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "{dict}: {:?}",
+            t.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_stream_decoding_to_nothing_is_not_read_for_free() {
+    // 1 MiB that decodes to nothing, listed 1,000 times: each read is
+    // charged what it reads, so this stops at max_inflated (128 MiB)
+    // instead of scanning 1 GiB.
+    let mut clears = vec![];
+    for _ in 0..(1 << 20) / 9 {
+        clears.extend_from_slice(&[0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01, 0x00]);
+    }
+    let ws = vec![b' '; 1 << 20];
+    let refs = "4 0 R ".repeat(1000);
+    for (dict, data) in [
+        ("/Filter /AHx", &ws),
+        ("/Filter /A85", &ws),
+        ("/Filter /LZW", &clears),
+    ] {
+        let mut objects = one_page(b"", HELVETICA, false);
+        objects[2] = obj(
+            3,
+            &format!("<< /Type /Page /Parent 2 0 R /Contents [{refs}] >>"),
+        );
+        objects[3] = stream(4, dict, data, false);
+        let doc = pdf(&objects);
+        let t = std::time::Instant::now();
+        let x = ext(&doc, Limits::default());
+        assert!(x.truncated, "{dict}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(20),
+            "{dict}: {:?}",
+            t.elapsed()
+        );
+    }
+}
+
+#[test]
+fn an_lzw_code_bomb_stops_at_the_cap() {
+    // Codes that build one ever longer entry (each the last plus a space),
+    // then name it over and over: every 12-bit code is 3,839 spaces, about
+    // 2 GiB from under 1 MiB if nothing stopped it.
+    let mut out = vec![];
+    let (mut acc, mut bits, mut width) = (0u64, 0u32, 9u32);
+    let mut put = |code: u32, width: u32| {
+        acc = acc << width | u64::from(code);
+        bits += width;
+        while bits >= 8 {
+            out.push((acc >> (bits - 8)) as u8);
+            bits -= 8;
+        }
+        acc &= (1 << bits) - 1;
+    };
+    put(256, width);
+    put(u32::from(b' '), width);
+    for next in 258..4096u32 {
+        put(next, width);
+        if next + 2 >= 1 << width && width < 12 {
+            width += 1;
+        }
+    }
+    for _ in 0..600_000 {
+        put(4095, 12);
+    }
+    let doc = page_with("/Type /EmbeddedFile /Filter /LZWDecode", &out);
+    assert!(doc.len() < 1 << 20);
+    let t = std::time::Instant::now();
+    let x = ext(&doc, Limits::default());
+    assert!(t.elapsed() < std::time::Duration::from_secs(20));
+    assert!(x.truncated && x.text.len() <= Limits::default().max_part + 10_000);
 }

@@ -1221,10 +1221,15 @@ surveillance store.
   twice its own), counting whitespace, comments and stream data scanned
   past an object, so no layout makes it quadratic. At most 200,000 objects
   and 1,000,000 values are kept, nested at most 32 deep (a content
-  stream's operands at most 65,536 values each); streams inflate
-  (`FlateDecode` only) within the archive limits above, uncompressed ones
-  count against them as well on every read, and a page's joined content
-  is at most `max_part`; a ToUnicode map holds at most 65,536 codes and a
+  stream's operands at most 65,536 values each); streams decode
+  (`pdf/filter.rs`: Flate, LZW, ASCII85, ASCIIHex, at most 8 chained,
+  PNG and TIFF predictors) within the archive limits above, every stage
+  stopping one byte past what is left of `max_part` and `max_inflated`
+  and every stage's output charged, so an LZW code bomb, an ASCII85 `z`
+  run or Flate inside Flate stops at the cap; each stage is one pass, and
+  predictors keep no row buffer, so a declared row size costs nothing;
+  every read is also charged what it reads (a stream that decodes to
+  nothing is no cheaper to list a million times), and a page's joined content is at most `max_part`; a ToUnicode map holds at most 65,536 codes and a
   range that would exceed it is dropped. A file can name one object any
   number of times, so whatever is done again per use (a stream read, a
   dictionary looked through, a CMap range, a run of glyph widths) comes
@@ -1235,7 +1240,17 @@ surveillance store.
   page trees are walked with an explicit stack and a visited set,
   `/Parent` chains at most 64 links, form XObjects once each and 8 deep;
   embedded files count as an archive level. Inline image data is skipped.
-  Encrypted files are counted as skipped, not decrypted. No PDF code runs
+  Encrypted files (`pdf/crypt.rs`, the standard security handler,
+  revisions 2 to 6) are decrypted only with the empty user password: the
+  key it gives is checked against `/U` before use, and a file that needs a
+  password, or uses another handler or revision, is counted as skipped
+  with nothing of it read; no other password is tried. Deriving the key
+  is fixed work (revision 6's hash ends by round 288 over at most 4 KiB).
+  Strings are decrypted once, the encryption dictionary's and
+  cross-reference streams' left alone; a stream is decrypted only if its
+  filters are ones that are read, and only as far as the limits allow,
+  charged like a copy. Its outputs are text to scan, never trusted: a
+  wrong key gives noise, not a crash. No PDF code runs
   and nothing is fetched: actions, JavaScript and external references are
   never followed. A fixed-seed mutation test checks mangled files never
   panic.
@@ -1483,7 +1498,17 @@ custom classifiers bounded, secret and masking any script; unreported
 built-ins still mask; match and value caps; Office text, attributes,
 comments and XML entities; zip bombs, shared-data entries, the inflate
 budget across entries and depth, entry and depth limits flagged, prefixed
-zips, malformed XML; unreadable entries skipped),
+zips, malformed XML; unreadable entries skipped; in `extract::pdf::tests`,
+encrypted PDFs of every revision read with the empty password and
+skipped when they need one (`files_that_need_a_password_are_skipped_and_counted`:
+a real password, a wrong `/U`, a key length or permissions that don't give
+the file's key, unknown handlers and revisions; `absurd_key_lengths_are_skipped`), files pypdf encrypted
+(`files_encrypted_by_another_library_are_read`, generator in
+`pdf/fixtures/`), Identity crypt filters, `/EncryptMetadata`, the
+encryption dictionary left as it is, decryption bounded by the limits, each
+filter, chains and predictors, filter bombs (`filter_bombs_decode_no_further_than_the_limits`,
+`an_lzw_code_bomb_stops_at_the_cap`, `a_stream_decoding_to_nothing_is_not_read_for_free`, and `filter::tests::every_stage_stops_at_its_limit`)
+and hostile filter input in linear time),
 `dlp::tests` (`policies_are_validated`, `reports_are_cleaned_and_bounded`),
 `store::tests::dlp_findings_are_bounded_per_device_and_org_and_respect_revocation`,
 `samara-e2e/tests/dlp.rs` (`findings_keep_masked_samples_and_full_paths_for_admins_only`:
