@@ -157,9 +157,10 @@ rest.
     user and printer while it is held (spool file pooling means a file's
     number isn't its job's), see [dlp.md](dlp.md#printing) (r2#16).
     Follow-up: jobs to another computer's shared printer.
-  - [ ] Scanning not held up by one file (on Windows, an oplock a user
+  - [x] Scanning not held up by one file (on Windows, an oplock a user
     keeps on a file they wrote holds up the open, on any channel): open
-    with a time limit, off the scanning worker, and report the file.
+    with a time limit, off the scanning worker, and report the file, see
+    [dlp.md](dlp.md#on-the-device-removable-drives-and-cloud-sync-folders) (r2#NN).
   - [ ] Email attachments.
     - [x] Email messages read on every channel: each base64 or
       quoted-printable part decoded and read as a file, and encoded words
