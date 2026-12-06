@@ -1301,8 +1301,31 @@ surveillance store.
   or after pages) is scanned as its runs of printable ASCII, single-byte
   and UTF-16, and a file that is also a zip has its entries read: the
   output is at most about twice the input, and stops at the text limit.
-  Nothing in a metafile is drawn or run. XPS pages (`.fpage`) are read as
-  XML, as above.
+  Nothing in a metafile is drawn or run. Text drawn as glyph indices is
+  mapped through fonts the file embeds (`extract/emf/font.rs`: TrueType
+  and OpenType in `EMR_COMMENT_EMFSPOOL` records, whole or as a subset
+  merged with its deltas by font id), of which only the table directory,
+  `cmap` (formats 4, 6 and 12), `name` and `head` are read, through
+  bounds-checked slices: at most 64 fonts and 16 faces of a collection,
+  262,144 mapped glyphs between them, and one budget of 2^22 steps for
+  all of a file's fonts (every table, subtable, segment, group, code and
+  name is charged, every code of a segment whether it maps or not);
+  cmap segments and groups must ascend without overlapping and each
+  subtable is read once however many of its cmap's encoding records name
+  it, so no code is visited twice in a font (a font sent again, or a
+  face sharing a cmap, is read again out of the same budget); a font
+  past a limit sets `truncated`.
+  Which font a page draws in comes from its own font objects (at most
+  65,536 kept; past that, an unknown object selects no font) and the
+  spooler's font id or the face name and style; when that leaves more
+  than one embedded font, none is used. Glyphs drawn through a font give
+  at most two bytes of text per byte of glyphs (past that, and for
+  glyphs its cmap doesn't map, the page counts as skipped); glyphs drawn
+  in no embedded font count as one skipped part per page and their
+  records are scanned as their bytes like other records, so an
+  unreadable page is never silently clean. EMF+ `DrawString` and `DrawDriverString` records
+  are read the same way, inside their comment's bounds. XPS pages
+  (`.fpage`) are read as XML, as above.
   **Email** (`extract/mime.rs`): a file with an encoded part (a
   `Content-Transfer-Encoding` header of base64 or quoted-printable, or an
   encoded word) is scanned as it is and then has its parts decoded, so
@@ -1589,7 +1612,9 @@ the file's key, unknown handlers and revisions; `absurd_key_lengths_are_skipped`
 encryption dictionary left as it is, decryption bounded by the limits, each
 filter, chains and predictors, filter bombs (`filter_bombs_decode_no_further_than_the_limits`,
 `an_lzw_code_bomb_stops_at_the_cap`, `a_stream_decoding_to_nothing_is_not_read_for_free`, and `filter::tests::every_stage_stops_at_its_limit`)
-and hostile filter input in linear time),
+and hostile filter input in linear time; EMF glyph indices read
+only through the embedded font meant, unreadable pages counted, hostile
+fonts bounded, panic-free and linear in `extract::emf::tests::glyphs`),
 `dlp::tests` (`policies_are_validated`, `reports_are_cleaned_and_bounded`),
 `store::tests::dlp_findings_are_bounded_per_device_and_org_and_respect_revocation`,
 `samara-e2e/tests/dlp.rs` (`findings_keep_masked_samples_and_full_paths_for_admins_only`:

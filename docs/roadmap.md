@@ -154,8 +154,16 @@ rest.
     files), held open from the first write since it deletes them once
     printed, and named from their shadow files, see
     [dlp.md](dlp.md#printing) (r2#7).
-  - [ ] Text drawn as glyph indices in EMF (some drivers, browsers):
-    map them through the font, or the standard fonts' layout.
+  - [x] Text drawn as glyph indices in EMF (some drivers, browsers),
+    through the fonts the spool file embeds (subsets and their deltas,
+    whole fonts), and EMF+ text; pages it can't read count as skipped
+    (r2#TBD).
+  - [ ] Glyph indices in fonts a spool file doesn't embed (fonts installed
+    on the device, the usual case): the agent, which has I/O, hands the
+    engine the installed font's character map by face name and style
+    (from `%WINDIR%\Fonts` and the per-user fonts). There is no
+    standard glyph layout to fall back on: glyph indices are each font's
+    own.
   - [x] Windows print jobs named by the spooler: the spooler often keeps
     a job's shadow file locked from writing it to deleting it, so a job
     that prints fast goes unnamed. Ask the spooler for the job's title,

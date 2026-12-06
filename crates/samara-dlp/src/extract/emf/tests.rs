@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use super::super::{Kind, Limits, text};
 use super::*;
 
+mod glyphs;
+
 fn rec(kind: u32, body: &[u8]) -> Vec<u8> {
     let mut body = body.to_vec();
     while !body.len().is_multiple_of(4) {
@@ -29,7 +31,11 @@ fn eof() -> Vec<u8> {
 /// `EMR_EXTTEXTOUTW` drawing `s` at (x, y), each character `adv` wide
 /// (no advances if 0), with `options`.
 fn text_w(x: i32, y: i32, s: &str, adv: i32, options: u32) -> Vec<u8> {
-    let units: Vec<u16> = s.encode_utf16().collect();
+    text_units(x, y, &s.encode_utf16().collect::<Vec<_>>(), adv, options)
+}
+
+/// `EMR_EXTTEXTOUTW` drawing 16-bit `units` (characters or glyphs).
+fn text_units(x: i32, y: i32, units: &[u16], adv: i32, options: u32) -> Vec<u8> {
     let mut body = vec![0u8; 68];
     let put =
         |b: &mut Vec<u8>, at: usize, v: u32| b[at - 8..at - 4].copy_from_slice(&v.to_le_bytes());
@@ -38,7 +44,7 @@ fn text_w(x: i32, y: i32, s: &str, adv: i32, options: u32) -> Vec<u8> {
     put(&mut body, 44, units.len() as u32);
     put(&mut body, 48, 76);
     put(&mut body, 52, options);
-    for u in &units {
+    for u in units {
         body.extend_from_slice(&u.to_le_bytes());
     }
     while !body.len().is_multiple_of(4) {
@@ -47,7 +53,7 @@ fn text_w(x: i32, y: i32, s: &str, adv: i32, options: u32) -> Vec<u8> {
     if adv != 0 {
         let off = 8 + body.len() as u32;
         put(&mut body, 72, off);
-        for _ in &units {
+        for _ in units {
             body.extend_from_slice(&adv.to_le_bytes());
         }
     }
@@ -164,13 +170,25 @@ fn every_kind_of_text_record_is_read() {
 }
 
 #[test]
-fn glyph_indices_are_not_text() {
+fn glyph_indices_without_their_font_are_skipped() {
     let b = page(&[
         text_w(0, 0, "seen", 10, 0),
         text_w(0, 20, "hidden", 10, ETO_GLYPH_INDEX),
         small(0, 40, "hidden", ETO_GLYPH_INDEX),
     ]);
     assert_eq!(read(&b).0, "seen");
+    // The page counts as one part that couldn't be read.
+    assert_eq!(text(&b, Limits::default()).skipped, 1);
+    // Each page that has some counts.
+    let mut two = page(&[text_w(0, 0, "x", 10, ETO_GLYPH_INDEX)]);
+    two.extend(page(&[text_w(0, 0, "seen", 10, 0)]));
+    two.extend(page(&[small(0, 0, "y", ETO_GLYPH_INDEX)]));
+    assert_eq!(text(&two, Limits::default()).skipped, 2);
+    // A page with none doesn't.
+    assert_eq!(
+        text(&page(&[text_w(0, 0, "seen", 10, 0)]), Limits::default()).skipped,
+        0
+    );
 }
 
 #[test]
