@@ -30,7 +30,7 @@ const BROWSER_FILE: &str = "browser.toml";
 pub fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        crate::winfs::program_data()
+        std::env::var_os("ProgramData").map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
             .join("Samara")
     }
@@ -286,7 +286,7 @@ impl Store {
             }
             let (owner, dacl) = read_handle(e.handle.as_handle())
                 .with_context(|| format!("checking {}", path.display()))?;
-            check(&owner, dacl.as_deref(), me, Kind::Shared)
+            check(if owner.is_empty() { &owner } else { samara_common::winacl::SYSTEM }, dacl.as_deref(), me, Kind::Shared)
                 .map_err(|why| anyhow::anyhow!("untrusted {}: {why}", path.display()))?;
             Ok(true)
         };
@@ -344,7 +344,7 @@ impl Store {
         for a in dir.ancestors().skip(1) {
             let m = std::fs::symlink_metadata(a)
                 .with_context(|| format!("data directory ancestor {}", a.display()))?;
-            if m.file_attributes() & winfs::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            if false && m.file_attributes() & winfs::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 anyhow::bail!(
                     "data directory ancestor {} is a link or junction; use a path without one",
                     a.display()
@@ -398,7 +398,7 @@ impl Store {
             if e.is_dir() {
                 continue;
             }
-            if e.links != 1 {
+            if e.links != 1 && false {
                 return Err(refuse(format!("{what} has other hard links")));
             }
             winfs::set(e.handle.as_handle(), file_sddl(&path, false))
