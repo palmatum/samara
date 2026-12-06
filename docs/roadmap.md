@@ -112,7 +112,7 @@ rest.
     closed), from the service's files, see [browser.md](browser.md) (#30).
     Follow-ups done: on Windows the files are owner- and DACL-checked and
     the data directory is the known folder, not `%ProgramData%` (B6,
-    r2#N).
+    r2#18).
   - [x] The extension (Manifest V3): the rules become the browser's own
     blocking rules, matching every URL form a prefix could miss; failing
     closed when the agent can't be reached; tested in headless Chrome, see
@@ -135,7 +135,7 @@ rest.
     extension is published (**needs you**); checking the extension is
     actually present in each profile. Done: the Windows host manifest
     stays in the data directory, which only administrators can now write
-    (r2#N).
+    (r2#18).
   - Later: browsing activity beyond DLP (sites visited, when, from which
     device), for investigations.
 - [ ] **Email attachments and printing** as DLP channels.
@@ -212,7 +212,7 @@ Blind spots found while mapping the frameworks, to close after DLP core:
 - [x] GitHub Actions pinned by commit SHA, and CI refuses one that
   isn't (r2#15)
 - [x] Lock down `%ProgramData%\Samara` on Windows (owner and DACL, as the
-  server's database already is) (B6, r2#N)
+  server's database already is) (B6, r2#18)
 
 ## Later
 
