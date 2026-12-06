@@ -207,7 +207,8 @@ Blind spots found while mapping the frameworks, to close after DLP core:
 - [ ] Signed releases and self-update for the agent. Self-update with
   pinned signing keys can be built first; the release signing
   certificates (Authenticode, Apple Developer ID) **need you**.
-- [ ] GitHub Actions pinned by commit SHA
+- [x] GitHub Actions pinned by commit SHA, and CI refuses one that
+  isn't (r2#TBD)
 - [ ] Lock down `%ProgramData%\Samara` on Windows (owner and DACL, as the
   server's database already is) (B6)
 
