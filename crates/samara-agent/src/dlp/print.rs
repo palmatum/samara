@@ -412,10 +412,17 @@ pub fn ask_spooler(root: &Path, path: &Path, file: &File, seen: SystemTime) -> O
         .as_millis()
         .try_into()
         .ok()?;
-    let listing = ask(root, id)?;
+    let asked = std::time::Instant::now();
+    let listing = ask(root, id);
     // After the listing: the spooler counts bytes after writing them.
     let size = file.metadata().ok()?.len();
-    match_job(&listing, name, seen_ms, size).cloned()
+    let job = listing
+        .as_ref()
+        .and_then(|l| match_job(l, name, seen_ms, size).cloned());
+    #[cfg(test)]
+    tests::asked(name, size, seen_ms, asked.elapsed(), &listing, &job);
+    let _ = asked;
+    job
 }
 
 /// The spooler's jobs (only job `id`, if given), from a thread of its own
@@ -551,6 +558,42 @@ pub(crate) mod tests {
     /// how long it takes to answer).
     pub(crate) static SPOOLER: std::sync::Mutex<Vec<(PathBuf, Listing, Duration)>> =
         std::sync::Mutex::new(vec![]);
+
+    /// What the spooler was asked and said, for a test that fails to say
+    /// why (the last 32).
+    pub(crate) static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+
+    pub(super) fn asked(
+        name: &str,
+        size: u64,
+        seen_ms: u64,
+        took: Duration,
+        listing: &Option<Listing>,
+        job: &Option<Job>,
+    ) {
+        let jobs = listing.as_ref().map(|l| {
+            let each: Vec<String> = l
+                .jobs
+                .iter()
+                .map(|j| {
+                    let ago = j.submitted_ms.map(|t| seen_ms as i64 - t as i64);
+                    format!(
+                        "id {} spooling {} size {} submitted {ago:?} ms before",
+                        j.id, j.spooling, j.size
+                    )
+                })
+                .collect();
+            format!("complete {}: [{}]", l.complete, each.join("; "))
+        });
+        let mut a = ASKED.lock().unwrap();
+        if a.len() >= 32 {
+            a.remove(0);
+        }
+        a.push(format!(
+            "{name} ({size} bytes) took {took:?}: {jobs:?} -> {:?}",
+            job.as_ref().map(Job::describe)
+        ));
+    }
 
     /// What the spooler lists for `root` in a test, if one set it, and
     /// how long it takes.

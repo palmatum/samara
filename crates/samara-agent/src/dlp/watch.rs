@@ -539,14 +539,14 @@ fn hold(root: &Root, path: &Path) -> Option<Held> {
     if !super::print::single_name(&file) {
         return None;
     }
+    // Asked first, while the job is still there: a fast one is gone in
+    // less than a tenth of a second.
+    let spooler = super::print::ask_spooler(&root.path, path, &file, seen);
     let shadow = root
         .spool
         .job_file(&root.path, path)
         .and_then(|d| super::open_inside(place, &d).ok())
         .map(|(f, _)| f);
-    // Asked now, while the job is still there: a fast one is gone within
-    // a second.
-    let spooler = super::print::ask_spooler(&root.path, path, &file, seen);
     Some(Held {
         file,
         shadow,

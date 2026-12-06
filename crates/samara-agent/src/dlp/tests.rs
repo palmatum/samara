@@ -1198,7 +1198,8 @@ async fn a_job_printed_through_the_windows_spooler_is_reported() {
     assert_eq!(
         v.resource,
         format!("\"document\" printed to {PRINTER}"),
-        "the job's real title"
+        "the job's real title; the spooler was asked: {:#?}",
+        super::print::tests::ASKED.lock().unwrap()
     );
     assert!(!v.process.unwrap().user.is_empty());
     // It printed, and the spooler deleted it: what was scanned was held.
