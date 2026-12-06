@@ -99,8 +99,10 @@ run, a missing agent, or files the service didn't write all count as not
 compliant, so a "while not compliant" rule blocks.
 
 The host reads only the agent's own directory, whatever its environment
-says, and only files owned by the service and not writable by others
-(macOS and Linux; on Windows that check is still to come, see boundary B6).
+says (on Windows, `ProgramData` on the drive Windows runs from), and only files owned by the service and not
+writable by others: on Windows, owned by SYSTEM or Administrators, not
+links or junctions, with a DACL that lets nobody else change them (see
+boundary B6).
 What it reports is the agent's view. A local administrator can change
 that, so a compliance rule keeps ordinary users off a site from a
 non-compliant device; it isn't proof of compliance.
@@ -296,7 +298,7 @@ managed extension's ID:
 | | Windows | macOS |
 |---|---|---|
 | Policy | `HKLM\SOFTWARE\Policies\Google\Chrome`, `...\Microsoft\Edge` | `/Library/Managed Preferences/com.google.Chrome.plist`, `com.microsoft.Edge.plist` |
-| Host | `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\samara.browser_host` (and Edge's), in both the 64- and 32-bit registry views (Chrome looks in the 32-bit one first), pointing at a manifest in the data directory | `/Library/Google/Chrome/NativeMessagingHosts/samara.browser_host.json` (and Edge's) |
+| Host | `HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\samara.browser_host` (and Edge's), in both the 64- and 32-bit registry views (Chrome looks in the 32-bit one first), pointing at a manifest in the data directory, which only SYSTEM and Administrators can write (users can read it, as the browsers must) | `/Library/Google/Chrome/NativeMessagingHosts/samara.browser_host.json` (and Edge's) |
 
 On macOS the agent writes the plist files itself (`defaults` can't write
 managed preferences) with `plutil`, which keeps any other keys in them.

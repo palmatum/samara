@@ -9,10 +9,8 @@ alerts. It is licensed AGPL-3.0-or-later.
     The parts listed under [What it does](#what-it-does) exist and are
     tested, but Samara has no signed releases, installers or agent
     self-update yet, and the [trust boundaries](security/boundaries.md)
-    list gaps that must close before production use. One of them is a
-    Windows release blocker: the agent's data directory doesn't yet get a
-    locked-down ACL ([B6](security/boundaries.md#b6-endpoint-local-boundary)).
-    See the [roadmap](roadmap.md).
+    list gaps that must close before production use. See the
+    [roadmap](roadmap.md).
 
 These pages are for the administrators who set up and run Samara, and for
 the security leads who decide whether to trust it. They are built from the

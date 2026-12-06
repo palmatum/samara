@@ -13,5 +13,11 @@ serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 toml = "1.2.3"
 
+# Reads owners and DACLs (winacl.rs): the server's database (B10) and the
+# agent's data directory (B6). Already in the tree via tokio; only the
+# security APIs are enabled.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
 [lints]
 workspace = true

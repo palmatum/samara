@@ -54,3 +54,10 @@ workspace = true
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 # Test fixtures for uploads read as documents; the version samara-dlp already uses.
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# GetSystemWindowsDirectoryW, to find C:\ProgramData without the
+# environment (winfs.rs, B6). A table of its own, so it doesn't collide
+# with changes to the feature list above; Cargo adds the feature to the
+# same windows-sys.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_SystemInformation"] }

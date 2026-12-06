@@ -169,7 +169,7 @@ start.
   call from then on, open streams included, and its open alerts are
   resolved. Its history stays.
 - **Re-enroll** a device: remove its data directory
-  (`/Library/Application Support/Samara` or `%ProgramData%\Samara`), then
+  (`/Library/Application Support/Samara` or `C:\ProgramData\Samara`), then
   enroll with a fresh URL. A revoked device can come back only this way,
   as a new agent.
 - **Revoke enrollment URLs** you no longer need in the Enrollment tab, or

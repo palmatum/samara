@@ -120,7 +120,7 @@ only).
 
 | Platform | Data directory |
 |---|---|
-| Windows | `%ProgramData%\Samara` |
+| Windows | `C:\ProgramData\Samara` (on the drive Windows runs from, whatever `%ProgramData%` says) |
 | macOS | `/Library/Application Support/Samara` |
 | Linux (dev) | `/var/lib/samara` |
 
@@ -131,6 +131,18 @@ only).
 | `enrollment.toml` | agent id, org, server address | Low |
 | `status.toml` | last sync, policy version, cert expiry, process sensor | Low (display only) |
 | `posture.toml` | latest device health snapshot | Low (display only) |
+| `browser.toml` | the organization's URL rules, for the browser host | Low (display only) |
+
+Only the service writes the directory. On macOS and Linux it is root's
+(`0755`, `identity.pem` `0600`, the rest `0644`). On Windows it is owned
+by Administrators with a DACL that gives SYSTEM and Administrators full
+control and users only the right to list it; `identity.pem` and
+`roots.pem` are SYSTEM's and Administrators' only, and the display files
+(and the browsers' host manifests) are readable by users. The agent sets
+this as it creates each file, and puts it right at every start; it
+refuses to use a directory another account made, or one that is a link.
+The tray, `status` and the browser host believe the files only if nobody
+else could have changed them.
 
 ## Platform sensors
 
