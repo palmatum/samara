@@ -155,7 +155,7 @@ rest.
     a job's shadow file locked from writing it to deleting it, so a job
     that prints fast goes unnamed. Ask the spooler for the job's title,
     user and printer while it is held (spool file pooling means a file's
-    number isn't its job's), see [dlp.md](dlp.md#printing) (r2#NN).
+    number isn't its job's), see [dlp.md](dlp.md#printing) (r2#16).
     Follow-up: jobs to another computer's shared printer.
   - [ ] Scanning not held up by one file (on Windows, an oplock a user
     keeps on a file they wrote holds up the open, on any channel): open
