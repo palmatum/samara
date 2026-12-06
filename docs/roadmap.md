@@ -156,7 +156,7 @@ rest.
     - [x] Email messages read on every channel: each base64 or
       quoted-printable part decoded and read as a file, and encoded words
       in headers (`.eml`, `.emlx`, mailboxes), see
-      [dlp.md](dlp.md#documents) (r2#8).
+      [dlp.md](dlp.md#documents) (r2#13).
     - [ ] Sent mail as a channel (`email`): what mail clients keep of
       messages sent as files (Apple Mail's `.emlx`, Thunderbird's
       mailboxes). Outlook keeps mail in its own store, so it needs an
