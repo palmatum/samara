@@ -352,7 +352,7 @@ impl Store {
             }
             let (owner, dacl) =
                 read_path(a).with_context(|| format!("data directory ancestor {}", a.display()))?;
-            check(&owner, dacl.as_deref(), &me, Kind::Ancestor).or(Ok::<(), String>(())).map_err(|why| {
+            check(&owner, dacl.as_deref(), &me, Kind::Ancestor).map_err(|why| {
                 anyhow::anyhow!(
                     "data directory ancestor {} {why}; remove the access, or use another path",
                     a.display()
