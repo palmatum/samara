@@ -17,8 +17,9 @@
 //! counted. XML is read as a stream: no tree, no DTD, and no entity
 //! expansion beyond the five predefined ones and character references.
 //! PDFs are read by `extract/pdf.rs`, within the same limits and its own (see
-//! there), and Windows metafiles and EMF print spool files by
-//! `extract/emf.rs`. Whatever a limit stops from being read is flagged `truncated`.
+//! there), Windows metafiles and EMF print spool files by
+//! `extract/emf.rs`, and email messages' encoded parts by
+//! `extract/mime.rs` (decoded parts count as inflated, like entries). Whatever a limit stops from being read is flagged `truncated`.
 
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
@@ -26,6 +27,7 @@ use std::io::{Cursor, Read};
 use quick_xml::events::{BytesStart, Event};
 
 mod emf;
+mod mime;
 mod pdf;
 
 /// Bounds on extraction.
@@ -70,6 +72,8 @@ pub enum Kind {
     Pdf,
     /// A Windows metafile, or an EMF print spool file: the text it draws.
     Emf,
+    /// An email message or mailbox: as it is, then its decoded parts.
+    Mime,
 }
 
 /// Text to scan, and how complete it is.
@@ -133,6 +137,18 @@ impl Extractor {
     }
 
     fn any(&mut self, bytes: &[u8], depth: u32) -> Kind {
+        let kind = self.one(bytes, depth);
+        // Whatever it was read as, its encoded parts too (an email message
+        // is scanned as it is, then decoded): nothing hides by looking like
+        // another kind of file.
+        if mime::has_parts(bytes) && self.mime(bytes, depth) && kind == Kind::Raw {
+            return Kind::Mime;
+        }
+        kind
+    }
+
+    /// `bytes`, read as the one kind of file it looks like.
+    fn one(&mut self, bytes: &[u8], depth: u32) -> Kind {
         if pdf::is_pdf(bytes) && self.pdf(bytes, depth) {
             // A file that is also a zip: its entries too.
             if zip_entries(bytes).is_some() && depth < MAX_DEPTH {

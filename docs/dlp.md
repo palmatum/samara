@@ -195,6 +195,17 @@ Before scanning, `extract::text` turns a file into text:
   each run is drawn. Then the runs of text in everything else (other
   records, and what lies between pages), so text can't hide in a file
   made to look like one. XPS jobs are zips, read as above, pages included.
+- **Email messages** (`.eml`, Apple Mail's `.emlx`, mailboxes): the
+  message as it is, then each base64 or quoted-printable part decoded and
+  read like a file of its own, so an attachment's text is read (a PDF or
+  Word attachment for its text, a zip for its entries), encoded words in
+  headers (`=?utf-8?B?...?=`) decoded in place, and attachments' names
+  however they are written (`filename*=utf-8''...`). The message's
+  structure is read as mail clients read it, so a part can't be hidden
+  in one of them by misleading the scan.
+  Decoding only adds text: any file with an encoded part has it decoded
+  whatever else it is, so nothing hides by looking like a message, or by
+  not looking like one.
 - **UTF-16 text** with a byte-order mark, converted.
 - Anything else is scanned as it is.
 
@@ -223,6 +234,12 @@ Files are untrusted, so extraction is bounded:
   (reading a stream, looking through a dictionary, a CMap range or a run
   of glyph widths) is at most about four million steps per file, while
   page resources are looked through once and kept.
+- message parts decode within the same limits as archive entries, and a
+  message in a message counts as an archive level. A message is read in
+  one pass, following its structure as mail clients do (attached messages
+  included). Where clients would read it differently, both ways are
+  decoded. Multiparts nest at most 32 deep (deeper, the file is marked
+  cut short).
 
 When a limit cuts something off, the result says so (`truncated`), as it
 does for an archive nested too deep to open, and for entries it couldn't
@@ -430,6 +447,10 @@ is. The job's details are in the shadow file beside it (`<n>.SHD`).
   ToUnicode map, and text drawn as images or outlines, can't be read.
   Pages come in page order, but text within a page in the order it is
   drawn, which is usually, not always, reading order.
+- Email: uuencoded parts, Outlook's `winmail.dat` (TNEF) and S/MIME
+  encrypted messages aren't decoded. Text in a header's encoded words is
+  read as its bytes, whatever the character set (UTF-8 and ASCII read
+  right).
 - EMF: text drawn as glyph indices (as browsers print), in EMF+ records
   or as outlines isn't read. Single-byte text is read as Latin-1, whatever
   the code page.
